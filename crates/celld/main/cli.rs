@@ -14,6 +14,7 @@ pub(crate) struct Settings {
     pub(crate) region: String,
     pub(crate) listen: celld::startup::Listen,
     pub(crate) internal_listen: celld::startup::Listen,
+    pub(crate) udp_listen: Vec<String>,
     pub(crate) advertise: Option<String>,
     pub(crate) unsafe_public_advertise: bool,
     /// Whether forwarded scheme and host headers can set `request.url`.
@@ -112,6 +113,13 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
     let control_plane = celld::env_vars::flag("CELLD_CLOUD", false)?;
     let configured_listen = env("CELLD_ADDR");
     let configured_internal_listen = env("CELLD_INTERNAL_ADDR");
+    let configured_udp_listen: Vec<String> = env("CELLD_UDP_ADDR")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect();
     let configured_advertise = env("CELLD_ADVERTISE");
     if !diagnose
         && arguments.is_empty()
@@ -120,6 +128,7 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
         && fixture_bucket.is_none()
         && configured_listen.is_none()
         && configured_internal_listen.is_none()
+        && configured_udp_listen.is_empty()
         && configured_advertise.is_none()
     {
         return Ok(Action::Help);
@@ -147,6 +156,7 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
         internal_listen: configured_internal_listen
             .map(celld::startup::Listen::Explicit)
             .unwrap_or(celld::startup::Listen::LoopbackEphemeral),
+        udp_listen: configured_udp_listen,
         advertise: configured_advertise,
         unsafe_public_advertise: celld::env_vars::flag("CELLD_UNSAFE_PUBLIC_ADVERTISE", false)?,
         trust_forwarded_headers: celld::env_vars::flag("CELLD_TRUST_FORWARDED_HEADERS", false)?,
@@ -191,6 +201,14 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
                         .ok_or_else(|| anyhow::anyhow!("--internal-listen requires a value"))?,
                 );
                 internal_listen_configured = true;
+            }
+            "--udp-listen" => {
+                let addr = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--udp-listen requires a value"))?;
+                addr.parse::<std::net::SocketAddr>()
+                    .map_err(|err| anyhow::anyhow!("invalid --udp-listen address {addr:?}: {err}"))?;
+                settings.udp_listen.push(addr);
             }
             "--advertise" => {
                 settings.advertise = Some(

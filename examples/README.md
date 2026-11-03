@@ -34,6 +34,12 @@ supports, one service or API at a time:
 - `wasm/` — a Durable Object counter in Rust, compiled to Wasm with
   [workers-rs](https://github.com/cloudflare/workers-rs); needs a build step
   first (see its [README](wasm/README.md))
+- `udp-client/` — an outbound UDP client sending and receiving datagrams with
+  `cloudflare:sockets`
+- `udp-inbound/` — an inbound UDP echo service with `triggers.udp` and a
+  `connect(socket, env, ctx)` handler
+- `udp-dgram/` — a UDP server virtualized over inbound listeners with
+  `node:dgram` and `cloudflare:node`'s `connectHandler`
 
 Deploy an example from its directory to the same bucket the nodes use:
 

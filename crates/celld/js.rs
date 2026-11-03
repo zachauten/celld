@@ -53,6 +53,7 @@ pub use crate::engine_api::GatedAnswer;
 pub use crate::engine_api::HttpChunkStream;
 pub use crate::engine_api::HttpResponse;
 pub use crate::engine_api::HttpResponseWebSocket;
+pub use crate::engine_api::InboundListenerSpec;
 pub use crate::engine_api::ModuleSource;
 pub use crate::engine_api::QueueBatch;
 pub use crate::engine_api::QueueBinding;
@@ -649,6 +650,13 @@ pub enum CellJob {
         reply:
             tokio::sync::oneshot::Sender<Result<(celld_logic::wake::AlarmSnapshot, Option<u64>)>>,
     },
+    Connect {
+        scope: String,
+        socket_id: u64,
+        remote_address: String,
+        local_address: String,
+        reply: tokio::sync::oneshot::Sender<Result<Option<u64>>>,
+    },
     #[cfg(celld_internal_tests)]
     SyncErrorForTest {
         scope: String,
@@ -668,7 +676,8 @@ impl CellJob {
             | CellJob::WsOpen { scope, .. }
             | CellJob::WsMessage { scope, .. }
             | CellJob::WsClosed { scope, .. }
-            | CellJob::Alarm { scope, .. } => scope,
+            | CellJob::Alarm { scope, .. }
+            | CellJob::Connect { scope, .. } => scope,
             #[cfg(celld_internal_tests)]
             CellJob::SyncErrorForTest { scope, .. } => scope,
         }
@@ -709,6 +718,12 @@ impl CellJob {
             CellJob::WsMessage { reply, .. } => drop(reply.send(Err(error))),
             CellJob::WsClosed { reply, .. } => drop(reply.send(Err(error))),
             CellJob::Alarm { reply, .. } => drop(reply.send(Err(error))),
+            CellJob::Connect {
+                socket_id, reply, ..
+            } => {
+                udp::free(socket_id);
+                drop(reply.send(Err(error)));
+            }
             #[cfg(celld_internal_tests)]
             CellJob::SyncErrorForTest { reply, .. } => drop(reply.send(Err(error))),
         }
@@ -1931,6 +1946,8 @@ pub struct WorkerConfig {
     /// `triggers.crons` from the deployment. Empty for a loaded worker and for
     /// any script without cron triggers.
     pub crons: Vec<String>,
+    /// Inbound UDP/TCP listener metadata exposed to `node:dgram` and `node:net`.
+    pub inbound_listeners: Vec<InboundListenerSpec>,
     /// `containers` from the deployment: the classes whose `ctx.container`
     /// exists. Empty for a loaded worker.
     pub containers: Vec<crate::container::ContainerSpec>,
@@ -2069,6 +2086,7 @@ impl WorkerConfig {
             resource_limits: None,
             tail_reporting: false,
             crons: Vec::new(),
+            inbound_listeners: Vec::new(),
             containers: Vec::new(),
             generation: 0,
             main_imports,
@@ -2132,6 +2150,12 @@ impl WorkerConfig {
     /// Give this Worker the deployment's cron trigger expressions.
     pub fn with_crons(mut self, crons: Vec<String>) -> Self {
         self.crons = crons;
+        self
+    }
+
+    /// Give this Worker the deployment's inbound listener metadata.
+    pub fn with_inbound_listeners(mut self, listeners: Vec<InboundListenerSpec>) -> Self {
+        self.inbound_listeners = listeners;
         self
     }
 
@@ -2923,6 +2947,7 @@ pub enum Answer {
     Fetch(tokio::sync::oneshot::Sender<Result<HttpResponse>>),
     Rpc(tokio::sync::oneshot::Sender<Result<Vec<u8>>>),
     Queue(tokio::sync::oneshot::Sender<Result<QueueDispatchResult>>),
+    Connect(tokio::sync::oneshot::Sender<Result<()>>),
     /// A DO method call, which answers a value rather than a response.
     CellRpc(tokio::sync::oneshot::Sender<Result<RpcOutcome>>),
     /// A `webSocketMessage`, which answers the frames the output gate held
@@ -3040,6 +3065,7 @@ impl Answer {
             Answer::Fetch(reply) => send_answer_after_arm_gates(reply, Err(error), gates),
             Answer::Rpc(reply) => send_answer_after_arm_gates(reply, Err(error), gates),
             Answer::Queue(reply) => send_answer_after_arm_gates(reply, Err(error), gates),
+            Answer::Connect(reply) => send_answer_after_arm_gates(reply, Err(error), gates),
             Answer::CellRpc(reply) => send_answer_after_arm_gates(reply, Err(error), gates),
             Answer::WsMessage(reply) => send_answer_after_arm_gates(reply, Err(error), gates),
             Answer::Ack(reply) => send_answer_after_arm_gates(reply, Err(error), gates),
@@ -3394,6 +3420,7 @@ impl InFlight {
                 }
                 send_and_end(tc, &self.context, reply, read)
             }
+            Answer::Connect(reply) => send_and_end(tc, &self.context, reply, Ok(())),
             Answer::CellRpc(reply) => {
                 let outcome = self
                     .gate_positions()
@@ -4199,7 +4226,7 @@ impl Worker {
             | crate::WorkerJob::Rpc {
                 invocation_limits, ..
             } => *invocation_limits,
-            crate::WorkerJob::Queue { .. } => None,
+            crate::WorkerJob::Queue { .. } | crate::WorkerJob::Connect { .. } => None,
         };
         let initial_limits =
             effective_resource_limits(inner.runtime_state.resource_limits, invocation_limits);
@@ -4537,6 +4564,23 @@ fn begin<'s>(
         }
         crate::WorkerJob::Queue { batch, reply, .. } => {
             return begin_queue(tc, batch, reply);
+        }
+        crate::WorkerJob::Connect {
+            entrypoint,
+            socket_id,
+            remote_address,
+            local_address,
+            reply,
+            ..
+        } => {
+            return begin_connect(
+                tc,
+                entrypoint.as_deref().unwrap_or("default"),
+                socket_id,
+                &remote_address,
+                &local_address,
+                reply,
+            );
         }
         job => job,
     };
@@ -4972,6 +5016,81 @@ fn begin_queue(
             let error = take_execution_termination(tc)
                 .or(cpu_error)
                 .unwrap_or(error);
+            drop(guard);
+            let _ = reply.send(Err(error));
+            Begun::Nothing
+        }
+    }
+}
+
+/// Start an inbound UDP `connect(socket, env, ctx)` handler's first turn.
+fn begin_connect(
+    tc: &mut v8::PinScope,
+    entrypoint: &str,
+    socket_id: u64,
+    remote_address: &str,
+    local_address: &str,
+    reply: tokio::sync::oneshot::Sender<Result<()>>,
+) -> Begun {
+    let context = IoContext::with_resource_limits(actor_runtime_state(tc).resource_limits);
+    context.udp_sockets.lock().unwrap().push(socket_id);
+    let guard = CurrentGuard::enter(context.clone());
+    context.begin_cpu_turn();
+    let started = (|| {
+        let dispatch = internal_function(tc, "__dispatchEntrypointConnect")?;
+        let entrypoint = v8::String::new(tc, entrypoint).unwrap();
+        let meta_json = serde_json::json!({
+            "id": socket_id,
+            "protocol": "udp",
+            "remoteAddress": remote_address,
+            "localAddress": local_address,
+        })
+        .to_string();
+        let meta = v8::String::new(tc, &meta_json).unwrap();
+        let recv = v8::undefined(tc).into();
+        begin_event_context(tc)?;
+        let ret = dispatch
+            .call(tc, recv, &[entrypoint.into(), meta.into()])
+            .ok_or_else(|| anyhow!("connect dispatch threw"))?;
+        match ret.try_cast::<v8::Promise>() {
+            Ok(promise) => Ok(promise),
+            Err(_) => resolved_promise(tc, ret),
+        }
+    })();
+    match started {
+        Ok(promise) => {
+            tc.perform_microtask_checkpoint();
+            let entry = InFlight {
+                runtime_state: actor_runtime_state(tc),
+                promise: v8::Global::new(tc, promise),
+                context,
+                scope: None,
+                writes_before: None,
+                request_id: None,
+                active_request_id: None,
+                reply: Some(Answer::Connect(reply)),
+                gated_reply: None,
+                background: None,
+                completed_cell_event: false,
+                ops: std::collections::HashSet::new(),
+                io_context_ops: std::collections::HashSet::new(),
+                unrefed_ops: std::collections::HashSet::new(),
+                alarm: None,
+                started: Instant::now(),
+                trace: None,
+                failure: None,
+                tail_report: None,
+            };
+            drop(guard);
+            Begun::Running(Box::new(entry))
+        }
+        Err(error) => {
+            let _ = end_event_context(tc);
+            let cpu_error = context.finish_cpu_turn().err().map(anyhow::Error::msg);
+            let error = take_execution_termination(tc)
+                .or(cpu_error)
+                .unwrap_or(error);
+            context.close_sockets();
             drop(guard);
             let _ = reply.send(Err(error));
             Begun::Nothing
@@ -5433,6 +5552,30 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             reply,
             event_time,
         ),
+        CellJob::Connect {
+            scope,
+            socket_id,
+            remote_address,
+            local_address,
+            reply,
+        } => start_cell_event(tc, &scope, Answer::Ack(reply), None, None, false, |tc| {
+            current_context().udp_sockets.lock().unwrap().push(socket_id);
+            let f = internal_function(tc, "__dispatchCellConnect")?;
+            let meta_json = serde_json::json!({
+                "id": socket_id,
+                "protocol": "udp",
+                "remoteAddress": remote_address,
+                "localAddress": local_address,
+            })
+            .to_string();
+            let arguments = [
+                v8::String::new(tc, &scope).unwrap().into(),
+                v8::String::new(tc, &meta_json).unwrap().into(),
+            ];
+            let recv = v8::undefined(tc).into();
+            f.call(tc, recv, &arguments)
+                .ok_or_else(|| anyhow!("dispatchCellConnect threw"))
+        }),
         #[cfg(celld_internal_tests)]
         CellJob::SyncErrorForTest {
             scope,
@@ -5861,6 +6004,7 @@ impl Worker {
             // read Cloudflare.compatibilityFlags at module scope.
             inject_compatibility_flags(scope, compat)?;
             inject_storage_compatibility(scope, compat)?;
+            inject_inbound_listeners(scope, &config.inbound_listeners)?;
 
             let module = match compile_module(scope, &config.main_module_name, src) {
                 Some(m) => m,
@@ -5941,6 +6085,7 @@ impl Worker {
             }
             inject_namespace_keys(scope, script_name, do_classes)?;
             inject_crons(scope, &config.crons)?;
+            inject_inbound_listeners(scope, &config.inbound_listeners)?;
             inject_workflows(scope, script_name, &config.workflow_bindings)?;
             inject_containers(scope, &config.containers)?;
             inject_kv_limits(scope)?;
@@ -5994,6 +6139,17 @@ impl Worker {
                     .and_then(|prototype| prototype.get(scope, qk.into()))
                     .is_some_and(|handler| handler.is_function());
             let has_queue_handler = own_queue || class_queue;
+            let ck = v8::String::new(scope, "connect").unwrap();
+            let own_connect = default
+                .get(scope, ck.into())
+                .is_some_and(|handler| handler.is_function());
+            let class_connect = default_is_entrypoint
+                && default
+                    .get(scope, v8::String::new(scope, "prototype").unwrap().into())
+                    .and_then(|prototype| prototype.to_object(scope))
+                    .and_then(|prototype| prototype.get(scope, ck.into()))
+                    .is_some_and(|handler| handler.is_function());
+            let has_connect_handler = own_connect || class_connect;
             anyhow::ensure!(
                 !config.declares_queue_consumer || has_queue_handler,
                 "queue consumer has no queue handler"
@@ -6031,7 +6187,7 @@ impl Worker {
                     scope,
                     "(req) => __celld.__dispatchEntrypointFetch('default', req)",
                 )?
-            } else if loaded {
+            } else if loaded || has_connect_handler {
                 compile_fn(scope, NO_FETCH_HANDLER)?
             } else {
                 return Err(anyhow!("fetch not fn"));
@@ -6742,6 +6898,10 @@ ops! { OP_NAMES, install_op_functions,
         "__tcp_shutdown" => tcp::op_tcp_shutdown,
         "__tcp_close" => tcp::op_tcp_close,
         "__tcp_starttls" => tcp::op_tcp_starttls,
+        "__udp_connect" => udp::op_udp_connect,
+        "__udp_send" => udp::op_udp_send,
+        "__udp_recv" => udp::op_udp_recv,
+        "__udp_close" => udp::op_udp_close,
         "__container_running" => container::op_container_running,
         "__container_address" => container::op_container_address,
         "__container_start" => container::op_container_start,
@@ -9959,6 +10119,7 @@ mod html_rewriter;
 mod tcp;
 #[cfg(celld_internal_tests)]
 pub use tcp::test_extra_tls_root;
+pub(crate) mod udp;
 mod zlib;
 
 fn op_actor_abort(
@@ -10954,6 +11115,8 @@ pub struct IoContext {
     /// its event: retirement drops the registry entries, which closes
     /// the connections.
     tcp_sockets: Mutex<Vec<u64>>,
+    /// Outbound and inbound UDP sockets this event owns.
+    udp_sockets: Mutex<Vec<u64>>,
     /// Input-gate holds and pending acquisitions for this event.
     ///
     /// The event owns the cell and host id together, and retirement wakes a
@@ -11186,6 +11349,7 @@ impl IoContext {
             sockets: Mutex::new(Vec::new()),
             rewriters: Mutex::new(Vec::new()),
             tcp_sockets: Mutex::new(Vec::new()),
+            udp_sockets: Mutex::new(Vec::new()),
             input_gates: Mutex::new(InputGateClaims::default()),
             cross_entry_gates: CrossEntryGateClaims::default(),
             body_streams: Mutex::new(HashMap::new()),
@@ -11218,6 +11382,7 @@ impl IoContext {
             sockets: Mutex::new(Vec::new()),
             rewriters: Mutex::new(Vec::new()),
             tcp_sockets: Mutex::new(Vec::new()),
+            udp_sockets: Mutex::new(Vec::new()),
             input_gates: Mutex::new(InputGateClaims::default()),
             cross_entry_gates: CrossEntryGateClaims::default(),
             body_streams: Mutex::new(HashMap::new()),
@@ -11478,6 +11643,10 @@ impl IoContext {
         let tcp: Vec<u64> = self.tcp_sockets.lock().unwrap().drain(..).collect();
         for id in tcp {
             tcp::free(id);
+        }
+        let udp: Vec<u64> = self.udp_sockets.lock().unwrap().drain(..).collect();
+        for id in udp {
+            udp::free(id);
         }
     }
 
@@ -12482,10 +12651,11 @@ pub mod modules;
 mod v8_strings;
 use bootstrap::{
     adopt_cell, adopt_embedded_cell, begin_event_context, build_env, end_event_context,
-    harness_env, inject_compatibility_flags, inject_containers, inject_crons, inject_kv_limits,
-    inject_namespace_keys, inject_queue_config, inject_routing, inject_storage_compatibility,
-    inject_workflows, install_harness, install_prelude, populate_cf_exports, register_class,
-    register_entrypoints, validate_workflow_classes, EmbeddedStartup,
+    harness_env, inject_compatibility_flags, inject_containers, inject_crons,
+    inject_inbound_listeners, inject_kv_limits, inject_namespace_keys, inject_queue_config,
+    inject_routing, inject_storage_compatibility, inject_workflows, install_harness,
+    install_prelude, populate_cf_exports, register_class, register_entrypoints,
+    validate_workflow_classes, EmbeddedStartup,
 };
 use modules::{
     compile_module, host_import_module_dynamically, install_lazy_globals, op_builtin_module,

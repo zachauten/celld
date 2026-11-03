@@ -32,6 +32,9 @@ pub struct Manifest {
     /// needs no migration of an already-armed alarm.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub crons: Vec<String>,
+    /// Inbound UDP listener specs from the config's `triggers.udp`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub udp_triggers: Vec<UdpTriggerSpec>,
     /// Push consumers attached to this Worker deployment. Producer bindings
     /// remain in `raw_metadata.bindings`, because they become values in `env`;
     /// consumers drive the broker and have no environment binding.
@@ -52,6 +55,26 @@ pub struct Manifest {
     pub required_features: Vec<String>,
     /// wrangler's raw metadata, retained verbatim for anything we don't yet model.
     pub raw_metadata: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UdpTriggerSpec {
+    pub address: String,
+    #[serde(default = "default_udp_idle_timeout_ms")]
+    pub idle_timeout_ms: u64,
+    #[serde(default = "default_udp_max_pending_bytes")]
+    pub max_pending_bytes: usize,
+}
+
+pub const DEFAULT_UDP_IDLE_TIMEOUT_MS: u64 = 30_000;
+pub const DEFAULT_UDP_MAX_PENDING_BYTES: usize = 262_144;
+
+fn default_udp_idle_timeout_ms() -> u64 {
+    DEFAULT_UDP_IDLE_TIMEOUT_MS
+}
+
+fn default_udp_max_pending_bytes() -> usize {
+    DEFAULT_UDP_MAX_PENDING_BYTES
 }
 
 fn legacy_manifest_schema_version() -> u32 {

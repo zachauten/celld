@@ -297,6 +297,14 @@ pub struct QueueBinding {
     pub delivery_delay: u32,
 }
 
+/// One declared inbound listener exposed to `node:dgram` / `cloudflare:node`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InboundListenerSpec {
+    pub protocol: String,
+    pub address: String,
+    pub port: u16,
+}
+
 pub struct WorkerConfigOptions {
     pub src: String,
     pub script_name: String,

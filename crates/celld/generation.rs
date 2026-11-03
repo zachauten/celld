@@ -557,6 +557,7 @@ impl Generation {
                 assets: resolver,
                 services,
                 crons,
+                udp_triggers,
                 containers,
                 fence_image: fence,
                 ..
@@ -566,6 +567,11 @@ impl Generation {
             if let Some(resolver) = resolver {
                 assets.insert(script.clone(), resolver);
             }
+            let inbound_listeners = if is_primary {
+                crate::startup::resolve_inbound_udp_listeners(&udp_triggers)?
+            } else {
+                Vec::new()
+            };
             let classes = options.do_classes.clone();
             let config = Arc::new(
                 WorkerConfig::new(options)
@@ -574,6 +580,7 @@ impl Generation {
                     .with_loaders(loader_bindings)
                     .with_queue_consumers(queue_catalog.clone())
                     .with_crons(if is_primary { crons } else { Vec::new() })
+                    .with_inbound_listeners(inbound_listeners)
                     .with_containers(containers)
                     .with_generation(id),
             );

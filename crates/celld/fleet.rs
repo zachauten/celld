@@ -928,6 +928,7 @@ async fn load_worker_at_pointer(
     let version = manifest.version.clone();
     let prefix = pointer.prefix.clone();
     let crons = manifest.crons.clone();
+    let udp_triggers = manifest.udp_triggers.clone();
     let containers = manifest.containers.clone();
     let fence_image = manifest.fence_image.clone();
     Ok(LoadedDeployment {
@@ -955,6 +956,7 @@ async fn load_worker_at_pointer(
         assets,
         services,
         crons,
+        udp_triggers,
         containers,
         fence_image,
     })
@@ -974,6 +976,8 @@ pub struct LoadedDeployment {
     pub services: Vec<(String, String, Option<String>)>,
     /// `triggers.crons` from the manifest, driving the reserved cron cell.
     pub crons: Vec<String>,
+    /// `triggers.udp` from the manifest, driving inbound UDP listeners.
+    pub udp_triggers: Vec<crate::protocol::UdpTriggerSpec>,
     /// `containers` from the manifest: the classes whose cells supervise a
     /// container.
     pub containers: Vec<crate::container::ContainerSpec>,

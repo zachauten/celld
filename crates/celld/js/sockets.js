@@ -47,6 +47,14 @@
     return { hostname, port };
   };
 
+  const parseProtocol = (options) => {
+    const value = options?.protocol ?? "tcp";
+    if (value !== "tcp" && value !== "udp") {
+      throw new TypeError("Socket protocol must be 'tcp' or 'udp'.");
+    }
+    return value;
+  };
+
   const parseSecureTransport = (options) => {
     const value = options?.secureTransport ?? "off";
     if (value !== "off" && value !== "on" && value !== "starttls") {
@@ -57,10 +65,19 @@
   };
 
   class Socket {
-    constructor(opening, secureTransport, allowHalfOpen, startTlsInfo) {
+    constructor(
+      opening,
+      secureTransport,
+      allowHalfOpen,
+      startTlsInfo,
+      protocol = "tcp",
+      upgraded = false,
+    ) {
+      this._protocol = protocol;
       this._secureTransport = secureTransport;
       this._allowHalfOpen = allowHalfOpen;
       this._startTlsInfo = startTlsInfo; // null once used or unusable
+      this._upgraded = upgraded;
       this._id = null;
       this._closing = false;
       this._detached = false;
@@ -83,50 +100,108 @@
       this._opened.catch(() => {});
 
       const socket = this;
-      // highWaterMark 0: the stream must never read ahead of the
-      // consumer. A speculative host read parked on the connection
-      // would deadlock startTls(), whose handshake cannot begin while
-      // a plaintext read holds the socket -- the server speaks second.
-      this._readable = new ReadableStream({
-        async pull(controller) {
-          await socket._opened;
-          if (socket._closing || socket._detached) {
-            controller.close();
-            return;
-          }
-          const bytes = await __tcp_read(socket._id);
-          if (socket._closing || socket._detached) {
-            controller.close();
-            return;
-          }
-          if (bytes.byteLength === 0) {
-            controller.close();
-            // EOF closes the write side too unless the application
-            // asked for a half-open socket.
-            if (!socket._allowHalfOpen) await socket._eofClose();
-            return;
-          }
-          controller.enqueue(bytes);
-        },
-        cancel() {},
-      }, { highWaterMark: 0 });
-      this._writable = new WritableStream({
-        async write(chunk) {
-          await socket._opened;
-          if (socket._detached) throw new TypeError("This socket was upgraded.");
-          const bytes = chunk instanceof Uint8Array
-            ? chunk
-            : ArrayBuffer.isView(chunk)
-              ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)
-              : new Uint8Array(chunk);
-          await __tcp_write(socket._id, bytes);
-        },
-        async close() {
-          await socket._opened;
-          if (!socket._detached) await __tcp_shutdown(socket._id);
-        },
-        abort() {},
-      });
+      if (protocol === "udp") {
+        this._readable = new ReadableStream({
+          async pull(controller) {
+            await socket._opened;
+            if (socket._closing || socket._detached) {
+              controller.close();
+              return;
+            }
+            const pkt = await __udp_recv(socket._id);
+            if (socket._closing || socket._detached) {
+              controller.close();
+              return;
+            }
+            if (!(pkt instanceof Uint8Array)) {
+              controller.close();
+              if (!socket._allowHalfOpen) await socket._eofClose();
+              return;
+            }
+            controller.enqueue(pkt);
+          },
+          cancel() {},
+        }, { highWaterMark: 0 });
+
+        const udpSnapshots = [];
+        this._writable = new WritableStream({
+          async write(_chunk) {
+            const bytes = udpSnapshots.shift();
+            await socket._opened;
+            if (socket._detached) throw new TypeError("This socket was upgraded.");
+            await __udp_send(socket._id, bytes);
+          },
+          async close() {
+            await socket._opened;
+          },
+          abort() {
+            udpSnapshots.length = 0;
+          },
+        }, {
+          highWaterMark: 1,
+          size(chunk) {
+            if (!(chunk instanceof Uint8Array)) {
+              throw new TypeError(
+                "This socket's writable stream only accepts Uint8Array values.");
+            }
+            if (chunk.byteLength > 65507) {
+              throw new RangeError("UDP payload exceeds 65507 bytes.");
+            }
+            // Snapshot the visible slice synchronously before any async turn or
+            // output-gate wait so mutating `chunk` after write() cannot corrupt
+            // an in-flight datagram.
+            const copy = new Uint8Array(chunk.byteLength);
+            copy.set(chunk);
+            udpSnapshots.push(copy);
+            return 1;
+          },
+        });
+      } else {
+        // highWaterMark 0: the stream must never read ahead of the
+        // consumer. A speculative host read parked on the connection
+        // would deadlock startTls(), whose handshake cannot begin while
+        // a plaintext read holds the socket -- the server speaks second.
+        this._readable = new ReadableStream({
+          async pull(controller) {
+            await socket._opened;
+            if (socket._closing || socket._detached) {
+              controller.close();
+              return;
+            }
+            const bytes = await __tcp_read(socket._id);
+            if (socket._closing || socket._detached) {
+              controller.close();
+              return;
+            }
+            if (bytes.byteLength === 0) {
+              controller.close();
+              // EOF closes the write side too unless the application
+              // asked for a half-open socket.
+              if (!socket._allowHalfOpen) await socket._eofClose();
+              return;
+            }
+            controller.enqueue(bytes);
+          },
+          cancel() {},
+        }, { highWaterMark: 0 });
+        this._writable = new WritableStream({
+          async write(chunk) {
+            await socket._opened;
+            if (socket._detached) throw new TypeError("This socket was upgraded.");
+            const bytes = chunk instanceof Uint8Array
+              ? chunk
+              : ArrayBuffer.isView(chunk)
+                ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+                : new Uint8Array(chunk);
+            await __tcp_write(socket._id, bytes);
+          },
+          async close() {
+            await socket._opened;
+            if (!socket._detached) await __tcp_shutdown(socket._id);
+          },
+          abort() {},
+        });
+      }
 
       // A failed connection fails everything the socket exposes.
       opening.catch((error) => {
@@ -140,6 +215,8 @@
     get opened() { return this._opened; }
     get closed() { return this._closed; }
     get secureTransport() { return this._secureTransport; }
+    get protocol() { return this._protocol; }
+    get upgraded() { return this._upgraded; }
 
     async _eofClose() {
       try {
@@ -153,13 +230,39 @@
     _finishClose() {
       if (this._closing) return;
       this._closing = true;
-      if (this._id !== null) __tcp_close(this._id);
+      if (this._id !== null) {
+        if (this._protocol === "udp") __udp_close(this._id);
+        else __tcp_close(this._id);
+      }
       this._resolveClosed(undefined);
     }
 
     async close() {
       if (this._closing) return this._closed;
       this._closing = true;
+      if (this._protocol === "udp") {
+        let writableClosePromise = null;
+        if (this._writable._state === "writable" && !this._writable._closing()) {
+          writableClosePromise = this._writable._close();
+          writableClosePromise.catch(() => {});
+        }
+        try {
+          await this._opened;
+        } catch {
+          return this._closed;
+        }
+        if (writableClosePromise) {
+          try {
+            await writableClosePromise;
+          } catch { /* prior write rejected; still release UDP socket below */ }
+        }
+        try {
+          await this._readable.cancel();
+        } catch { /* reader may hold the lock; the close below still wins */ }
+        if (this._id !== null) __udp_close(this._id);
+        this._resolveClosed(undefined);
+        return this._closed;
+      }
       try {
         await this._opened;
       } catch {
@@ -178,6 +281,9 @@
     }
 
     startTls(options = undefined) {
+      if (this._protocol === "udp") {
+        throw new TypeError("UDP does not support startTls().");
+      }
       if (this._secureTransport === "on") {
         throw new TypeError("Cannot startTls on a TLS socket.");
       }
@@ -206,12 +312,27 @@
         const parsed = JSON.parse(raw);
         return { id: parsed.id };
       });
-      return new Socket(upgrading, "on", this._allowHalfOpen, null);
+      return new Socket(upgrading, "on", this._allowHalfOpen, null, "tcp", true);
     }
   }
 
   const connect = (address, options = undefined) => {
     const { hostname, port } = parseAddress(address);
+    const protocol = parseProtocol(options);
+    if (protocol === "udp") {
+      if (
+        options?.secureTransport !== undefined ||
+        options?.allowHalfOpen ||
+        options?.highWaterMark !== undefined
+      ) {
+        throw new TypeError("UDP does not support TCP socket options.");
+      }
+      const opening = __udp_connect(JSON.stringify({
+        hostname,
+        port,
+      })).then((raw) => JSON.parse(raw));
+      return new Socket(opening, "off", false, null, "udp", false);
+    }
     const secureTransport = parseSecureTransport(options);
     const allowHalfOpen = !!(options && options.allowHalfOpen);
     const opening = __tcp_connect(JSON.stringify({
@@ -224,8 +345,26 @@
       secureTransport,
       allowHalfOpen,
       secureTransport === "starttls" ? { hostname } : null,
+      "tcp",
+      false,
     );
   };
 
+  __celld.__fromInboundSocket = (meta) => {
+    const protocol = meta.protocol ?? "udp";
+    return new Socket(
+      Promise.resolve({
+        id: meta.id,
+        remoteAddress: meta.remoteAddress ?? undefined,
+        localAddress: meta.localAddress ?? undefined,
+      }),
+      "off",
+      false,
+      null,
+      protocol,
+      false,
+    );
+  };
+  __celld.__Socket = Socket;
   __celld.__cfSockets = { connect };
 })();

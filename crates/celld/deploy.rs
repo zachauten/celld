@@ -313,6 +313,7 @@ struct Project {
     do_classes: Vec<String>,
     sqlite_classes: Vec<String>,
     crons: Vec<String>,
+    udp_triggers: Vec<crate::protocol::UdpTriggerSpec>,
     has_workflows: bool,
     has_kv: bool,
     queue_consumers: Vec<QueueConsumerConfig>,
@@ -698,6 +699,7 @@ pub fn build(options: &Options) -> anyhow::Result<Built> {
             .collect(),
         assets: asset_reference,
         crons: project.crons.clone(),
+        udp_triggers: project.udp_triggers.clone(),
         containers: container_specs.clone(),
         fence_image: fence_image.clone(),
         queue_consumers: project.queue_consumers,
@@ -1394,6 +1396,10 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
     if !crons.is_empty() && main.is_none() {
         bail!("config sets `triggers.crons` without `main`; a cron trigger needs a `scheduled` handler to call");
     }
+    let udp_triggers = read_udp_triggers(object)?;
+    if !udp_triggers.is_empty() && main.is_none() {
+        bail!("config sets `triggers.udp` without `main`; a UDP trigger needs a `connect` handler to call");
+    }
 
     // Wrangler-shaped upload metadata, so a manifest written here and one
     // written by the control plane describe a deployment the same way.
@@ -2005,6 +2011,7 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
         do_classes,
         sqlite_classes,
         crons,
+        udp_triggers,
         has_workflows: !workflows.is_empty(),
         has_kv: !kv_namespaces.is_empty(),
         has_queues: !queue_producers.is_empty() || !queue_consumers.is_empty(),
@@ -2351,6 +2358,86 @@ fn read_crons(project: &Map<String, Value>) -> anyhow::Result<Vec<String>> {
         crons.push(expression.trim().to_string());
     }
     Ok(crons)
+}
+
+fn read_udp_triggers(
+    project: &Map<String, Value>,
+) -> anyhow::Result<Vec<crate::protocol::UdpTriggerSpec>> {
+    let Some(value) = project.get("triggers") else {
+        return Ok(Vec::new());
+    };
+    let triggers = value
+        .as_object()
+        .ok_or_else(|| anyhow!("config `triggers` must be an object"))?;
+    let Some(value) = triggers.get("udp") else {
+        return Ok(Vec::new());
+    };
+    let entries = value
+        .as_array()
+        .ok_or_else(|| anyhow!("config `triggers.udp` must be an array"))?;
+    let mut specs = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let spec = if let Some(address) = entry.as_str() {
+            let parsed: std::net::SocketAddr = address.trim().parse().map_err(|_| {
+                anyhow!("config `triggers.udp[{index}]` must be a socket address like 0.0.0.0:5353")
+            })?;
+            crate::protocol::UdpTriggerSpec {
+                address: parsed.to_string(),
+                idle_timeout_ms: 30_000,
+                max_pending_bytes: 262_144,
+            }
+        } else if let Some(obj) = entry.as_object() {
+            for key in obj.keys() {
+                if !matches!(
+                    key.as_str(),
+                    "address" | "idle_timeout_ms" | "max_pending_bytes"
+                ) {
+                    bail!("config `triggers.udp[{index}]` has unsupported key `{key}`");
+                }
+            }
+            let address = obj
+                .get("address")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    anyhow!("config `triggers.udp[{index}].address` must be a string")
+                })?;
+            let parsed: std::net::SocketAddr = address.trim().parse().map_err(|_| {
+                anyhow!(
+                    "config `triggers.udp[{index}].address` must be a socket address like 0.0.0.0:5353"
+                )
+            })?;
+            let idle_timeout_ms = match obj.get("idle_timeout_ms") {
+                None => 30_000,
+                Some(v) => v.as_u64().filter(|&n| n > 0).ok_or_else(|| {
+                    anyhow!(
+                        "config `triggers.udp[{index}].idle_timeout_ms` must be a positive integer"
+                    )
+                })?,
+            };
+            let max_pending_bytes = match obj.get("max_pending_bytes") {
+                None => 262_144,
+                Some(v) => {
+                    let n = v.as_u64().filter(|&n| n > 0).ok_or_else(|| {
+                        anyhow!(
+                            "config `triggers.udp[{index}].max_pending_bytes` must be a positive integer"
+                        )
+                    })?;
+                    usize::try_from(n).map_err(|_| {
+                        anyhow!("config `triggers.udp[{index}].max_pending_bytes` is too large")
+                    })?
+                }
+            };
+            crate::protocol::UdpTriggerSpec {
+                address: parsed.to_string(),
+                idle_timeout_ms,
+                max_pending_bytes,
+            }
+        } else {
+            bail!("config `triggers.udp[{index}]` must be a string or object");
+        };
+        specs.push(spec);
+    }
+    Ok(specs)
 }
 
 fn read_sqlite_classes(project: &Map<String, Value>) -> anyhow::Result<Vec<String>> {

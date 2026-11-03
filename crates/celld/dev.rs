@@ -96,6 +96,7 @@ impl DevState {
 #[derive(Debug)]
 struct StackOptions {
     listener: SocketAddr,
+    udp_listeners: Vec<SocketAddr>,
     logs: bool,
     watch: bool,
     watch_ignores: Vec<Pattern>,
@@ -352,6 +353,7 @@ fn options_from_arguments(arguments: Vec<String>) -> anyhow::Result<Option<Optio
     let mut project = None;
     let mut host = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let mut port = DEFAULT_PORT;
+    let mut udp_listeners = Vec::new();
     let mut clean = false;
     let mut logs = false;
     let mut watch = true;
@@ -387,6 +389,13 @@ fn options_from_arguments(arguments: Vec<String>) -> anyhow::Result<Option<Optio
                     bail!("--port must be between 1 and 65535");
                 }
             }
+            "--udp-listen" => {
+                let value = arguments.next().context("--udp-listen requires a value")?;
+                let addr = value
+                    .parse::<SocketAddr>()
+                    .with_context(|| format!("invalid --udp-listen value {value:?}"))?;
+                udp_listeners.push(addr);
+            }
             other if other.starts_with('-') => bail!("unknown argument for `celld dev`: {other}"),
             value if project.is_none() => project = Some(PathBuf::from(value)),
             value => bail!("celld dev accepts one PROJECT, but also received {value:?}"),
@@ -400,6 +409,7 @@ fn options_from_arguments(arguments: Vec<String>) -> anyhow::Result<Option<Optio
         clean,
         stack: StackOptions {
             listener: SocketAddr::new(host, port),
+            udp_listeners,
             logs,
             watch,
             watch_ignores,
@@ -627,6 +637,7 @@ async fn run_stack(
     let mut running = start_node(
         state,
         options.listener,
+        &options.udp_listeners,
         options.logs,
         project_hash,
         store,
@@ -658,6 +669,7 @@ async fn run_stack(
                 running = start_node(
                     state,
                     options.listener,
+                    &options.udp_listeners,
                     options.logs,
                     project_hash,
                     store,
@@ -685,6 +697,7 @@ enum NodeEvent {
 async fn start_node(
     state: &Path,
     listener: SocketAddr,
+    udp_listeners: &[SocketAddr],
     logs: bool,
     project_hash: &str,
     store: &Store,
@@ -706,6 +719,7 @@ async fn start_node(
         "CELLD_INTERNAL_ADDR",
         "CELLD_TEST_BUCKET",
         "CELLD_TRUST_FORWARDED_HEADERS",
+        "CELLD_UDP_ADDR",
         "CELLD_UNSAFE_PUBLIC_ADVERTISE",
         "S3_ENDPOINT",
     ] {
@@ -727,6 +741,9 @@ async fn start_node(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
+    for udp in udp_listeners {
+        command.args(["--udp-listen", &udp.to_string()]);
+    }
     // `run_stack` normally consumes `RunningNode` through the graceful stop
     // path. An error or cancellation can instead drop it, so the child must
     // not outlive the value that proves the supervisor still owns it.

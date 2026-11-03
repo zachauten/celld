@@ -30,6 +30,7 @@ static_source!(
     "node_diagnostics_channel.js"
 );
 static_source!(NODE_STREAM_SOURCE, "node_stream.js");
+static_source!(NODE_DGRAM_SOURCE, "node_dgram.js");
 static_source!(
     IDENTITY_TRANSFORM_STREAM_SOURCE,
     "identity_transform_stream.js"
@@ -56,6 +57,7 @@ static INTERNAL_MODULE_SOURCES: &[(&str, &v8::OneByteConst)] = &[
         &NODE_DIAGNOSTICS_CHANNEL_SOURCE,
     ),
     ("node_stream.js", &NODE_STREAM_SOURCE),
+    ("node_dgram.js", &NODE_DGRAM_SOURCE),
     (
         "identity_transform_stream.js",
         &IDENTITY_TRANSFORM_STREAM_SOURCE,
@@ -442,6 +444,16 @@ const LAZY_MODULES: &[LazyModule] = &[
         specs: &["stream/consumers", "node:stream/consumers"],
         global: "__streamConsumers",
         source: &NODE_STREAM_SOURCE,
+    },
+    LazyModule {
+        specs: &["dgram", "node:dgram"],
+        global: "__dgramModule",
+        source: &NODE_DGRAM_SOURCE,
+    },
+    LazyModule {
+        specs: &["cloudflare:node"],
+        global: "__cfNode",
+        source: &NODE_DGRAM_SOURCE,
     },
 ];
 

@@ -4256,6 +4256,10 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
         (v instanceof __cf.RpcPromise ? "RpcPromise" : "RpcProperty") +
         '". This type does not support serialization.',
         "DataCloneError");
+    if (__celld.__Socket && v instanceof __celld.__Socket && v.protocol === "udp")
+      throw new DOMException(
+        "Transferring a UDP socket over RPC is not yet supported.",
+        "DataCloneError");
     if (typeof v === "function" || v instanceof __cf.RpcTarget) {
       if (!allowCapabilities) return v;
       lifted = true;
@@ -5495,8 +5499,10 @@ const __newEntrypointInstance = (name, props) =>
 const __noHandler = (name, method) =>
   method === "fetch" && name === "default"
     ? new Error("Handler does not export a fetch() function.")
-    : new TypeError(
-      `Entrypoint ${JSON.stringify(name)} has no ${method} handler`);
+    : method === "connect" && name === "default"
+      ? new Error("Handler does not export a connect() function.")
+      : new TypeError(
+        `Entrypoint ${JSON.stringify(name)} has no ${method} handler`);
 
 const __dispatchEntrypointMethod = async (name, method, arg, props) => {
   const handler = __cell.objectEntrypoints[name];
@@ -5542,6 +5548,10 @@ const __dispatchEntrypointFetch = __celld.__dispatchEntrypointFetch =
       ? undefined : __sc_decode(propsSc));
 __celld.__dispatchEntrypointScheduled = (name, ctrl) =>
   __dispatchEntrypointMethod(name, "scheduled", ctrl);
+__celld.__dispatchEntrypointConnect = async (name, socketMetaJson) => {
+  const socket = __celld.__fromInboundSocket(JSON.parse(socketMetaJson));
+  await __dispatchEntrypointMethodInCurrentEvent(name, "connect", socket);
+};
 // A queue batch owns mutable settlement state only while its handler runs.
 // Keeping a batch alive after dispatch must not keep authority to settle its
 // lease, because that lease can have expired and been handed out again.
@@ -5857,6 +5867,18 @@ __celld.__fireAlarm = async (scope, scheduledTime, retryCount) => {
     const inst = await _readyInstance(scope);
     if (typeof inst.alarm !== "function") return;
     await inst.alarm({ scheduledTime, retryCount, isRetry: retryCount > 0 });
+  } finally {
+    __endActorEvent(actorEvent);
+  }
+};
+__celld.__dispatchCellConnect = async (scope, socketMetaJson) => {
+  const actorEvent = __beginActorEvent(scope);
+  try {
+    const inst = await _readyInstance(scope);
+    if (typeof inst.connect !== "function")
+      throw new Error("Handler does not export a connect() function.");
+    const socket = __celld.__fromInboundSocket(JSON.parse(socketMetaJson));
+    await inst.connect(socket);
   } finally {
     __endActorEvent(actorEvent);
   }

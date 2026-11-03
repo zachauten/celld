@@ -441,6 +441,21 @@ pub(super) fn inject_crons(scope: &mut v8::PinScope, crons: &[String]) -> Result
     Ok(())
 }
 
+/// `__cell.inboundListeners`: the deployment's declared inbound UDP/TCP
+/// listeners, exposed to `node:dgram` / `cloudflare:node` so `socket.bind(...)`
+/// can validate declared ports.
+pub(super) fn inject_inbound_listeners(
+    scope: &mut v8::PinScope,
+    listeners: &[InboundListenerSpec],
+) -> Result<()> {
+    let json = serde_json::to_string(listeners).unwrap_or_else(|_| "[]".to_string());
+    let src = format!(
+        "__celld.__inboundListeners = {json}; if (__celld.__cell) __celld.__cell.inboundListeners = {json};"
+    );
+    run_internal_snippet(scope, &src).ok_or_else(|| anyhow!("inboundListeners install failed"))?;
+    Ok(())
+}
+
 /// `__cell.workflows`: the deployment's workflow-name → class-name map. The
 /// reserved workflow cell resolves the user class from it at each replay, so
 /// a redeploy that renames the class takes effect on the next activation and

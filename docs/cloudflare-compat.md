@@ -54,7 +54,7 @@ An unsupported feature that does not cause an error is a defect.
 | [Node.js compatibility](#nodejs-compatibility) | **Partial** |
 | [Cache](#cache) | **Partial** |
 | HTMLRewriter | **Yes** |
-| [TCP sockets](#tcp-sockets) | **Yes** |
+| [TCP and UDP sockets](#tcp-and-udp-sockets) | **Yes** |
 | EventSource | **Yes** |
 | MessageChannel | **Yes** |
 | BroadcastChannel | **No** |
@@ -82,7 +82,10 @@ Only the binding types in the [services table](#services) are available.
 
 ### [Handlers](https://developers.cloudflare.com/workers/runtime-apis/handlers/)
 
-The `tail` and `email` handlers are unavailable.
+- Workers and Durable Objects support `connect(socket, env, ctx)` for inbound
+  UDP flows configured via `triggers.udp` in `wrangler.jsonc` or `--udp-listen`
+  (`CELLD_UDP_ADDR`).
+- The `tail` and `email` handlers are unavailable.
 
 ### [RPC](https://developers.cloudflare.com/workers/runtime-apis/rpc/)
 
@@ -144,8 +147,12 @@ execution.
 ### [Node.js compatibility](https://developers.cloudflare.com/workers/runtime-apis/nodejs/)
 
 - celld implements `node:assert`, `node:async_hooks`, `node:buffer`,
-  `node:diagnostics_channel`, `node:events`, `node:fs`, `node:os`, `node:path`,
-  `node:stream`, `node:timers/promises`, and `node:util`.
+  `node:dgram`, `node:diagnostics_channel`, `node:events`, `node:fs`,
+  `node:os`, `node:path`, `node:stream`, `node:timers/promises`, and
+  `node:util`.
+- `node:dgram` virtualizes UDP sockets over declared inbound UDP listeners, and
+  `cloudflare:node` provides `connectHandler` and `handleAsNodeConnection` to
+  bridge `connect(socket, env, ctx)` events to bound `dgram.Socket` instances.
 - `node:diagnostics_channel` does not export messages to a tail Worker.
 - `node:crypto` does not implement Diffie-Hellman, streaming signatures,
   ciphers, RSA-PSS, or DSA signatures and key generation.
@@ -171,8 +178,21 @@ celld provides an always-miss cache because it has no shared edge cache.
 `put()` validates and consumes a response but stores nothing, `match()` returns
 `undefined`, and `delete()` returns `false`.
 
-### [TCP sockets](https://developers.cloudflare.com/workers/runtime-apis/tcp-sockets/)
+### [TCP and UDP sockets](https://developers.cloudflare.com/workers/runtime-apis/tcp-sockets/)
 
+- `cloudflare:sockets` `connect(address, options)` accepts `protocol: 'tcp'`
+  (default) and `protocol: 'udp'`.
+- A UDP socket exposes `socket.protocol === 'udp'`, `socket.upgraded === false`,
+  and value-mode `ReadableStream` and `WritableStream` of `Uint8Array` chunks
+  where each chunk is one datagram (up to 65,507 bytes, including 0-byte
+  datagrams). TCP options (`secureTransport`, `allowHalfOpen`) and `startTls()`
+  throw a `TypeError` on UDP sockets, and transferring a UDP socket over RPC
+  throws a `DataCloneError`.
+- Inbound UDP listeners can be declared in `wrangler.jsonc` under
+  `triggers.udp` (as `"IP:PORT"` strings or `{ address, idle_timeout_ms,
+  max_pending_bytes }` objects) or passed via `--udp-listen IP:PORT`
+  (`CELLD_UDP_ADDR`). Inbound packets are demultiplexed per peer address into
+  per-flow `Socket` objects delivered to `connect(socket, env, ctx)`.
 - A socket cannot outlive its event. A Durable Object must reconnect during a
   later event.
 - celld verifies a TLS server against its bundled Mozilla root store.

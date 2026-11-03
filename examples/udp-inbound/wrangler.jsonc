@@ -1,0 +1,14 @@
+{
+  "name": "udp-inbound",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "triggers": {
+    "udp": [
+      {
+        "address": "127.0.0.1:9000",
+        "idle_timeout_ms": 30000,
+        "max_pending_bytes": 262144
+      }
+    ]
+  }
+}

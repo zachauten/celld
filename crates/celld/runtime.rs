@@ -198,7 +198,9 @@ impl StatelessWorkerJob {
             crate::WorkerJob::Fetch { request_id, .. } => {
                 request_id.map(RequestCancellationLifetime::from_request_id)
             }
-            crate::WorkerJob::Rpc { .. } | crate::WorkerJob::Queue { .. } => None,
+            crate::WorkerJob::Rpc { .. }
+            | crate::WorkerJob::Queue { .. }
+            | crate::WorkerJob::Connect { .. } => None,
         };
         let cancellation = RequestCancellationGuard::new(lifetime);
         Self { job, cancellation }
@@ -490,6 +492,7 @@ pub enum StatelessVerb {
     Fetch,
     Rpc,
     Queue,
+    Connect,
 }
 
 impl StatelessVerb {
@@ -498,6 +501,7 @@ impl StatelessVerb {
             Self::Fetch => anyhow!("stateless request task died: {error}"),
             Self::Rpc => anyhow!("stateless RPC task died: {error}"),
             Self::Queue => anyhow!("stateless queue task died: {error}"),
+            Self::Connect => anyhow!("stateless connect task died: {error}"),
         }
     }
 
@@ -506,6 +510,7 @@ impl StatelessVerb {
             Self::Fetch => anyhow!("stateless Worker dropped response"),
             Self::Rpc => anyhow!("stateless Worker dropped RPC result"),
             Self::Queue => anyhow!("stateless Worker dropped queue result"),
+            Self::Connect => anyhow!("stateless Worker dropped connect result"),
         }
     }
 }
@@ -1797,6 +1802,26 @@ impl RuntimeManager {
             .await
     }
 
+    /// Run `connect(socket)` on a Durable Object cell.
+    pub async fn cell_connect(
+        &self,
+        cell: String,
+        socket_id: u64,
+        remote_address: String,
+        local_address: String,
+    ) -> anyhow::Result<Option<u64>> {
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let job = CellJob::Connect {
+            scope: cell.clone(),
+            socket_id,
+            remote_address,
+            local_address,
+            reply,
+        };
+        self.cell_event(&cell, job, receive, "cell isolate dropped connect")
+            .await
+    }
+
     /// Run `webSocketOpen` in the facet `scope` that dialed `ws_id`. A write
     /// of the handler is proved by the facet's next output, as for
     /// `facet_ws_closed`.
@@ -2633,6 +2658,12 @@ impl StatelessTiming {
                 "celld.queue",
                 crate::telemetry::KIND_CONSUMER,
             ),
+            crate::WorkerJob::Connect { queued_at, .. } => (
+                *queued_at,
+                None,
+                "celld.connect",
+                crate::telemetry::KIND_SERVER,
+            ),
             crate::WorkerJob::Rpc { .. } => (
                 Instant::now(),
                 None,
@@ -2787,11 +2818,15 @@ impl StatelessRuntime {
                 }
             });
         }
-        Ok(Self {
+        let runtime = Self {
             isolates,
             node,
             region,
-        })
+        };
+        if tokio::runtime::Handle::try_current().is_ok() && !config.inbound_listeners.is_empty() {
+            crate::startup::activate_udp_listeners(&config.inbound_listeners, &runtime);
+        }
+        Ok(runtime)
     }
 
     /// Admit and drive one stateless event. A verb supplies only its job and
@@ -2921,6 +2956,29 @@ impl StatelessRuntime {
             queued_at,
             batch,
             reply,
+        })
+        .await
+    }
+
+    /// Dispatch one inbound UDP `connect(socket, env, ctx)` event through the stateless isolate pool.
+    #[doc(hidden)]
+    pub async fn connect(
+        &self,
+        entrypoint: Option<String>,
+        socket_id: u64,
+        remote_address: String,
+        local_address: String,
+    ) -> anyhow::Result<()> {
+        let queued_at = Instant::now();
+        self.dispatch(StatelessVerb::Connect, move |reply| {
+            crate::WorkerJob::Connect {
+                queued_at,
+                entrypoint,
+                socket_id,
+                remote_address,
+                local_address,
+                reply,
+            }
         })
         .await
     }
@@ -3354,6 +3412,7 @@ async fn drive_cell_inner(
             CellJob::WsOpen { .. } => "celld.ws_open",
             CellJob::WsMessage { .. } => "celld.ws_message",
             CellJob::WsClosed { .. } => "celld.ws_close",
+            CellJob::Connect { .. } => "celld.connect",
             #[cfg(celld_internal_tests)]
             CellJob::SyncErrorForTest { .. } => "celld.sync_error_test",
         };

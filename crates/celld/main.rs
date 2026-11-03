@@ -3779,6 +3779,21 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join(format!("celld-{}", std::process::id())));
     let mut deploy_agent = None;
+    let cli_udp_triggers: Vec<celld::protocol::UdpTriggerSpec> = settings
+        .udp_listen
+        .iter()
+        .map(|address| {
+            address.parse::<std::net::SocketAddr>().map_err(|err| {
+                anyhow::anyhow!("invalid UDP listener address {address:?}: {err}")
+            })?;
+            Ok(celld::protocol::UdpTriggerSpec {
+                address: address.clone(),
+                idle_timeout_ms: celld::protocol::DEFAULT_UDP_IDLE_TIMEOUT_MS,
+                max_pending_bytes: celld::protocol::DEFAULT_UDP_MAX_PENDING_BYTES,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    celld::startup::set_cli_udp_triggers(cli_udp_triggers);
     // The channel `POST /reload` and a managed notification nudge the pointer
     // watcher through. Without a deployment bucket the receiver is dropped
     // and a reload reports that there is no pointer to reload from.
@@ -4056,6 +4071,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     assets: None,
                     services: Vec::new(),
                     crons,
+                    udp_triggers: Vec::new(),
                     containers: Vec::new(),
                     fence_image: None,
                 }),

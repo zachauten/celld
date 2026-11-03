@@ -3973,6 +3973,7 @@ impl Actor {
                     | Channel::CellRpc
                     | Channel::R2
                     | Channel::Tcp
+                    | Channel::Udp
                     | Channel::Queue
                     | Channel::Sync => {
                         if let Some(reply) = self.gated_responses.remove(&held) {

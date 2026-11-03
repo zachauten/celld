@@ -1,0 +1,10 @@
+{
+  "name": "udp-dgram",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "triggers": {
+    "udp": [
+      "127.0.0.1:9001"
+    ]
+  }
+}

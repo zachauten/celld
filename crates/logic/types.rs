@@ -437,6 +437,8 @@ pub enum Channel {
     R2,
     /// A connection, write, TLS upgrade, or shutdown on a raw TCP socket.
     Tcp,
+    /// An open or datagram write on a UDP socket.
+    Udp,
     /// A leased Queue batch leaving its broker for a consumer Worker.
     Queue,
     /// The promise `storage.sync()` returns to the handler. Nothing leaves
@@ -461,6 +463,7 @@ impl Channel {
             Channel::CellRpc => "cellrpc",
             Channel::R2 => "r2",
             Channel::Tcp => "tcp",
+            Channel::Udp => "udp",
             Channel::Queue => "queue",
             Channel::Sync => "sync",
         }

@@ -317,3 +317,236 @@ pub fn validate_peer_id(value: &str) -> anyhow::Result<()> {
         anyhow!("--peer must be one safe node-session ID without a path or whitespace")
     })
 }
+
+struct ManagedUdpListener {
+    local_addr: SocketAddr,
+    std_socket: std::sync::Mutex<Option<std::net::UdpSocket>>,
+    idle_timeout_ms: std::sync::atomic::AtomicU64,
+    max_pending_bytes: std::sync::atomic::AtomicUsize,
+    target: std::sync::Mutex<Option<crate::runtime::StatelessRuntime>>,
+    loop_started: std::sync::atomic::AtomicBool,
+}
+
+static CLI_UDP_TRIGGERS: std::sync::LazyLock<
+    std::sync::Mutex<Vec<crate::protocol::UdpTriggerSpec>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+static UDP_LISTENERS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<SocketAddr, std::sync::Arc<ManagedUdpListener>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+pub fn set_cli_udp_triggers(specs: Vec<crate::protocol::UdpTriggerSpec>) {
+    *CLI_UDP_TRIGGERS.lock().unwrap() = specs;
+}
+
+pub fn cli_udp_triggers() -> Vec<crate::protocol::UdpTriggerSpec> {
+    CLI_UDP_TRIGGERS.lock().unwrap().clone()
+}
+
+pub fn bind_std_udp_listener(address: SocketAddr) -> anyhow::Result<std::net::UdpSocket> {
+    let sock = std::net::UdpSocket::bind(address)
+        .with_context(|| format!("bind UDP listener {address}"))?;
+    sock.set_nonblocking(true)
+        .with_context(|| format!("set UDP socket nonblocking for {address}"))?;
+    Ok(sock)
+}
+
+pub fn bind_udp_listener(address: SocketAddr) -> anyhow::Result<tokio::net::UdpSocket> {
+    let std_sock = bind_std_udp_listener(address)?;
+    tokio::net::UdpSocket::from_std(std_sock)
+        .with_context(|| format!("register UDP listener {address} with tokio"))
+}
+
+pub fn bind_udp_trigger(
+    spec: &crate::protocol::UdpTriggerSpec,
+) -> anyhow::Result<crate::engine_api::InboundListenerSpec> {
+    let requested: SocketAddr = spec
+        .address
+        .parse()
+        .with_context(|| format!("invalid UDP listener address {:?}", spec.address))?;
+    let mut map = UDP_LISTENERS.lock().unwrap();
+    if requested.port() != 0 {
+        if let Some(existing) = map.get(&requested) {
+            existing.idle_timeout_ms.store(
+                spec.idle_timeout_ms,
+                std::sync::atomic::Ordering::Release,
+            );
+            existing.max_pending_bytes.store(
+                spec.max_pending_bytes,
+                std::sync::atomic::Ordering::Release,
+            );
+            return Ok(crate::engine_api::InboundListenerSpec {
+                protocol: "udp".to_string(),
+                address: existing.local_addr.ip().to_string(),
+                port: existing.local_addr.port(),
+            });
+        }
+    }
+    let std_sock = bind_std_udp_listener(requested)?;
+    let local_addr = std_sock
+        .local_addr()
+        .context("read bound UDP listener address")?;
+    let managed = std::sync::Arc::new(ManagedUdpListener {
+        local_addr,
+        std_socket: std::sync::Mutex::new(Some(std_sock)),
+        idle_timeout_ms: std::sync::atomic::AtomicU64::new(spec.idle_timeout_ms),
+        max_pending_bytes: std::sync::atomic::AtomicUsize::new(spec.max_pending_bytes),
+        target: std::sync::Mutex::new(None),
+        loop_started: std::sync::atomic::AtomicBool::new(false),
+    });
+    map.insert(local_addr, managed);
+    Ok(crate::engine_api::InboundListenerSpec {
+        protocol: "udp".to_string(),
+        address: local_addr.ip().to_string(),
+        port: local_addr.port(),
+    })
+}
+
+pub fn resolve_inbound_udp_listeners(
+    deployment_triggers: &[crate::protocol::UdpTriggerSpec],
+) -> anyhow::Result<Vec<crate::engine_api::InboundListenerSpec>> {
+    let mut combined = deployment_triggers.to_vec();
+    for cli_spec in cli_udp_triggers() {
+        if !combined.iter().any(|item| item.address == cli_spec.address) {
+            combined.push(cli_spec);
+        }
+    }
+    let mut resolved = Vec::with_capacity(combined.len());
+    for spec in &combined {
+        resolved.push(bind_udp_trigger(spec)?);
+    }
+    Ok(resolved)
+}
+
+pub(crate) fn activate_udp_listeners(
+    listeners: &[crate::engine_api::InboundListenerSpec],
+    runtime: &crate::runtime::StatelessRuntime,
+) {
+    let map = UDP_LISTENERS.lock().unwrap();
+    for spec in listeners {
+        if spec.protocol != "udp" {
+            continue;
+        }
+        let Ok(ip) = spec.address.parse::<IpAddr>() else {
+            continue;
+        };
+        let addr = SocketAddr::new(ip, spec.port);
+        let Some(managed) = map.get(&addr).cloned() else {
+            continue;
+        };
+        *managed.target.lock().unwrap() = Some(runtime.clone());
+        if !managed
+            .loop_started
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            let std_sock = managed.std_socket.lock().unwrap().take();
+            if let Some(std_sock) = std_sock {
+                if let Ok(tokio_sock) = tokio::net::UdpSocket::from_std(std_sock) {
+                    spawn_managed_udp_loop(std::sync::Arc::new(tokio_sock), managed);
+                }
+            }
+        }
+    }
+}
+
+type PeerFlowMap = std::sync::Arc<
+    std::sync::Mutex<
+        std::collections::HashMap<SocketAddr, (u64, std::sync::Arc<crate::js::udp::InboundUdpFlow>)>,
+    >,
+>;
+
+fn spawn_managed_udp_loop(
+    socket: std::sync::Arc<tokio::net::UdpSocket>,
+    managed: std::sync::Arc<ManagedUdpListener>,
+) {
+    let local_addr_str = managed.local_addr.to_string();
+    let flows: PeerFlowMap =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+
+    crate::asyncrt::spawn(async move {
+        let mut buf = vec![0u8; 65536];
+        loop {
+            let Ok((n, peer_addr)) = socket.recv_from(&mut buf).await else {
+                break;
+            };
+            let payload = buf[..n].to_vec();
+            let existing = flows
+                .lock()
+                .unwrap()
+                .get(&peer_addr)
+                .map(|(_, flow)| flow.clone());
+            if let Some(flow) = existing {
+                if flow.deliver(payload.clone()) {
+                    continue;
+                }
+            }
+            let Some(target) = managed.target.lock().unwrap().clone() else {
+                continue;
+            };
+            let idle_timeout_ms = managed
+                .idle_timeout_ms
+                .load(std::sync::atomic::Ordering::Acquire);
+            let max_pending_bytes = managed
+                .max_pending_bytes
+                .load(std::sync::atomic::Ordering::Acquire);
+            let flows_for_unreg = flows.clone();
+            let flow_id_slot = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let flow_id_for_unreg = flow_id_slot.clone();
+            let flow = crate::js::udp::InboundUdpFlow::new(
+                socket.clone(),
+                peer_addr,
+                idle_timeout_ms,
+                max_pending_bytes,
+                Box::new(move || {
+                    let expected_id =
+                        flow_id_for_unreg.load(std::sync::atomic::Ordering::Acquire);
+                    let mut map = flows_for_unreg.lock().unwrap();
+                    if map
+                        .get(&peer_addr)
+                        .is_some_and(|(id, _)| *id == expected_id)
+                    {
+                        map.remove(&peer_addr);
+                    }
+                }),
+            );
+            let _ = flow.deliver(payload);
+            let socket_id = crate::js::udp::register_inbound_flow(flow.clone());
+            flow_id_slot.store(socket_id, std::sync::atomic::Ordering::Release);
+            flows.lock().unwrap().insert(peer_addr, (socket_id, flow));
+            let local_for_connect = local_addr_str.clone();
+            crate::asyncrt::spawn(async move {
+                let _ = target
+                    .connect(
+                        None,
+                        socket_id,
+                        peer_addr.to_string(),
+                        local_for_connect,
+                    )
+                    .await;
+            })
+            .detach();
+        }
+    })
+    .detach();
+}
+
+pub fn spawn_udp_listener_for_stateless(
+    socket: std::sync::Arc<tokio::net::UdpSocket>,
+    runtime: crate::runtime::StatelessRuntime,
+    idle_timeout_ms: u64,
+    max_pending_bytes: usize,
+) -> anyhow::Result<()> {
+    let local_addr = socket
+        .local_addr()
+        .context("read bound UDP listener address")?;
+    let managed = std::sync::Arc::new(ManagedUdpListener {
+        local_addr,
+        std_socket: std::sync::Mutex::new(None),
+        idle_timeout_ms: std::sync::atomic::AtomicU64::new(idle_timeout_ms),
+        max_pending_bytes: std::sync::atomic::AtomicUsize::new(max_pending_bytes),
+        target: std::sync::Mutex::new(Some(runtime)),
+        loop_started: std::sync::atomic::AtomicBool::new(true),
+    });
+    spawn_managed_udp_loop(socket, managed);
+    Ok(())
+}

@@ -264,6 +264,14 @@ pub enum WorkerJob {
         batch: js::QueueBatch,
         reply: tokio::sync::oneshot::Sender<anyhow::Result<js::QueueDispatchResult>>,
     },
+    Connect {
+        queued_at: std::time::Instant,
+        entrypoint: Option<String>,
+        socket_id: u64,
+        remote_address: String,
+        local_address: String,
+        reply: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+    },
 }
 
 /// Temporary host seam required by the verbatim JS adapter. The runtime
