@@ -325,9 +325,11 @@
     if (Array.isArray(list)) {
       for (const listener of list) {
         if (listener && typeof listener.port === "number") {
-          (listener.protocol === "tcp" ? tcpPorts : udpPorts).declare(
-            listener.port,
-          );
+          if (listener.protocol === "tcp") {
+            tcpPorts.declare(listener.port);
+          } else if (listener.protocol === "udp") {
+            udpPorts.declare(listener.port);
+          }
         }
       }
     }

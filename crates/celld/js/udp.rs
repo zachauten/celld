@@ -390,17 +390,7 @@ mod tests {
     use crate::runtime::StatelessRuntime;
 
     fn test_runtime() -> &'static tokio::runtime::Runtime {
-        static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-        RT.get_or_init(|| {
-            crate::runtime::init_v8();
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .unwrap();
-            crate::asyncrt::set_host_handle(rt.handle().clone());
-            rt
-        })
+        crate::asyncrt::test_runtime()
     }
 
     fn start_stateless(src: &str, inbound_listeners: Vec<InboundListenerSpec>) -> StatelessRuntime {

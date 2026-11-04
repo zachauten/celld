@@ -3747,6 +3747,9 @@ const __rpcProject = (value) => {
     if (cached !== undefined) return cached;
     if (typeof v === "function" || v instanceof __cf.RpcTarget ||
         __stubMeta.has(v) || __svcMeta.has(v) || __doStubMeta.has(v) ||
+        (__celld.SipRequest && v instanceof __celld.SipRequest) ||
+        (__celld.SipResponse && v instanceof __celld.SipResponse) ||
+        (__celld.SipHeaders && v instanceof __celld.SipHeaders) ||
         v instanceof Headers || v instanceof Blob || v instanceof Request ||
         v instanceof Response || v instanceof ReadableStream ||
         v instanceof WritableStream || v instanceof AbortSignal ||
@@ -4316,6 +4319,27 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
       marker = __liftStream(v);
     } else if (v instanceof AbortSignal) {
       marker = __liftSignal(v);
+    } else if (__celld.SipRequest && v instanceof __celld.SipRequest) {
+      if (!allowCapabilities) return v;
+      marker = {
+        "__celld$sipreq": v.uri,
+        m: v.method,
+        h: [...v.headers],
+        b: v._bodyBytes,
+        t: v.txId,
+        p: v.peer,
+      };
+    } else if (__celld.SipResponse && v instanceof __celld.SipResponse) {
+      if (!allowCapabilities) return v;
+      marker = {
+        "__celld$sipres": v.status,
+        r: v.reason,
+        h: [...v.headers],
+        b: v._bodyBytes,
+      };
+    } else if (__celld.SipHeaders && v instanceof __celld.SipHeaders) {
+      if (!allowCapabilities) return v;
+      marker = { "__celld$siphdr": [...v] };
     }
     if (marker !== undefined) {
       lifted = true;
@@ -4503,6 +4527,26 @@ const __stubRevive = (value) => {
       return __reviveStream(v, wsId, false, handles);
     const sigId = v["__celld$sig"];
     if (sigId !== undefined) return __reviveSignal(v, sigId);
+    const sipHdr = v["__celld$siphdr"];
+    if (sipHdr !== undefined) return new __celld.SipHeaders(sipHdr);
+    const sipReq = v["__celld$sipreq"];
+    if (sipReq !== undefined) {
+      return new __celld.SipRequest(sipReq, {
+        method: v.m,
+        headers: v.h,
+        body: v.b,
+        txId: v.t,
+        peer: v.p,
+      });
+    }
+    const sipRes = v["__celld$sipres"];
+    if (sipRes !== undefined) {
+      return new __celld.SipResponse(sipRes, {
+        reason: v.r,
+        headers: v.h,
+        body: v.b,
+      });
+    }
     if (seen.has(v)) return v;
     seen.add(v);
     if (Array.isArray(v)) {
@@ -4539,7 +4583,7 @@ const __foreignStub = () => new Proxy(function () {}, {
 // methods and accessors are visible -- never own instance state
 // (env/ctx live there) and never Object.prototype.
 const __entrypointReserved = new Set([
-  "constructor", "fetch", "connect", "alarm", "scheduled",
+  "constructor", "fetch", "connect", "sip", "alarm", "scheduled",
   "webSocketMessage", "webSocketClose", "webSocketError", "dup",
 ]);
 const __entrypointResolve = (inst, prop) => {
@@ -5264,10 +5308,22 @@ class DurableObjectNamespace {
             : undefined,
         });
     };
+    const doSip = async (req) => {
+      if (!__celld.SipRequest || !(req instanceof __celld.SipRequest)) {
+        throw new TypeError("sip() expects a SipRequest instance");
+      }
+      return invoke(async () => {
+        const out = await __rpc_call(
+          scope, dispatchName ?? null, "sip", __rpcOut([req], true),
+        );
+        return __rpcDes(out);
+      });
+    };
     const stub = new Proxy(target, { get: (_target, prop) => {
       if (prop === "then") return undefined;
       if (Reflect.has(_target, prop)) return Reflect.get(_target, prop);
       if (prop === "fetch") return doFetch;
+      if (prop === "sip") return doSip;
       if (typeof prop !== "string") return undefined;
       if (__cell.compat.fetcherGetPutDelete &&
           (prop === "get" || prop === "put" || prop === "delete"))
@@ -5551,6 +5607,22 @@ __celld.__dispatchEntrypointScheduled = (name, ctrl) =>
 __celld.__dispatchEntrypointConnect = async (name, socketMetaJson) => {
   const socket = __celld.__fromInboundSocket(JSON.parse(socketMetaJson));
   await __dispatchEntrypointMethodInCurrentEvent(name, "connect", socket);
+};
+__celld.__dispatchEntrypointSip = async (name, reqJson, peerJson) => {
+  const reqObj = JSON.parse(reqJson);
+  const peerObj = peerJson ? JSON.parse(peerJson) : null;
+  const req = new __celld.SipRequest(reqObj.uri, {
+    method: reqObj.method,
+    headers: reqObj.headers,
+    body: new Uint8Array(reqObj.body || []),
+    txId: reqObj.tx_id,
+    peer: peerObj ? {
+      address: peerObj.address,
+      port: peerObj.port,
+      transport: peerObj.transport,
+    } : undefined,
+  });
+  return await __dispatchEntrypointMethodInCurrentEvent(name, "sip", req);
 };
 // A queue batch owns mutable settlement state only while its handler runs.
 // Keeping a batch alive after dispatch must not keep authority to settle its
@@ -5879,6 +5951,30 @@ __celld.__dispatchCellConnect = async (scope, socketMetaJson) => {
       throw new Error("Handler does not export a connect() function.");
     const socket = __celld.__fromInboundSocket(JSON.parse(socketMetaJson));
     await inst.connect(socket);
+  } finally {
+    __endActorEvent(actorEvent);
+  }
+};
+__celld.__dispatchCellSip = async (scope, reqJson, peerJson) => {
+  const actorEvent = __beginActorEvent(scope);
+  try {
+    const inst = await _readyInstance(scope);
+    if (typeof inst.sip !== "function")
+      throw new Error("Handler does not export a sip() function.");
+    const reqObj = JSON.parse(reqJson);
+    const peerObj = peerJson ? JSON.parse(peerJson) : null;
+    const req = new __celld.SipRequest(reqObj.uri, {
+      method: reqObj.method,
+      headers: reqObj.headers,
+      body: new Uint8Array(reqObj.body || []),
+      txId: reqObj.tx_id,
+      peer: peerObj ? {
+        address: peerObj.address,
+        port: peerObj.port,
+        transport: peerObj.transport,
+      } : undefined,
+    });
+    return await inst.sip(req);
   } finally {
     __endActorEvent(actorEvent);
   }
@@ -11514,5 +11610,19 @@ __celld.__readResponse = (r) => {
     headersJson: JSON.stringify(Array.from(r.headers)),
     wsTargetJson: JSON.stringify(wsTarget),
     workerSocketId,
+  };
+};
+__celld.__readSipResponse = (res) => {
+  if (res === undefined || res === null) {
+    return null;
+  }
+  if (!res || typeof res !== "object" || typeof res.status !== "number") {
+    throw new TypeError("sip handler must return a SipResponse or undefined");
+  }
+  return {
+    status: res.status,
+    reason: res.reason || null,
+    headers: [...(res.headers || [])],
+    bodyBytes: res._bodyBytes || (res.body ? new TextEncoder().encode(String(res.body)) : new Uint8Array(0)),
   };
 };

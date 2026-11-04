@@ -200,7 +200,8 @@ impl StatelessWorkerJob {
             }
             crate::WorkerJob::Rpc { .. }
             | crate::WorkerJob::Queue { .. }
-            | crate::WorkerJob::Connect { .. } => None,
+            | crate::WorkerJob::Connect { .. }
+            | crate::WorkerJob::Sip { .. } => None,
         };
         let cancellation = RequestCancellationGuard::new(lifetime);
         Self { job, cancellation }
@@ -493,6 +494,7 @@ pub enum StatelessVerb {
     Rpc,
     Queue,
     Connect,
+    Sip,
 }
 
 impl StatelessVerb {
@@ -502,6 +504,7 @@ impl StatelessVerb {
             Self::Rpc => anyhow!("stateless RPC task died: {error}"),
             Self::Queue => anyhow!("stateless queue task died: {error}"),
             Self::Connect => anyhow!("stateless connect task died: {error}"),
+            Self::Sip => anyhow!("stateless SIP task died: {error}"),
         }
     }
 
@@ -511,6 +514,7 @@ impl StatelessVerb {
             Self::Rpc => anyhow!("stateless Worker dropped RPC result"),
             Self::Queue => anyhow!("stateless Worker dropped queue result"),
             Self::Connect => anyhow!("stateless Worker dropped connect result"),
+            Self::Sip => anyhow!("stateless Worker dropped SIP result"),
         }
     }
 }
@@ -1822,6 +1826,24 @@ impl RuntimeManager {
             .await
     }
 
+    /// Run `sip(request)` on a Durable Object cell.
+    pub async fn cell_sip(
+        &self,
+        cell: String,
+        request: crate::sip::SipRequestWire,
+        peer: crate::sip::SipPeerWire,
+    ) -> anyhow::Result<Option<crate::sip::SipResponseWire>> {
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let job = CellJob::Sip {
+            scope: cell.clone(),
+            request,
+            peer,
+            reply,
+        };
+        self.cell_event(&cell, job, receive, "cell isolate dropped sip")
+            .await
+    }
+
     /// Run `webSocketOpen` in the facet `scope` that dialed `ws_id`. A write
     /// of the handler is proved by the facet's next output, as for
     /// `facet_ws_closed`.
@@ -2664,6 +2686,12 @@ impl StatelessTiming {
                 "celld.connect",
                 crate::telemetry::KIND_SERVER,
             ),
+            crate::WorkerJob::Sip { queued_at, .. } => (
+                *queued_at,
+                None,
+                "celld.sip",
+                crate::telemetry::KIND_SERVER,
+            ),
             crate::WorkerJob::Rpc { .. } => (
                 Instant::now(),
                 None,
@@ -2977,6 +3005,26 @@ impl StatelessRuntime {
                 socket_id,
                 remote_address,
                 local_address,
+                reply,
+            }
+        })
+        .await
+    }
+
+    /// Dispatch one inbound SIP event through the stateless isolate pool.
+    pub async fn sip(
+        &self,
+        entrypoint: Option<String>,
+        request: crate::sip::SipRequestWire,
+        peer: crate::sip::SipPeerWire,
+    ) -> anyhow::Result<Option<crate::sip::SipResponseWire>> {
+        let queued_at = Instant::now();
+        self.dispatch(StatelessVerb::Sip, move |reply| {
+            crate::WorkerJob::Sip {
+                queued_at,
+                entrypoint,
+                request,
+                peer,
                 reply,
             }
         })
@@ -3413,6 +3461,7 @@ async fn drive_cell_inner(
             CellJob::WsMessage { .. } => "celld.ws_message",
             CellJob::WsClosed { .. } => "celld.ws_close",
             CellJob::Connect { .. } => "celld.connect",
+            CellJob::Sip { .. } => "celld.sip",
             #[cfg(celld_internal_tests)]
             CellJob::SyncErrorForTest { .. } => "celld.sync_error_test",
         };

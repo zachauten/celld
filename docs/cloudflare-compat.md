@@ -33,6 +33,7 @@ An unsupported feature that does not cause an error is a defect.
 | Browser Rendering | **No** |
 | Email Workers | **No** |
 | [Python Workers](services/workers.md#python-workers) | **Partial** — `fetch` handlers on the Pyodide 0.28 runtime line |
+| [SIP](services/sip.md) | **celld extension** |
 
 ## Runtime APIs
 
@@ -55,6 +56,7 @@ An unsupported feature that does not cause an error is a defect.
 | [Cache](#cache) | **Partial** |
 | HTMLRewriter | **Yes** |
 | [TCP and UDP sockets](#tcp-and-udp-sockets) | **Yes** |
+| [SIP](#sip) | **celld extension** |
 | EventSource | **Yes** |
 | MessageChannel | **Yes** |
 | BroadcastChannel | **No** |
@@ -85,10 +87,14 @@ Only the binding types in the [services table](#services) are available.
 - Workers and Durable Objects support `connect(socket, env, ctx)` for inbound
   UDP flows configured via `triggers.udp` in `wrangler.jsonc` or `--udp-listen`
   (`CELLD_UDP_ADDR`).
+- Workers and Durable Objects support `sip(request, env, ctx)` for inbound SIP
+  requests (RFC 3261) received over TCP or UDP on the node SIP listener.
 - The `tail` and `email` handlers are unavailable.
 
 ### [RPC](https://developers.cloudflare.com/workers/runtime-apis/rpc/)
 
+- Durable Object stubs support `stub.sip(request)` to dispatch SIP requests
+  directly to a target cell.
 - An RPC stub cannot cross an isolate boundary.
 - An `AbortSignal` in a Durable Object RPC call does not cross a node boundary.
 - A remote RPC retries only when the failed peer attempt did not start the
@@ -198,6 +204,21 @@ celld provides an always-miss cache because it has no shared edge cache.
 - celld verifies a TLS server against its bundled Mozilla root store.
 - celld does not block the destination ports that Cloudflare blocks. The fleet
   network controls the egress policy.
+
+### SIP
+
+celld provides built-in SIP (Session Initiation Protocol, RFC 3261) support via
+the `celld:sip` module:
+
+- `import { SipRequest, SipResponse, SipHeaders, send } from "celld:sip"`
+- `SipRequest` and `SipResponse` provide standard access to SIP method, URI, status
+  code, headers, and payload body.
+- Retransmission absorption: celld absorbs duplicate SIP requests (retransmitting the
+  last response) and absorbs non-2xx ACKs at the Rust transport layer.
+- Retransmission on outbound: `send(request)` automatically manages client transaction
+  timers and retransmissions over UDP, resolving to the final `SipResponse`.
+- Deferred responses: `request.respond(response)` or `request.reply(status, reason, headers, body)`
+  allows sending a SIP response asynchronously after the `sip` handler promise settles.
 
 ### BroadcastChannel
 

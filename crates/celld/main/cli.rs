@@ -15,6 +15,7 @@ pub(crate) struct Settings {
     pub(crate) listen: celld::startup::Listen,
     pub(crate) internal_listen: celld::startup::Listen,
     pub(crate) udp_listen: Vec<String>,
+    pub(crate) sip_listen: Option<String>,
     pub(crate) advertise: Option<String>,
     pub(crate) unsafe_public_advertise: bool,
     /// Whether forwarded scheme and host headers can set `request.url`.
@@ -120,6 +121,8 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .collect();
+    let configured_sip_listen = env("CELLD_SIP_ADDR");
+    let no_sip = celld::env_vars::flag("CELLD_NO_SIP", false)?;
     let configured_advertise = env("CELLD_ADVERTISE");
     if !diagnose
         && arguments.is_empty()
@@ -129,6 +132,7 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
         && configured_listen.is_none()
         && configured_internal_listen.is_none()
         && configured_udp_listen.is_empty()
+        && configured_sip_listen.is_none()
         && configured_advertise.is_none()
     {
         return Ok(Action::Help);
@@ -157,6 +161,11 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
             .map(celld::startup::Listen::Explicit)
             .unwrap_or(celld::startup::Listen::LoopbackEphemeral),
         udp_listen: configured_udp_listen,
+        sip_listen: if no_sip {
+            None
+        } else {
+            configured_sip_listen.or_else(|| Some("0.0.0.0:5060".to_string()))
+        },
         advertise: configured_advertise,
         unsafe_public_advertise: celld::env_vars::flag("CELLD_UNSAFE_PUBLIC_ADVERTISE", false)?,
         trust_forwarded_headers: celld::env_vars::flag("CELLD_TRUST_FORWARDED_HEADERS", false)?,
@@ -209,6 +218,17 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
                 addr.parse::<std::net::SocketAddr>()
                     .map_err(|err| anyhow::anyhow!("invalid --udp-listen address {addr:?}: {err}"))?;
                 settings.udp_listen.push(addr);
+            }
+            "--sip-listen" => {
+                let addr = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--sip-listen requires a value"))?;
+                addr.parse::<std::net::SocketAddr>()
+                    .map_err(|err| anyhow::anyhow!("invalid --sip-listen address {addr:?}: {err}"))?;
+                settings.sip_listen = Some(addr);
+            }
+            "--no-sip" => {
+                settings.sip_listen = None;
             }
             "--advertise" => {
                 settings.advertise = Some(
@@ -313,6 +333,8 @@ OPTIONS:
   --region REGION        Storage region (default: AWS_REGION or us-east-1)
   --listen IP:PORT       Public Worker listener (default: 127.0.0.1:8080;
                          a non-loopback address requires --internal-listen)
+  --sip-listen IP:PORT   SIP listener on TCP and UDP (default: 0.0.0.0:5060)
+  --no-sip               Disable the SIP listener
   --internal-listen IP:PORT
                          Peer and unauthenticated operator listener
                          (default: 127.0.0.1:0)
@@ -344,6 +366,8 @@ ENVIRONMENT:
   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN
                                   Explicit credentials in the standard AWS chain
   CELLD_ADDR                      Public Worker listener; same as --listen
+  CELLD_SIP_ADDR                  SIP listener address; same as --sip-listen
+  CELLD_NO_SIP                    `1` disables the SIP listener; same as --no-sip
   CELLD_INTERNAL_ADDR             Peer and operator listener; same as --internal-listen
   CELLD_ADVERTISE                 Peer-reachable address; same as --advertise
   CELLD_UNSAFE_PUBLIC_ADVERTISE   `1` permits a literal public IP in

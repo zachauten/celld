@@ -40,6 +40,9 @@ supports, one service or API at a time:
   `connect(socket, env, ctx)` handler
 - `udp-dgram/` — a UDP server virtualized over inbound listeners with
   `node:dgram` and `cloudflare:node`'s `connectHandler`
+- `sip-registrar/` — an inbound and outbound SIP registrar/proxy using `celld:sip`,
+  `sip(request, env, ctx)` handler, and Durable Object `stub.sip(request)`
+- `sip-server/` — a simple SIP UAS server that handles calls (`INVITE` -> `200 OK` -> `ACK` -> `BYE`), tested with SIPp
 
 Deploy an example from its directory to the same bucket the nodes use:
 

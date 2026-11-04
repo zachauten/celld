@@ -139,6 +139,7 @@ the Cloudflare service.
 - [Static assets](services/static-assets.md)
 - [Dynamic Workers](services/dynamic-workers.md)
 - [Containers](services/containers.md)
+- [SIP](services/sip.md)
 
 ## Install
 
@@ -646,6 +647,8 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `AZURE_AUTHORITY_HOST`, `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_FEDERATED_TOKEN_FILE` | The AKS workload identity environment. The authority must be the public Azure host |
 | `AZURE_STORAGE_USE_EMULATOR` | Set to `true` to develop against Azurite |
 | `CELLD_ADDR` | The public Worker listener. The same as `--listen` |
+| `CELLD_SIP_ADDR` | The SIP listener address for TCP and UDP (default: `0.0.0.0:5060`). The same as `--sip-listen` |
+| `CELLD_NO_SIP` | Set to `1` to disable the SIP listener entirely. The same as `--no-sip` |
 | `CELLD_INTERNAL_ADDR` | The peer and operator listener. The same as `--internal-listen` |
 | `CELLD_ADVERTISE` | The internal address that peers can reach. The same as `--advertise` |
 | `CELLD_UNSAFE_PUBLIC_ADVERTISE` | Set to `1` to permit a literal public IP in `CELLD_ADVERTISE`. It does not resolve a DNS name or restrict the internal listener |

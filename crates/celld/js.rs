@@ -657,6 +657,12 @@ pub enum CellJob {
         local_address: String,
         reply: tokio::sync::oneshot::Sender<Result<Option<u64>>>,
     },
+    Sip {
+        scope: String,
+        request: crate::sip::SipRequestWire,
+        peer: crate::sip::SipPeerWire,
+        reply: tokio::sync::oneshot::Sender<Result<Option<crate::sip::SipResponseWire>>>,
+    },
     #[cfg(celld_internal_tests)]
     SyncErrorForTest {
         scope: String,
@@ -677,7 +683,8 @@ impl CellJob {
             | CellJob::WsMessage { scope, .. }
             | CellJob::WsClosed { scope, .. }
             | CellJob::Alarm { scope, .. }
-            | CellJob::Connect { scope, .. } => scope,
+            | CellJob::Connect { scope, .. }
+            | CellJob::Sip { scope, .. } => scope,
             #[cfg(celld_internal_tests)]
             CellJob::SyncErrorForTest { scope, .. } => scope,
         }
@@ -724,6 +731,7 @@ impl CellJob {
                 udp::free(socket_id);
                 drop(reply.send(Err(error)));
             }
+            CellJob::Sip { reply, .. } => drop(reply.send(Err(error))),
             #[cfg(celld_internal_tests)]
             CellJob::SyncErrorForTest { reply, .. } => drop(reply.send(Err(error))),
         }
@@ -2948,6 +2956,7 @@ pub enum Answer {
     Rpc(tokio::sync::oneshot::Sender<Result<Vec<u8>>>),
     Queue(tokio::sync::oneshot::Sender<Result<QueueDispatchResult>>),
     Connect(tokio::sync::oneshot::Sender<Result<()>>),
+    Sip(tokio::sync::oneshot::Sender<Result<Option<crate::sip::SipResponseWire>>>),
     /// A DO method call, which answers a value rather than a response.
     CellRpc(tokio::sync::oneshot::Sender<Result<RpcOutcome>>),
     /// A `webSocketMessage`, which answers the frames the output gate held
@@ -3066,6 +3075,7 @@ impl Answer {
             Answer::Rpc(reply) => send_answer_after_arm_gates(reply, Err(error), gates),
             Answer::Queue(reply) => send_answer_after_arm_gates(reply, Err(error), gates),
             Answer::Connect(reply) => send_answer_after_arm_gates(reply, Err(error), gates),
+            Answer::Sip(reply) => send_answer_after_arm_gates(reply, Err(error), gates),
             Answer::CellRpc(reply) => send_answer_after_arm_gates(reply, Err(error), gates),
             Answer::WsMessage(reply) => send_answer_after_arm_gates(reply, Err(error), gates),
             Answer::Ack(reply) => send_answer_after_arm_gates(reply, Err(error), gates),
@@ -3421,6 +3431,10 @@ impl InFlight {
                 send_and_end(tc, &self.context, reply, read)
             }
             Answer::Connect(reply) => send_and_end(tc, &self.context, reply, Ok(())),
+            Answer::Sip(reply) => {
+                let read = read_sip_response(tc, value);
+                send_and_end(tc, &self.context, reply, read)
+            }
             Answer::CellRpc(reply) => {
                 let outcome = self
                     .gate_positions()
@@ -4226,7 +4240,9 @@ impl Worker {
             | crate::WorkerJob::Rpc {
                 invocation_limits, ..
             } => *invocation_limits,
-            crate::WorkerJob::Queue { .. } | crate::WorkerJob::Connect { .. } => None,
+            crate::WorkerJob::Queue { .. }
+            | crate::WorkerJob::Connect { .. }
+            | crate::WorkerJob::Sip { .. } => None,
         };
         let initial_limits =
             effective_resource_limits(inner.runtime_state.resource_limits, invocation_limits);
@@ -4579,6 +4595,21 @@ fn begin<'s>(
                 socket_id,
                 &remote_address,
                 &local_address,
+                reply,
+            );
+        }
+        crate::WorkerJob::Sip {
+            entrypoint,
+            request,
+            peer,
+            reply,
+            ..
+        } => {
+            return begin_sip(
+                tc,
+                entrypoint.as_deref(),
+                request,
+                peer,
                 reply,
             );
         }
@@ -5098,6 +5129,75 @@ fn begin_connect(
     }
 }
 
+/// Start an inbound SIP `sip(request, env, ctx)` handler's first turn.
+fn begin_sip(
+    tc: &mut v8::PinScope,
+    entrypoint: Option<&str>,
+    request: crate::sip::SipRequestWire,
+    peer: crate::sip::SipPeerWire,
+    reply: tokio::sync::oneshot::Sender<Result<Option<crate::sip::SipResponseWire>>>,
+) -> Begun {
+    let context = IoContext::with_resource_limits(actor_runtime_state(tc).resource_limits);
+    let guard = CurrentGuard::enter(context.clone());
+    context.begin_cpu_turn();
+    let started = (|| {
+        let dispatch = internal_function(tc, "__dispatchEntrypointSip")?;
+        let entrypoint = v8::String::new(tc, entrypoint.unwrap_or("default")).unwrap();
+        let req_json = serde_json::to_string(&request)?;
+        let req_str = v8::String::new(tc, &req_json).unwrap();
+        let peer_json = serde_json::to_string(&peer)?;
+        let peer_str = v8::String::new(tc, &peer_json).unwrap();
+        let recv = v8::undefined(tc).into();
+        begin_event_context(tc)?;
+        let ret = dispatch
+            .call(tc, recv, &[entrypoint.into(), req_str.into(), peer_str.into()])
+            .ok_or_else(|| anyhow!("sip dispatch threw"))?;
+        match ret.try_cast::<v8::Promise>() {
+            Ok(promise) => Ok(promise),
+            Err(_) => resolved_promise(tc, ret),
+        }
+    })();
+    match started {
+        Ok(promise) => {
+            tc.perform_microtask_checkpoint();
+            let entry = InFlight {
+                runtime_state: actor_runtime_state(tc),
+                promise: v8::Global::new(tc, promise),
+                context,
+                scope: None,
+                writes_before: None,
+                request_id: None,
+                active_request_id: None,
+                reply: Some(Answer::Sip(reply)),
+                gated_reply: None,
+                background: None,
+                completed_cell_event: false,
+                ops: std::collections::HashSet::new(),
+                io_context_ops: std::collections::HashSet::new(),
+                unrefed_ops: std::collections::HashSet::new(),
+                alarm: None,
+                started: Instant::now(),
+                trace: None,
+                failure: None,
+                tail_report: None,
+            };
+            drop(guard);
+            Begun::Running(Box::new(entry))
+        }
+        Err(error) => {
+            let _ = end_event_context(tc);
+            let cpu_error = context.finish_cpu_turn().err().map(anyhow::Error::msg);
+            let error = take_execution_termination(tc)
+                .or(cpu_error)
+                .unwrap_or(error);
+            context.close_sockets();
+            drop(guard);
+            let _ = reply.send(Err(error));
+            Begun::Nothing
+        }
+    }
+}
+
 /// for the JSON flavor, a `Uint8Array` for structured clone.
 fn rpc_data_value<'s>(scope: &mut v8::PinScope<'s, '_>, data: RpcData) -> v8::Local<'s, v8::Value> {
     match data {
@@ -5575,6 +5675,24 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             let recv = v8::undefined(tc).into();
             f.call(tc, recv, &arguments)
                 .ok_or_else(|| anyhow!("dispatchCellConnect threw"))
+        }),
+        CellJob::Sip {
+            scope,
+            request,
+            peer,
+            reply,
+        } => start_cell_event(tc, &scope, Answer::Sip(reply), None, None, false, |tc| {
+            let f = internal_function(tc, "__dispatchCellSip")?;
+            let req_json = serde_json::to_string(&request)?;
+            let peer_json = serde_json::to_string(&peer)?;
+            let arguments = [
+                v8::String::new(tc, &scope).unwrap().into(),
+                v8::String::new(tc, &req_json).unwrap().into(),
+                v8::String::new(tc, &peer_json).unwrap().into(),
+            ];
+            let recv = v8::undefined(tc).into();
+            f.call(tc, recv, &arguments)
+                .ok_or_else(|| anyhow!("dispatchCellSip threw"))
         }),
         #[cfg(celld_internal_tests)]
         CellJob::SyncErrorForTest {
@@ -7050,6 +7168,8 @@ ops! { OP_NAMES, install_op_functions,
         "__zlib_stream_push" => zlib::op_zlib_stream_push,
         "__zlib_stream_end" => zlib::op_zlib_stream_end,
         "__zlib_stream_drop" => zlib::op_zlib_stream_drop,
+        "__sip_send" => op_sip_send,
+        "__sip_respond" => op_sip_respond,
 }
 
 #[cfg(celld_internal_tests)]
@@ -7139,6 +7259,59 @@ fn rejected_promise<'s>(
     let exception = v8::Exception::error(scope, message);
     resolver.reject(scope, exception);
     promise.into()
+}
+
+fn op_sip_respond(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let tx_id = args.get(0).to_integer(scope).map(|i| i.value() as u64).unwrap_or(0);
+    let raw = args.get(1).to_rust_string_lossy(scope);
+    let response: crate::sip::SipResponseWire = match serde_json::from_str(&raw) {
+        Ok(r) => r,
+        Err(err) => return loader_throw(scope, &format!("op_sip_respond invalid json: {err}")),
+    };
+    let async_id = asyncrt::enqueue(async move {
+        crate::sip::respond_to_transaction(tx_id, response)
+            .await
+            .map(|_| String::new())
+            .map_err(|e| e.to_string())
+    });
+    rv.set(promise_for(scope, async_id));
+}
+
+fn op_sip_send(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let raw = args.get(0).to_rust_string_lossy(scope);
+    let request: crate::sip::SipRequestWire = match serde_json::from_str(&raw) {
+        Ok(r) => r,
+        Err(err) => return loader_throw(scope, &format!("op_sip_send invalid json: {err}")),
+    };
+    let destination = if args.get(1).is_string() {
+        Some(args.get(1).to_rust_string_lossy(scope))
+    } else {
+        None
+    };
+    let forced_transport = if args.get(2).is_string() {
+        match args.get(2).to_rust_string_lossy(scope).to_lowercase().as_str() {
+            "tcp" => Some(celld_logic::sip::SipTransport::Tcp),
+            "udp" => Some(celld_logic::sip::SipTransport::Udp),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let async_id = asyncrt::enqueue(async move {
+        let resp = crate::sip::send_outbound_request(request, destination, forced_transport)
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string(&resp).map_err(|e| e.to_string())
+    });
+    rv.set(promise_for(scope, async_id));
 }
 
 fn op_queue_dispatch(
@@ -12840,6 +13013,75 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<
         write_position: None,
         observed_position: None,
     })
+}
+
+fn read_sip_response(
+    scope: &mut v8::PinScope,
+    ret: v8::Local<v8::Value>,
+) -> Result<Option<crate::sip::SipResponseWire>> {
+    let f = internal_function(scope, "__readSipResponse")?;
+    let recv = v8::undefined(scope).into();
+    let out = f
+        .call(scope, recv, &[ret])
+        .ok_or_else(|| anyhow!("readSipResponse threw"))?;
+    if out.is_null_or_undefined() {
+        return Ok(None);
+    }
+    let out = out
+        .to_object(scope)
+        .ok_or_else(|| anyhow!("readSipResponse returned non-object"))?;
+    let sk = v8::String::new(scope, "status").unwrap();
+    let rk = v8::String::new(scope, "reason").unwrap();
+    let hk = v8::String::new(scope, "headers").unwrap();
+    let bk = v8::String::new(scope, "bodyBytes").unwrap();
+
+    let status = out
+        .get(scope, sk.into())
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(200) as u16;
+    let reason = out
+        .get(scope, rk.into())
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| "OK".to_string());
+    let mut headers = Vec::new();
+    if let Some(h_val) = out.get(scope, hk.into()) {
+        if let Ok(arr) = v8::Local::<v8::Array>::try_from(h_val) {
+            for i in 0..arr.length() {
+                if let Some(entry) = arr.get_index(scope, i) {
+                    if let Ok(entry_arr) = v8::Local::<v8::Array>::try_from(entry) {
+                        if entry_arr.length() >= 2 {
+                            let k = entry_arr
+                                .get_index(scope, 0)
+                                .map(|v| v.to_rust_string_lossy(scope))
+                                .unwrap_or_default();
+                            let v = entry_arr
+                                .get_index(scope, 1)
+                                .map(|v| v.to_rust_string_lossy(scope))
+                                .unwrap_or_default();
+                            headers.push((k, v));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let body = out
+        .get(scope, bk.into())
+        .and_then(|v| v8::Local::<v8::ArrayBufferView>::try_from(v).ok())
+        .map(|view| {
+            let mut buf = vec![0u8; view.byte_length()];
+            view.copy_contents(&mut buf);
+            buf
+        })
+        .unwrap_or_default();
+
+    Ok(Some(crate::sip::SipResponseWire {
+        status,
+        reason,
+        headers,
+        body,
+    }))
 }
 
 #[cfg(celld_internal_tests)]

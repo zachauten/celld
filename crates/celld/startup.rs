@@ -108,6 +108,13 @@ pub struct BoundInternalListener {
     pub advertise: Advertise,
 }
 
+#[derive(Debug)]
+pub struct BoundSipListener {
+    pub udp: tokio::net::UdpSocket,
+    pub tcp: TcpListener,
+    pub listen: SocketAddr,
+}
+
 /// Descriptors one resident cell holds: its SQLite database, WAL, and shared-
 /// memory file, plus what replication keeps open for them. Measured at ~7 on
 /// Linux; budgeted at 8.
@@ -251,6 +258,32 @@ pub async fn bind_internal_listener(
         listener: bound.listener,
         listen,
         advertise,
+    })
+}
+
+pub async fn bind_sip_listener(address_str: &str) -> anyhow::Result<BoundSipListener> {
+    let address: SocketAddr = address_str
+        .parse()
+        .with_context(|| format!("invalid --sip-listen address {address_str:?}"))?;
+
+    let std_udp = std::net::UdpSocket::bind(address)
+        .with_context(|| format!("bind SIP UDP listener {address}"))?;
+    std_udp
+        .set_nonblocking(true)
+        .with_context(|| format!("set nonblocking on SIP UDP listener {address}"))?;
+    let bound_addr = std_udp
+        .local_addr()
+        .context("read bound SIP UDP listener address")?;
+
+    let tcp = bind_tcp_listener(bound_addr)
+        .with_context(|| format!("bind SIP TCP listener {bound_addr}"))?;
+    let udp = tokio::net::UdpSocket::from_std(std_udp)
+        .with_context(|| format!("register SIP UDP listener {bound_addr} with tokio"))?;
+
+    Ok(BoundSipListener {
+        udp,
+        tcp,
+        listen: bound_addr,
     })
 }
 

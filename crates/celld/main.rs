@@ -3570,7 +3570,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             // and an operator should not read this line as a running listener.
             // These reach the terminal through `fleet::diagnose`, so that one
             // `Output` renders every check and `--json` stays parseable.
-            let preamble = vec![
+            let mut preamble = vec![
                 celld::fleet::Check::ok(
                     format!("listen {}", ingress.listen),
                     "bind check; diagnose does not serve",
@@ -3587,6 +3587,13 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     ),
                 ),
             ];
+            if let Some(sip_listen) = &settings.sip_listen {
+                let bound = celld::startup::bind_sip_listener(sip_listen).await?;
+                preamble.push(celld::fleet::Check::ok(
+                    format!("sip listen {}", bound.listen),
+                    "bind check; diagnose does not serve",
+                ));
+            }
             let managed_storage = if settings.control_plane {
                 match celld::control_plane::installation_storage().context(
                     "managed diagnostics require an existing enrollment; run `celld --control-plane` first",
@@ -3665,6 +3672,11 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     let listen = ingress.listen.to_string();
     let listener = ingress.listener;
     let internal_listener = internal.listener;
+    let sip_listener = if let Some(sip_listen) = &settings.sip_listen {
+        Some(celld::startup::bind_sip_listener(sip_listen).await?)
+    } else {
+        None
+    };
     let mut adapter_credential_version = None;
     let managed_storage = if settings.control_plane {
         if let Some(spec) = settings.bucket.take() {
@@ -4728,6 +4740,18 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         internal_listener.local_addr()?,
         app.advertise
     ))?;
+    if let Some(sip) = &sip_listener {
+        celld::cli_output::Output::new(celld::cli_output::Format::Text).line(format_args!(
+            "celld sip listening on {} (udp+tcp)",
+            sip.listen,
+        ))?;
+    }
+    if let Some(sip) = sip_listener {
+        let sip_app = app.clone();
+        let runtime_provider: Arc<dyn Fn() -> Option<celld::runtime::StatelessRuntime> + Send + Sync> =
+            Arc::new(move || sip_app.runtime.as_ref().map(|r| r.generation().stateless()));
+        celld::sip::start_sip_server(sip.udp.into(), sip.tcp, sip.listen, runtime_provider).await?;
+    }
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel();
     #[cfg(all(test, celld_internal_tests))]
     if shutdown_accept_failure_test_active {

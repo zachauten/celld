@@ -92,6 +92,7 @@ pub mod r2_cli;
 pub(crate) mod r2_store;
 pub mod replication;
 pub mod runtime;
+pub mod sip;
 pub mod startup;
 pub mod storage;
 pub mod telemetry;
@@ -271,6 +272,13 @@ pub enum WorkerJob {
         remote_address: String,
         local_address: String,
         reply: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+    },
+    Sip {
+        queued_at: std::time::Instant,
+        entrypoint: Option<String>,
+        request: sip::SipRequestWire,
+        peer: sip::SipPeerWire,
+        reply: tokio::sync::oneshot::Sender<anyhow::Result<Option<sip::SipResponseWire>>>,
     },
 }
 

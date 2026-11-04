@@ -31,6 +31,7 @@ pub mod rebalance;
 pub mod restore;
 pub mod routing;
 pub mod schedule;
+pub mod sip;
 pub mod sqlite;
 pub mod sweep;
 pub mod wake;

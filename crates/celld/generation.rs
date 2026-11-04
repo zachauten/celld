@@ -319,6 +319,10 @@ impl Generation {
         &self.script_name
     }
 
+    pub fn stateless(&self) -> crate::runtime::StatelessRuntime {
+        self.stateless.clone()
+    }
+
     /// The asset resolver of the named script, if that script deployed
     /// assets.
     pub fn assets(&self, script: &str) -> Option<&AssetResolver> {

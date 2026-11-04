@@ -39,6 +39,7 @@ static_source!(COMPRESSION_STREAMS_SOURCE, "compression_streams.js");
 static_source!(BYTE_STREAMS_SOURCE, "byte_streams.js");
 static_source!(SET_IMMEDIATE_SOURCE, "set_immediate.js");
 static_source!(URL_PATTERN_SOURCE, "url_pattern.js");
+static_source!(SIP_SOURCE, "sip.js");
 
 #[cfg(all(test, celld_internal_tests))]
 static INTERNAL_MODULE_SOURCES: &[(&str, &v8::OneByteConst)] = &[
@@ -66,6 +67,7 @@ static INTERNAL_MODULE_SOURCES: &[(&str, &v8::OneByteConst)] = &[
     ("byte_streams.js", &BYTE_STREAMS_SOURCE),
     ("set_immediate.js", &SET_IMMEDIATE_SOURCE),
     ("url_pattern.js", &URL_PATTERN_SOURCE),
+    ("sip.js", &SIP_SOURCE),
 ];
 
 #[cfg(all(test, celld_internal_tests))]
@@ -240,7 +242,10 @@ fn modreg(scope: &mut v8::PinScope) -> Arc<ModuleRegistry> {
 /// or a bare node builtin)? esbuild bundles every npm dep inline and leaves
 /// only builtins external, so a remaining bare specifier is a node builtin.
 fn is_external(spec: &str) -> bool {
-    if spec.starts_with("node:") || spec.starts_with("cloudflare:") || spec == PYTHON_HOST_SPECIFIER
+    if spec.starts_with("node:")
+        || spec.starts_with("cloudflare:")
+        || spec.starts_with("celld:")
+        || spec == PYTHON_HOST_SPECIFIER
     {
         return true;
     }
@@ -454,6 +459,11 @@ const LAZY_MODULES: &[LazyModule] = &[
         specs: &["cloudflare:node"],
         global: "__cfNode",
         source: &NODE_DGRAM_SOURCE,
+    },
+    LazyModule {
+        specs: &["celld:sip"],
+        global: "__sipModule",
+        source: &SIP_SOURCE,
     },
 ];
 
