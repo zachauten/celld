@@ -160,6 +160,17 @@ pub mod conformance_sim_cell_host {
     include!(env!("CELLD_CONFORMANCE_SIM_CELL_HOST_TESTS"));
 }
 
+#[cfg(celld_internal_tests)]
+#[allow(clippy::disallowed_methods)]
+pub mod sim {
+    pub mod oracle {
+        include!("sim/oracle.rs");
+    }
+    pub mod world {
+        include!("sim/world.rs");
+    }
+}
+
 #[cfg(all(test, celld_internal_tests))]
 #[allow(clippy::disallowed_methods)]
 pub(crate) mod conformance_world_s1_tests {

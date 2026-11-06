@@ -3382,6 +3382,8 @@ fn shutdown_accept_failure_test_action() -> Action {
         advertise: None,
         unsafe_public_advertise: false,
         trust_forwarded_headers: false,
+        udp_listen: Vec::new(),
+        sip_listen: None,
         dev_store: None,
     })
 }

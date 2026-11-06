@@ -161,6 +161,27 @@ pub struct Config {
     pub pressure: pressure::PressureConfig,
 }
 
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            max_resident: 100,
+            max_activations: 10,
+            max_evictions: 4,
+            max_releases: 4,
+            max_outbound_websockets: 16,
+            ownership_on_evict: OwnershipOnEvict::Release,
+            require_node_lease: false,
+            peer_protocol: 1,
+            operation_deadline_ms: Some(5000),
+            owner_log_recovery_backoff_ms: 1000,
+            owner_log_recovery_attempts: 3,
+            alarm_resident_ms: 1000,
+            idle_evict_ms: None,
+            pressure: pressure::PressureConfig::default(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnerRecord {
     /// `None` is a deliberately released, fenced record. Epochs never reset.

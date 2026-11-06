@@ -11,7 +11,7 @@ use crate::runtime::RuntimeManager;
 #[derive(Clone)]
 pub(crate) enum CellHost {
     Engine(RuntimeManager),
-    #[cfg(all(test, celld_internal_tests))]
+    #[cfg(celld_internal_tests)]
     Scripted(crate::conformance_sim_cell_host::SimCellHost),
 }
 
@@ -31,7 +31,7 @@ impl CellHost {
     ) -> anyhow::Result<crate::engine_api::HttpResponse> {
         match self {
             Self::Engine(runtime) => runtime.fetch_cell(cell, name, request, cancel).await,
-            #[cfg(all(test, celld_internal_tests))]
+            #[cfg(celld_internal_tests)]
             Self::Scripted(runtime) => {
                 runtime
                     .fetch_cell_for_world(cell, name, request, cancel)
@@ -43,7 +43,7 @@ impl CellHost {
     pub(crate) fn local_reload_cells(&self) -> anyhow::Result<Vec<celld_logic::LocalCell>> {
         match self {
             Self::Engine(runtime) => runtime.local_reload_cells(),
-            #[cfg(all(test, celld_internal_tests))]
+            #[cfg(celld_internal_tests)]
             Self::Scripted(runtime) => runtime.local_reload_cells(),
         }
     }
@@ -55,7 +55,7 @@ impl CellHost {
     ) -> anyhow::Result<celld_logic::RestoreOutcome> {
         match self {
             Self::Engine(runtime) => runtime.restore_cell(cell, spec).await,
-            #[cfg(all(test, celld_internal_tests))]
+            #[cfg(celld_internal_tests)]
             Self::Scripted(runtime) => runtime.restore_cell(cell, spec).await,
         }
     }
@@ -73,7 +73,7 @@ impl CellHost {
             // The scripted host maps its deterministic isolate pool to heap
             // identities on the generation a node boots with; no scripted
             // world adopts another.
-            #[cfg(all(test, celld_internal_tests))]
+            #[cfg(celld_internal_tests)]
             Self::Scripted(runtime) => runtime
                 .start_cell(cell, epoch, fresh)
                 .await
@@ -87,7 +87,7 @@ impl CellHost {
     pub(crate) async fn swap_out_cell(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
         match self {
             Self::Engine(runtime) => runtime.swap_out_cell(cell, epoch).await,
-            #[cfg(all(test, celld_internal_tests))]
+            #[cfg(celld_internal_tests)]
             Self::Scripted(runtime) => runtime.swap_out_cell(cell, epoch).await,
         }
     }
@@ -95,7 +95,7 @@ impl CellHost {
     pub(crate) fn publish_cell(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
         match self {
             Self::Engine(runtime) => runtime.publish_cell(cell, epoch),
-            #[cfg(all(test, celld_internal_tests))]
+            #[cfg(celld_internal_tests)]
             Self::Scripted(runtime) => runtime.publish_cell(cell, epoch),
         }
     }
@@ -112,7 +112,7 @@ impl CellHost {
             // store, so it takes the same gate. Letting it skip the gate made
             // the gate unreachable from the deterministic worlds, which is
             // why no case noticed when the pre-close check was removed.
-            #[cfg(all(test, celld_internal_tests))]
+            #[cfg(celld_internal_tests)]
             Self::Scripted(runtime) => runtime.ensure_durable(cell, epoch, revocable).await,
         }
     }
@@ -125,7 +125,7 @@ impl CellHost {
     ) -> anyhow::Result<(u64, celld_logic::ProofSource)> {
         match self {
             Self::Engine(runtime) => runtime.await_durable(cell, epoch, position).await,
-            #[cfg(all(test, celld_internal_tests))]
+            #[cfg(celld_internal_tests)]
             Self::Scripted(runtime) => runtime.await_durable(cell, epoch, position).await,
         }
     }
@@ -138,7 +138,7 @@ impl CellHost {
     ) -> anyhow::Result<()> {
         match self {
             Self::Engine(runtime) => runtime.stop_cell(cell, epoch, mode).await,
-            #[cfg(all(test, celld_internal_tests))]
+            #[cfg(celld_internal_tests)]
             Self::Scripted(runtime) => runtime.stop_cell(cell, epoch, mode).await,
         }
     }
@@ -146,7 +146,7 @@ impl CellHost {
     pub(crate) fn abort_activity(&self, request_id: crate::js::RequestId) {
         match self {
             Self::Engine(_) => crate::js::abort_request_for_shutdown(request_id),
-            #[cfg(all(test, celld_internal_tests))]
+            #[cfg(celld_internal_tests)]
             Self::Scripted(_) => {}
         }
     }
@@ -161,7 +161,7 @@ impl CellHost {
         match self {
             Self::Engine(runtime) => runtime
                 .with_alarm_snapshot(cell, |alarm| f(alarm, runtime.alarm_covered(cell, alarm))),
-            #[cfg(all(test, celld_internal_tests))]
+            #[cfg(celld_internal_tests)]
             Self::Scripted(runtime) => runtime.with_alarm(cell, f),
         }
     }
@@ -174,7 +174,7 @@ impl CellHost {
     ) -> Option<(celld_logic::wake::AlarmSnapshot, bool)> {
         match self {
             Self::Engine(_) => Some(self.with_alarm(cell, |alarm, covered| (alarm, covered))),
-            #[cfg(all(test, celld_internal_tests))]
+            #[cfg(celld_internal_tests)]
             Self::Scripted(runtime) => runtime
                 .observes_activity_alarms()
                 .then(|| self.with_alarm(cell, |alarm, covered| (alarm, covered))),
@@ -190,7 +190,7 @@ impl CellHost {
         cell: &str,
         alarm: celld_logic::wake::AlarmSnapshot,
     ) -> Option<(celld_logic::wake::AlarmSnapshot, bool)> {
-        #[cfg(all(test, celld_internal_tests))]
+        #[cfg(celld_internal_tests)]
         if matches!(self, Self::Scripted(host) if !host.observes_activity_alarms()) {
             return None;
         }
@@ -211,7 +211,7 @@ impl CellHost {
     ) -> anyhow::Result<(celld_logic::wake::AlarmSnapshot, bool, Option<u64>)> {
         match self {
             Self::Engine(runtime) => runtime.fire_alarm(op, cell, scheduled_ms).await,
-            #[cfg(all(test, celld_internal_tests))]
+            #[cfg(celld_internal_tests)]
             Self::Scripted(runtime) => runtime.fire_alarm(op, cell, scheduled_ms).await,
         }
     }
@@ -219,7 +219,7 @@ impl CellHost {
     pub(crate) fn abort_alarm(&self, cell: &str, op: celld_logic::OpId) {
         match self {
             Self::Engine(runtime) => runtime.abort_alarm(cell, op),
-            #[cfg(all(test, celld_internal_tests))]
+            #[cfg(celld_internal_tests)]
             Self::Scripted(_) => {}
         }
     }
