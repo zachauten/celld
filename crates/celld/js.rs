@@ -650,19 +650,6 @@ pub enum CellJob {
         reply:
             tokio::sync::oneshot::Sender<Result<(celld_logic::wake::AlarmSnapshot, Option<u64>)>>,
     },
-    Connect {
-        scope: String,
-        socket_id: u64,
-        remote_address: String,
-        local_address: String,
-        reply: tokio::sync::oneshot::Sender<Result<Option<u64>>>,
-    },
-    Sip {
-        scope: String,
-        request: crate::sip::SipRequestWire,
-        peer: crate::sip::SipPeerWire,
-        reply: tokio::sync::oneshot::Sender<Result<Option<crate::sip::SipResponseWire>>>,
-    },
     #[cfg(celld_internal_tests)]
     SyncErrorForTest {
         scope: String,
@@ -682,9 +669,7 @@ impl CellJob {
             | CellJob::WsOpen { scope, .. }
             | CellJob::WsMessage { scope, .. }
             | CellJob::WsClosed { scope, .. }
-            | CellJob::Alarm { scope, .. }
-            | CellJob::Connect { scope, .. }
-            | CellJob::Sip { scope, .. } => scope,
+            | CellJob::Alarm { scope, .. } => scope,
             #[cfg(celld_internal_tests)]
             CellJob::SyncErrorForTest { scope, .. } => scope,
         }
@@ -725,13 +710,6 @@ impl CellJob {
             CellJob::WsMessage { reply, .. } => drop(reply.send(Err(error))),
             CellJob::WsClosed { reply, .. } => drop(reply.send(Err(error))),
             CellJob::Alarm { reply, .. } => drop(reply.send(Err(error))),
-            CellJob::Connect {
-                socket_id, reply, ..
-            } => {
-                udp::free(socket_id);
-                drop(reply.send(Err(error)));
-            }
-            CellJob::Sip { reply, .. } => drop(reply.send(Err(error))),
             #[cfg(celld_internal_tests)]
             CellJob::SyncErrorForTest { reply, .. } => drop(reply.send(Err(error))),
         }
@@ -5652,48 +5630,6 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             reply,
             event_time,
         ),
-        CellJob::Connect {
-            scope,
-            socket_id,
-            remote_address,
-            local_address,
-            reply,
-        } => start_cell_event(tc, &scope, Answer::Ack(reply), None, None, false, |tc| {
-            current_context().udp_sockets.lock().unwrap().push(socket_id);
-            let f = internal_function(tc, "__dispatchCellConnect")?;
-            let meta_json = serde_json::json!({
-                "id": socket_id,
-                "protocol": "udp",
-                "remoteAddress": remote_address,
-                "localAddress": local_address,
-            })
-            .to_string();
-            let arguments = [
-                v8::String::new(tc, &scope).unwrap().into(),
-                v8::String::new(tc, &meta_json).unwrap().into(),
-            ];
-            let recv = v8::undefined(tc).into();
-            f.call(tc, recv, &arguments)
-                .ok_or_else(|| anyhow!("dispatchCellConnect threw"))
-        }),
-        CellJob::Sip {
-            scope,
-            request,
-            peer,
-            reply,
-        } => start_cell_event(tc, &scope, Answer::Sip(reply), None, None, false, |tc| {
-            let f = internal_function(tc, "__dispatchCellSip")?;
-            let req_json = serde_json::to_string(&request)?;
-            let peer_json = serde_json::to_string(&peer)?;
-            let arguments = [
-                v8::String::new(tc, &scope).unwrap().into(),
-                v8::String::new(tc, &req_json).unwrap().into(),
-                v8::String::new(tc, &peer_json).unwrap().into(),
-            ];
-            let recv = v8::undefined(tc).into();
-            f.call(tc, recv, &arguments)
-                .ok_or_else(|| anyhow!("dispatchCellSip threw"))
-        }),
         #[cfg(celld_internal_tests)]
         CellJob::SyncErrorForTest {
             scope,
@@ -6268,6 +6204,17 @@ impl Worker {
                     .and_then(|prototype| prototype.get(scope, ck.into()))
                     .is_some_and(|handler| handler.is_function());
             let has_connect_handler = own_connect || class_connect;
+            let sk = v8::String::new(scope, "sip").unwrap();
+            let own_sip = default
+                .get(scope, sk.into())
+                .is_some_and(|handler| handler.is_function());
+            let class_sip = default_is_entrypoint
+                && default
+                    .get(scope, v8::String::new(scope, "prototype").unwrap().into())
+                    .and_then(|prototype| prototype.to_object(scope))
+                    .and_then(|prototype| prototype.get(scope, sk.into()))
+                    .is_some_and(|handler| handler.is_function());
+            let has_sip_handler = own_sip || class_sip;
             anyhow::ensure!(
                 !config.declares_queue_consumer || has_queue_handler,
                 "queue consumer has no queue handler"
@@ -6305,7 +6252,7 @@ impl Worker {
                     scope,
                     "(req) => __celld.__dispatchEntrypointFetch('default', req)",
                 )?
-            } else if loaded || has_connect_handler {
+            } else if loaded || has_connect_handler || has_sip_handler {
                 compile_fn(scope, NO_FETCH_HANDLER)?
             } else {
                 return Err(anyhow!("fetch not fn"));
@@ -7266,13 +7213,30 @@ fn op_sip_respond(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
+    match &actor_runtime_state(scope).egress {
+        EgressPolicy::Allow => {}
+        EgressPolicy::Deny => {
+            return loader_throw(
+                scope,
+                "This worker is not permitted to access the internet via global functions.",
+            );
+        }
+        EgressPolicy::Broker(_) => {
+            return loader_throw(
+                scope,
+                "A globalOutbound Fetcher cannot broker celld:sip in celld.",
+            );
+        }
+    }
     let tx_id = args.get(0).to_integer(scope).map(|i| i.value() as u64).unwrap_or(0);
     let raw = args.get(1).to_rust_string_lossy(scope);
     let response: crate::sip::SipResponseWire = match serde_json::from_str(&raw) {
         Ok(r) => r,
         Err(err) => return loader_throw(scope, &format!("op_sip_respond invalid json: {err}")),
     };
+    let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Sip);
     let async_id = asyncrt::enqueue(async move {
+        await_egress_gate(gate).await?;
         crate::sip::respond_to_transaction(tx_id, response)
             .await
             .map(|_| String::new())
@@ -7286,6 +7250,21 @@ fn op_sip_send(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
+    match &actor_runtime_state(scope).egress {
+        EgressPolicy::Allow => {}
+        EgressPolicy::Deny => {
+            return loader_throw(
+                scope,
+                "This worker is not permitted to access the internet via global functions.",
+            );
+        }
+        EgressPolicy::Broker(_) => {
+            return loader_throw(
+                scope,
+                "A globalOutbound Fetcher cannot broker celld:sip in celld.",
+            );
+        }
+    }
     let raw = args.get(0).to_rust_string_lossy(scope);
     let request: crate::sip::SipRequestWire = match serde_json::from_str(&raw) {
         Ok(r) => r,
@@ -7305,7 +7284,9 @@ fn op_sip_send(
     } else {
         None
     };
+    let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Sip);
     let async_id = asyncrt::enqueue(async move {
+        await_egress_gate(gate).await?;
         let resp = crate::sip::send_outbound_request(request, destination, forced_transport)
             .await
             .map_err(|e| e.to_string())?;

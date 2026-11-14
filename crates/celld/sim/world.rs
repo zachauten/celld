@@ -48,6 +48,15 @@ pub struct SimNode {
     pub staged_message: Option<Message>,
 }
 
+impl SimNode {
+    pub fn install_timers(&mut self, timers: impl IntoIterator<Item = TimerArm>) {
+        for arm in timers {
+            self.armed_timers.retain(|existing| existing.slot != arm.slot);
+            self.armed_timers.push(arm);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum SimCandidate {
     ScheduledAction(usize),
@@ -91,6 +100,12 @@ impl Simulation {
         );
         let host = SimCellHost::new();
         host.set_bucket(bucket.clone());
+        if let Some(flusher) = host.wake_flusher() {
+            crate::wake_entry::set_arm_gate(crate::wake_entry::ArmGate {
+                bucket: bucket.clone(),
+                flusher,
+            });
+        }
 
         Self {
             seed,
@@ -194,10 +209,7 @@ impl Simulation {
         actor.start(&mut out);
 
         let pending_effects = VecDeque::from(out.take_effects());
-        let armed_timers = out.timers;
-
-        let node_idx = self.nodes.len();
-        self.nodes.push(SimNode {
+        let mut node = SimNode {
             node_id: node_id.to_string(),
             actor,
             app,
@@ -205,9 +217,13 @@ impl Simulation {
             host: node_host,
             pending_effects,
             completed_effects: VecDeque::new(),
-            armed_timers,
+            armed_timers: Vec::new(),
             staged_message: None,
-        });
+        };
+        node.install_timers(out.timers);
+
+        let node_idx = self.nodes.len();
+        self.nodes.push(node);
 
         Ok(node_idx)
     }
@@ -290,19 +306,26 @@ impl Simulation {
         }
 
         // If no candidate is runnable but armed timers exist in the future,
-        // advance time to the earliest armed timer:
+        // advance time directly to the earliest active timer:
         if candidates.is_empty() {
-            let mut min_timer = None;
+            let mut min_timer = crate::asyncrt::next_virtual_timer_deadline();
             for node in &self.nodes {
+                let has_pending_effects = !node.pending_effects.is_empty();
                 for timer in &node.armed_timers {
-                    if timer.at_mono_ms > self.virtual_time_ms {
+                    let is_active_timer = match timer.timer {
+                        celld_logic::Timer::NodeLeaseRenew { .. }
+                        | celld_logic::Timer::NodeLeaseFence { .. } => false,
+                        celld_logic::Timer::OperationDeadline { .. } => has_pending_effects,
+                        _ => true,
+                    };
+                    if is_active_timer && timer.at_mono_ms > self.virtual_time_ms {
                         min_timer =
                             Some(min_timer.map_or(timer.at_mono_ms, |t: u64| t.min(timer.at_mono_ms)));
                     }
                 }
             }
             if let Some(target) = min_timer {
-                let delta = (target.saturating_sub(self.virtual_time_ms)).min(10);
+                let delta = target.saturating_sub(self.virtual_time_ms);
                 self.advance_time(delta);
                 for (node_idx, node) in self.nodes.iter().enumerate() {
                     for (timer_idx, timer) in node.armed_timers.iter().enumerate() {
@@ -320,8 +343,42 @@ impl Simulation {
         candidates
     }
 
-    pub fn completed(&mut self) -> bool {
-        self.available_candidates().is_empty() || self.step_count >= self.max_steps
+    pub fn completed(&self) -> bool {
+        if self.step_count >= self.max_steps {
+            return true;
+        }
+        if !self.pending_actions.is_empty() {
+            return false;
+        }
+        if !self.nodes.is_empty() && !self.store.pending_operations().is_empty() {
+            return false;
+        }
+        if crate::asyncrt::next_virtual_timer_deadline().is_some() {
+            return false;
+        }
+        for node in &self.nodes {
+            if node.staged_message.is_some()
+                || !node.mailbox_rx.is_empty()
+                || !node.pending_effects.is_empty()
+                || !node.completed_effects.is_empty()
+            {
+                return false;
+            }
+            for timer in &node.armed_timers {
+                if timer.at_mono_ms <= self.virtual_time_ms {
+                    return false;
+                }
+                if !matches!(
+                    timer.timer,
+                    celld_logic::Timer::NodeLeaseRenew { .. }
+                        | celld_logic::Timer::NodeLeaseFence { .. }
+                        | celld_logic::Timer::OperationDeadline { .. }
+                ) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     pub fn choose<T>(&mut self, candidates: &[T]) -> usize {
@@ -368,7 +425,7 @@ impl Simulation {
                     .step(ActorInput::Message(msg), &mut out);
                 let effects = out.take_effects();
                 self.nodes[node_idx].pending_effects.extend(effects);
-                self.nodes[node_idx].armed_timers.extend(out.timers);
+                self.nodes[node_idx].install_timers(out.timers);
             }
             SimCandidate::PollEffect {
                 node_idx,
@@ -380,10 +437,17 @@ impl Simulation {
                     .unwrap();
                 self.execution_trace
                     .push(format!("node[{node_idx}]:poll_effect:{effect_idx}"));
-                tokio::task::yield_now().await;
                 let waker = futures_util::task::noop_waker();
                 let mut cx = std::task::Context::from_waker(&waker);
-                match effect.as_mut().poll(&mut cx) {
+                let mut poll_res = effect.as_mut().poll(&mut cx);
+                for _ in 0..50 {
+                    if poll_res.is_ready() || !self.store.pending_operations().is_empty() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                    poll_res = effect.as_mut().poll(&mut cx);
+                }
+                match poll_res {
                     std::task::Poll::Ready(completed) => {
                         self.nodes[node_idx].completed_effects.push_back(completed);
                     }
@@ -405,7 +469,7 @@ impl Simulation {
                     .step(ActorInput::Completed(completed), &mut out);
                 let effects = out.take_effects();
                 self.nodes[node_idx].pending_effects.extend(effects);
-                self.nodes[node_idx].armed_timers.extend(out.timers);
+                self.nodes[node_idx].install_timers(out.timers);
             }
             SimCandidate::StorageCommit { op_id } => {
                 self.execution_trace
@@ -440,7 +504,7 @@ impl Simulation {
                         .step(ActorInput::TimerFired(arm.timer), &mut out);
                     let effects = out.take_effects();
                     self.nodes[node_idx].pending_effects.extend(effects);
-                    self.nodes[node_idx].armed_timers.extend(out.timers);
+                    self.nodes[node_idx].install_timers(out.timers);
                 }
             }
         }

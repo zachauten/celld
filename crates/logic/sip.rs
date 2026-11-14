@@ -81,9 +81,10 @@ pub enum DatagramDecision {
     Reject(FrameError),
 }
 
-/// Evaluate an inbound datagram size against configured limit.
+/// Evaluate an inbound datagram against configured limit and RFC 5626 keepalive rules.
 #[inline]
-pub fn datagram(len: usize, max_bytes: usize) -> DatagramDecision {
+pub fn datagram(buf: &[u8], max_bytes: usize) -> DatagramDecision {
+    let len = buf.len();
     if len > max_bytes {
         return DatagramDecision::Reject(FrameError::Oversize {
             max: max_bytes,
@@ -91,7 +92,7 @@ pub fn datagram(len: usize, max_bytes: usize) -> DatagramDecision {
         });
     }
     // RFC 5626 §4.4.1: single or double CRLF keepalive
-    if len == 2 || len == 4 {
+    if buf == b"\r\n" || buf == b"\r\n\r\n" {
         return DatagramDecision::KeepAlive;
     }
     DatagramDecision::Accept
@@ -228,8 +229,15 @@ pub fn via_fixup(
     has_rport_param: bool,
     source: SocketAddr,
 ) -> ViaFixup {
-    let source_ip_str = source.ip().to_string();
-    let received = if sent_by_host != source_ip_str {
+    let unbracketed = sent_by_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(sent_by_host);
+    let matches_source = unbracketed
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip == source.ip())
+        || unbracketed.eq_ignore_ascii_case(&source.ip().to_string());
+    let received = if !matches_source {
         Some(source.ip())
     } else {
         None
@@ -328,10 +336,17 @@ pub fn request_target(
 }
 
 fn parse_sip_uri_target(uri: &str) -> (String, Option<u16>, Option<String>) {
-    let trimmed = uri.trim();
+    let mut trimmed = uri.trim();
+    if let Some(start) = trimmed.find('<') {
+        if let Some(end) = trimmed[start + 1..].find('>') {
+            trimmed = &trimmed[start + 1..start + 1 + end];
+        }
+    }
     let without_scheme = trimmed
         .strip_prefix("sip:")
+        .or_else(|| trimmed.strip_prefix("SIP:"))
         .or_else(|| trimmed.strip_prefix("sips:"))
+        .or_else(|| trimmed.strip_prefix("SIPS:"))
         .unwrap_or(trimmed);
 
     let (user_host_port, params) = match without_scheme.split_once(';') {
@@ -344,10 +359,24 @@ fn parse_sip_uri_target(uri: &str) -> (String, Option<u16>, Option<String>) {
         None => user_host_port,
     };
 
-    let (host, port) = if let Some(colon) = host_port.rfind(':') {
+    let (host, port) = if host_port.starts_with('[') {
+        if let Some(close) = host_port.find(']') {
+            let h = &host_port[1..close];
+            let rest = &host_port[close + 1..];
+            let p = rest.strip_prefix(':').and_then(|p_str| p_str.parse::<u16>().ok());
+            (h.to_string(), p)
+        } else {
+            (host_port.to_string(), None)
+        }
+    } else if let Some(colon) = host_port.rfind(':') {
         let (h, p_str) = host_port.split_at(colon);
-        let p = p_str[1..].parse::<u16>().ok();
-        (h.to_string(), p)
+        if h.contains(':') {
+            // Unbracketed IPv6 address without port
+            (host_port.to_string(), None)
+        } else {
+            let p = p_str[1..].parse::<u16>().ok();
+            (h.to_string(), p)
+        }
     } else {
         (host_port.to_string(), None)
     };
@@ -452,6 +481,7 @@ pub enum ServerTxResponseOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServerTxEffect {
     SendResponse { target: ResponseTarget, response: Vec<u8> },
+    SendAuto100Trying { tx_id: u64, target: ResponseTarget },
     SendTimeoutResponse { tx_id: u64, target: ResponseTarget },
     Terminated { tx_id: u64 },
 }
@@ -468,6 +498,7 @@ struct ServerTx {
     created_at_ms: u64,
     timer_deadline_ms: u64,
     timer_g_interval_ms: u64,
+    next_timer_g_ms: Option<u64>,
     auto_100_deadline_ms: Option<u64>,
 }
 
@@ -620,6 +651,7 @@ impl ServerTransactions {
             created_at_ms: now_ms,
             timer_deadline_ms: now_ms + self.timeout_ms,
             timer_g_interval_ms: DEFAULT_T1_MS,
+            next_timer_g_ms: None,
             auto_100_deadline_ms,
         };
 
@@ -661,14 +693,18 @@ impl ServerTransactions {
                     // RFC 6026: 2xx transitions to Accepted state to absorb retransmits
                     tx.state = ServerTxState::Accepted;
                     tx.auto_100_deadline_ms = None;
+                    tx.next_timer_g_ms = None;
                     tx.timer_deadline_ms = now_ms + DEFAULT_TIMER_L_MS;
                 } else {
                     // 3xx - 6xx final response
                     tx.state = ServerTxState::Completed;
                     tx.auto_100_deadline_ms = None;
                     if tx.transport.is_reliable() {
+                        tx.next_timer_g_ms = None;
                         tx.timer_deadline_ms = now_ms; // Terminate immediately on TCP
                     } else {
+                        tx.timer_g_interval_ms = DEFAULT_T1_MS;
+                        tx.next_timer_g_ms = Some(now_ms + DEFAULT_T1_MS);
                         tx.timer_deadline_ms = now_ms + DEFAULT_TIMER_H_MS;
                     }
                 }
@@ -703,10 +739,9 @@ impl ServerTransactions {
             if let Some(deadline) = tx.auto_100_deadline_ms {
                 if now_ms >= deadline {
                     tx.auto_100_deadline_ms = None;
-                    // Format a minimal 100 Trying response effect
-                    effects.push(ServerTxEffect::SendResponse {
+                    effects.push(ServerTxEffect::SendAuto100Trying {
+                        tx_id: tx.id,
                         target: tx.target.clone(),
-                        response: Vec::new(), // marker indicating auto 100 Trying needed
                     });
                 }
             }
@@ -717,13 +752,18 @@ impl ServerTransactions {
                 && !tx.transport.is_reliable()
                 && now_ms < tx.timer_deadline_ms
             {
-                // Timer G fires at intervals doubling from T1 to T2
-                if let Some((_, resp_bytes)) = &tx.last_response {
-                    effects.push(ServerTxEffect::SendResponse {
-                        target: tx.target.clone(),
-                        response: resp_bytes.clone(),
-                    });
-                    tx.timer_g_interval_ms = (tx.timer_g_interval_ms * 2).min(DEFAULT_T2_MS);
+                if let Some(next_g) = tx.next_timer_g_ms {
+                    if now_ms >= next_g {
+                        if let Some((_, resp_bytes)) = &tx.last_response {
+                            effects.push(ServerTxEffect::SendResponse {
+                                target: tx.target.clone(),
+                                response: resp_bytes.clone(),
+                            });
+                            tx.timer_g_interval_ms =
+                                (tx.timer_g_interval_ms * 2).min(DEFAULT_T2_MS);
+                            tx.next_timer_g_ms = Some(now_ms + tx.timer_g_interval_ms);
+                        }
+                    }
                 }
             }
 
@@ -777,17 +817,28 @@ pub struct ClientTxKey {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClientTxResponseOutcome {
-    Provisional(Vec<u8>),
-    Final(Vec<u8>),
+    Provisional { tx_id: u64, response: Vec<u8> },
+    Final { tx_id: u64, response: Vec<u8> },
     Absorbed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClientTxEffect {
-    SendRequest { target: RequestTarget, request: Vec<u8> },
-    SendAck { target: RequestTarget, ack: Vec<u8> },
-    Timeout { tx_id: u64 },
-    Terminated { tx_id: u64 },
+    SendRequest {
+        target: RequestTarget,
+        request: Vec<u8>,
+    },
+    SendAck {
+        target: RequestTarget,
+        request: Vec<u8>,
+        response: Vec<u8>,
+    },
+    Timeout {
+        tx_id: u64,
+    },
+    Terminated {
+        tx_id: u64,
+    },
 }
 
 struct ClientTx {
@@ -913,13 +964,20 @@ impl ClientTransactions {
             return (ClientTxResponseOutcome::Absorbed, None);
         }
 
+        let tx_id = tx.id;
         let mut ack_effect = None;
 
         if (100..200).contains(&status_code) {
             // Provisional response
             tx.state = ClientTxState::Proceeding;
             tx.next_retransmit_ms = None; // Stop retransmitting request
-            return (ClientTxResponseOutcome::Provisional(response_bytes), None);
+            return (
+                ClientTxResponseOutcome::Provisional {
+                    tx_id,
+                    response: response_bytes,
+                },
+                None,
+            );
         }
 
         // Final response (>= 200)
@@ -933,8 +991,11 @@ impl ClientTransactions {
                     // 3xx - 6xx response: RFC 3261 §17.1.1.3: client transaction generates ACK!
                     tx.state = ClientTxState::Completed;
                     let target = tx.target.clone();
-                    let ack = Vec::new(); // Adapter constructs exact ACK from response
-                    ack_effect = Some(ClientTxEffect::SendAck { target, ack });
+                    ack_effect = Some(ClientTxEffect::SendAck {
+                        target,
+                        request: tx.request_bytes.clone(),
+                        response: response_bytes.clone(),
+                    });
 
                     if tx.target.transport.is_reliable() {
                         tx.deadline_ms = now_ms;
@@ -953,7 +1014,13 @@ impl ClientTransactions {
             }
         }
 
-        (ClientTxResponseOutcome::Final(response_bytes), ack_effect)
+        (
+            ClientTxResponseOutcome::Final {
+                tx_id,
+                response: response_bytes,
+            },
+            ack_effect,
+        )
     }
 
     /// Advance time, running request retransmissions and timeout checks.
@@ -977,7 +1044,10 @@ impl ClientTransactions {
 
             // Expiration / timeout
             if now_ms >= tx.deadline_ms {
-                if tx.state == ClientTxState::Calling || tx.state == ClientTxState::Trying {
+                if matches!(
+                    tx.state,
+                    ClientTxState::Calling | ClientTxState::Trying | ClientTxState::Proceeding
+                ) {
                     effects.push(ClientTxEffect::Timeout { tx_id: tx.id });
                 }
                 effects.push(ClientTxEffect::Terminated { tx_id: tx.id });
@@ -1235,7 +1305,8 @@ mod tests {
             1100,
         );
         match outcome {
-            ClientTxResponseOutcome::Final(bytes) => {
+            ClientTxResponseOutcome::Final { tx_id: id, response: bytes } => {
+                assert_eq!(id, tx_id);
                 assert!(bytes.starts_with(b"SIP/2.0 200"));
             }
             _ => panic!("expected final"),

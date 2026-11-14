@@ -3675,7 +3675,19 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     let listener = ingress.listener;
     let internal_listener = internal.listener;
     let sip_listener = if let Some(sip_listen) = &settings.sip_listen {
-        Some(celld::startup::bind_sip_listener(sip_listen).await?)
+        match celld::startup::bind_sip_listener(sip_listen).await {
+            Ok(listener) => Some(listener),
+            Err(error) if !settings.sip_listen_configured => {
+                tracing::warn!(
+                    event = "sip_default_bind_skipped",
+                    address = %sip_listen,
+                    %error,
+                    "default SIP listener address unavailable; starting without SIP"
+                );
+                None
+            }
+            Err(error) => return Err(error),
+        }
     } else {
         None
     };

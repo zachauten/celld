@@ -9,7 +9,7 @@ export class Registrar {
   // Handle inbound SIP requests forwarded to this Durable Object
   async sip(request) {
     if (request.method === "OPTIONS") {
-      return new SipResponse(200, "OK", {
+      return request.createResponse(200, "OK", {
         Allow: "INVITE, ACK, CANCEL, OPTIONS, BYE, REGISTER",
       });
     }
@@ -26,7 +26,7 @@ export class Registrar {
         registeredAt: new Date().toISOString(),
       });
 
-      return new SipResponse(200, "OK", {
+      return request.createResponse(200, "OK", {
         Contact: contact,
         Expires: "3600",
       });
@@ -38,22 +38,22 @@ export class Registrar {
       const user = userMatch ? userMatch[1] : null;
 
       if (!user) {
-        return new SipResponse(400, "Bad Request");
+        return request.createResponse(400, "Bad Request");
       }
 
       const registration = await this.state.storage.get(`user:${user}`);
       if (!registration) {
-        return new SipResponse(404, "Not Found");
+        return request.createResponse(404, "Not Found");
       }
 
       // Return a 200 OK with dummy SDP answer
       const sdp = "v=0\r\no=celld 1 1 IN IP4 127.0.0.1\r\ns=Session\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 4000 RTP/AVP 0\r\n";
-      return new SipResponse(200, "OK", {
+      return request.createResponse(200, "OK", {
         "Content-Type": "application/sdp",
       }, sdp);
     }
 
-    return new SipResponse(405, "Method Not Allowed");
+    return request.createResponse(405, "Method Not Allowed");
   }
 
   // HTTP inspection endpoint

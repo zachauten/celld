@@ -1,7 +1,9 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
+use std::io::Write as _;
 use std::path::PathBuf;
 
+#[allow(clippy::disallowed_methods)]
 fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let sim_dir = manifest_dir.join("sim");
@@ -52,8 +54,9 @@ fn main() {
         ("CELLD_CONFORMANCE_MAIN_DURABILITY_TESTS", "tests/stubs.rs"),
     ];
 
+    let mut out = std::io::stdout();
     for (env_var, rel_path) in mappings {
-        println!("cargo:rerun-if-env-changed={env_var}");
+        let _ = writeln!(out, "cargo:rerun-if-env-changed={env_var}");
         if std::env::var_os(env_var).is_none() {
             let target_path = sim_dir.join(rel_path);
             let path_to_use = if target_path.exists() {
@@ -63,9 +66,9 @@ fn main() {
             } else {
                 target_path
             };
-            println!("cargo:rustc-env={env_var}={}", path_to_use.display());
+            let _ = writeln!(out, "cargo:rustc-env={env_var}={}", path_to_use.display());
         }
     }
 
-    println!("cargo:rerun-if-changed=sim");
+    let _ = writeln!(out, "cargo:rerun-if-changed=sim");
 }

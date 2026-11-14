@@ -1806,44 +1806,6 @@ impl RuntimeManager {
             .await
     }
 
-    /// Run `connect(socket)` on a Durable Object cell.
-    pub async fn cell_connect(
-        &self,
-        cell: String,
-        socket_id: u64,
-        remote_address: String,
-        local_address: String,
-    ) -> anyhow::Result<Option<u64>> {
-        let (reply, receive) = tokio::sync::oneshot::channel();
-        let job = CellJob::Connect {
-            scope: cell.clone(),
-            socket_id,
-            remote_address,
-            local_address,
-            reply,
-        };
-        self.cell_event(&cell, job, receive, "cell isolate dropped connect")
-            .await
-    }
-
-    /// Run `sip(request)` on a Durable Object cell.
-    pub async fn cell_sip(
-        &self,
-        cell: String,
-        request: crate::sip::SipRequestWire,
-        peer: crate::sip::SipPeerWire,
-    ) -> anyhow::Result<Option<crate::sip::SipResponseWire>> {
-        let (reply, receive) = tokio::sync::oneshot::channel();
-        let job = CellJob::Sip {
-            scope: cell.clone(),
-            request,
-            peer,
-            reply,
-        };
-        self.cell_event(&cell, job, receive, "cell isolate dropped sip")
-            .await
-    }
-
     /// Run `webSocketOpen` in the facet `scope` that dialed `ws_id`. A write
     /// of the handler is proved by the facet's next output, as for
     /// `facet_ws_closed`.
@@ -2998,17 +2960,22 @@ impl StatelessRuntime {
         local_address: String,
     ) -> anyhow::Result<()> {
         let queued_at = Instant::now();
-        self.dispatch(StatelessVerb::Connect, move |reply| {
-            crate::WorkerJob::Connect {
-                queued_at,
-                entrypoint,
-                socket_id,
-                remote_address,
-                local_address,
-                reply,
-            }
-        })
-        .await
+        let result = self
+            .dispatch(StatelessVerb::Connect, move |reply| {
+                crate::WorkerJob::Connect {
+                    queued_at,
+                    entrypoint,
+                    socket_id,
+                    remote_address,
+                    local_address,
+                    reply,
+                }
+            })
+            .await;
+        if result.is_err() {
+            crate::js::udp::free(socket_id);
+        }
+        result
     }
 
     /// Dispatch one inbound SIP event through the stateless isolate pool.
@@ -3460,8 +3427,6 @@ async fn drive_cell_inner(
             CellJob::WsOpen { .. } => "celld.ws_open",
             CellJob::WsMessage { .. } => "celld.ws_message",
             CellJob::WsClosed { .. } => "celld.ws_close",
-            CellJob::Connect { .. } => "celld.connect",
-            CellJob::Sip { .. } => "celld.sip",
             #[cfg(celld_internal_tests)]
             CellJob::SyncErrorForTest { .. } => "celld.sync_error_test",
         };

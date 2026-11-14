@@ -460,6 +460,8 @@ pub enum Channel {
     Tcp,
     /// An open or datagram write on a UDP socket.
     Udp,
+    /// An outbound SIP request or transaction response.
+    Sip,
     /// A leased Queue batch leaving its broker for a consumer Worker.
     Queue,
     /// The promise `storage.sync()` returns to the handler. Nothing leaves
@@ -485,6 +487,7 @@ impl Channel {
             Channel::R2 => "r2",
             Channel::Tcp => "tcp",
             Channel::Udp => "udp",
+            Channel::Sip => "sip",
             Channel::Queue => "queue",
             Channel::Sync => "sync",
         }

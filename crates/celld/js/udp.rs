@@ -212,7 +212,7 @@ pub(crate) fn register_inbound_flow(flow: Arc<InboundUdpFlow>) -> u64 {
 
 /// Drop one UDP socket's registry entry. For an inbound flow, this also marks
 /// the flow closed and unregisters it from the listener's flow table.
-pub(super) fn free(id: u64) {
+pub(crate) fn free(id: u64) {
     let removed = registry().lock().unwrap().remove(&id);
     if let Some(UdpEndpoint::Inbound(flow)) = removed {
         flow.close();

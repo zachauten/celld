@@ -43,6 +43,7 @@ supports, one service or API at a time:
 - `sip-registrar/` — an inbound and outbound SIP registrar/proxy using `celld:sip`,
   `sip(request, env, ctx)` handler, and Durable Object `stub.sip(request)`
 - `sip-server/` — a simple SIP UAS server that handles calls (`INVITE` -> `200 OK` -> `ACK` -> `BYE`), tested with SIPp
+- `sip-call-state/` — a stateful SIP call session and CDR server backed by Durable Objects and `celld:sip`
 
 Deploy an example from its directory to the same bucket the nodes use:
 

@@ -16,6 +16,7 @@ pub(crate) struct Settings {
     pub(crate) internal_listen: celld::startup::Listen,
     pub(crate) udp_listen: Vec<String>,
     pub(crate) sip_listen: Option<String>,
+    pub(crate) sip_listen_configured: bool,
     pub(crate) advertise: Option<String>,
     pub(crate) unsafe_public_advertise: bool,
     /// Whether forwarded scheme and host headers can set `request.url`.
@@ -161,10 +162,11 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
             .map(celld::startup::Listen::Explicit)
             .unwrap_or(celld::startup::Listen::LoopbackEphemeral),
         udp_listen: configured_udp_listen,
+        sip_listen_configured: !no_sip && configured_sip_listen.is_some(),
         sip_listen: if no_sip {
             None
         } else {
-            configured_sip_listen.or_else(|| Some("0.0.0.0:5060".to_string()))
+            configured_sip_listen.or_else(|| Some("127.0.0.1:5060".to_string()))
         },
         advertise: configured_advertise,
         unsafe_public_advertise: celld::env_vars::flag("CELLD_UNSAFE_PUBLIC_ADVERTISE", false)?,
@@ -226,9 +228,11 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
                 addr.parse::<std::net::SocketAddr>()
                     .map_err(|err| anyhow::anyhow!("invalid --sip-listen address {addr:?}: {err}"))?;
                 settings.sip_listen = Some(addr);
+                settings.sip_listen_configured = true;
             }
             "--no-sip" => {
                 settings.sip_listen = None;
+                settings.sip_listen_configured = false;
             }
             "--advertise" => {
                 settings.advertise = Some(
@@ -333,7 +337,7 @@ OPTIONS:
   --region REGION        Storage region (default: AWS_REGION or us-east-1)
   --listen IP:PORT       Public Worker listener (default: 127.0.0.1:8080;
                          a non-loopback address requires --internal-listen)
-  --sip-listen IP:PORT   SIP listener on TCP and UDP (default: 0.0.0.0:5060)
+  --sip-listen IP:PORT   SIP listener on TCP and UDP (default: 127.0.0.1:5060)
   --no-sip               Disable the SIP listener
   --internal-listen IP:PORT
                          Peer and unauthenticated operator listener

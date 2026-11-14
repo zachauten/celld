@@ -180,7 +180,7 @@ impl<V> TimerSlots<V> {
     /// entry that outlives its arm grows once per operation and never
     /// shrinks. The count exists so a test can prove the map returns to the
     /// armed set. A map added beside `armed` must be counted here.
-    #[cfg(celld_internal_tests)]
+    #[cfg(all(test, celld_internal_tests))]
     pub fn retained_slots(&self) -> usize {
         self.armed.len()
     }
@@ -193,7 +193,7 @@ pub struct MemoryOwnership {
     next_etag: u64,
 }
 
-#[cfg(celld_internal_tests)]
+#[cfg(all(test, celld_internal_tests))]
 impl MemoryOwnership {
     pub fn new(node: impl Into<String>) -> Self {
         Self {
@@ -634,7 +634,7 @@ pub struct Routed {
 /// A test-only receipt for three request-path outcomes. `AppHandle::request`
 /// deliberately maps both channel failures to `NodeFenced`, so its public
 /// result cannot identify which asynchronous seam failed.
-#[cfg(celld_internal_tests)]
+#[cfg(all(test, celld_internal_tests))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RequestPathReceiptForTest {
     SubmissionFailure {
@@ -652,7 +652,7 @@ pub(crate) enum RequestPathReceiptForTest {
 /// A test-only receipt for three output-gate outcomes. The public gate maps
 /// both channel failures to `NodeFenced`, so its result cannot identify which
 /// asynchronous seam failed.
-#[cfg(celld_internal_tests)]
+#[cfg(all(test, celld_internal_tests))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum OutputGateReceiptForTest {
     SubmissionFailure {
@@ -1318,7 +1318,7 @@ pub struct SwapCensus {
 pub struct AppHandle {
     pub tx: mpsc::UnboundedSender<Message>,
     pub runtime: Option<RuntimeManager>,
-    #[cfg(celld_internal_tests)]
+    #[cfg(all(test, celld_internal_tests))]
     pub(crate) scripted_activity_host: Option<crate::conformance_sim_cell_host::SimCellHost>,
     /// Asks the pointer watcher to adopt the current deployment now. Sending
     /// fails on a node with no pointer to watch, such as a local-script node.
@@ -1376,7 +1376,7 @@ impl AppHandle {
     /// Route one test request and retain which asynchronous seam produced the
     /// result. The shipping method keeps its compact public result, while this
     /// receipt prevents an inference from `NodeFenced` or an error string.
-    #[cfg(celld_internal_tests)]
+    #[cfg(all(test, celld_internal_tests))]
     pub(crate) async fn request_with_receipt_for_test(
         &self,
         cell: String,
@@ -1587,7 +1587,7 @@ impl AppHandle {
 
     pub(crate) fn execution_host(&self) -> Option<CellHost> {
         let host = self.runtime.clone().map(CellHost::Engine);
-        #[cfg(celld_internal_tests)]
+        #[cfg(all(test, celld_internal_tests))]
         let host = host.or_else(|| self.scripted_activity_host.clone().map(CellHost::Scripted));
         host
     }
@@ -1661,7 +1661,7 @@ impl AppHandle {
     /// Run one test output gate without collapsing its two channel failures
     /// into a returned engine rejection. The request travels in every arm, so
     /// a consumer cannot attach the receipt to another caller.
-    #[cfg(celld_internal_tests)]
+    #[cfg(all(test, celld_internal_tests))]
     pub(crate) async fn gate_output_with_receipt_for_test(
         &self,
         request: u64,
@@ -2278,7 +2278,7 @@ pub struct AdmissionLimits {
     pub resident: usize,
     pub activations: usize,
     // Private worlds vary admission pressure; production fixes this in the core config.
-    #[cfg(celld_internal_tests)]
+    #[cfg(all(test, celld_internal_tests))]
     pub evictions: usize,
     pub releases: usize,
     /// The ownership share this node publishes for rebalancing.
@@ -2296,7 +2296,7 @@ pub struct ActorIdentity {
 /// A scripted Actor cannot read process-wide configuration while concurrent
 /// Worlds construct other nodes. The resume generation and the core
 /// configuration therefore travel together to the private constructor.
-#[cfg(celld_internal_tests)]
+#[cfg(all(test, celld_internal_tests))]
 pub(crate) struct ScriptedActorDecisionState {
     pub(crate) resume_generation: Option<String>,
     pub(crate) placement_weight: u64,
@@ -2408,7 +2408,7 @@ impl Actor {
     /// those of `from_environment`, with the scripted host in place of the
     /// runtime and with that client added. The added client puts the
     /// constructor one argument over the Clippy limit.
-    #[cfg(celld_internal_tests)]
+    #[cfg(all(test, celld_internal_tests))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn from_environment_with_scripted_host(
         limits: AdmissionLimits,
@@ -2445,7 +2445,7 @@ impl Actor {
     /// install the supplied configuration in both the unstarted decision core
     /// and the shell fields that consume it. The shell services, ownership,
     /// and host boundary stay identical to the ordinary constructor.
-    #[cfg(celld_internal_tests)]
+    #[cfg(all(test, celld_internal_tests))]
     pub(crate) async fn from_environment_with_scripted_host_and_config(
         fail_publish_once: bool,
         fence: mpsc::UnboundedSender<i32>,
@@ -2563,9 +2563,9 @@ impl Actor {
                     max_resident: limits.resident,
                     max_activations: limits.activations,
                     // Each eviction proves durability, so bound background bucket I/O.
-                    #[cfg(not(celld_internal_tests))]
+                    #[cfg(not(all(test, celld_internal_tests)))]
                     max_evictions: 4,
-                    #[cfg(celld_internal_tests)]
+                    #[cfg(all(test, celld_internal_tests))]
                     max_evictions: limits.evictions,
                     max_releases: limits.releases,
                     alarm_resident_ms: crate::wake::resident_ms().max(0) as u64,
@@ -3990,6 +3990,7 @@ impl Actor {
                     | Channel::R2
                     | Channel::Tcp
                     | Channel::Udp
+                    | Channel::Sip
                     | Channel::Queue
                     | Channel::Sync => {
                         if let Some(reply) = self.gated_responses.remove(&held) {
@@ -4427,13 +4428,13 @@ fn request_error_phase(error: RequestError) -> &'static str {
     }
 }
 
-#[cfg(not(celld_internal_tests))]
+#[cfg(not(all(test, celld_internal_tests)))]
 type ActorState = State;
 
-#[cfg(not(celld_internal_tests))]
+#[cfg(not(all(test, celld_internal_tests)))]
 fn apply_core_event(state: &mut ActorState, event: Event) -> Vec<Effect> {
     on_event(state, event)
 }
 
-#[cfg(celld_internal_tests)]
+#[cfg(all(test, celld_internal_tests))]
 include!(env!("CELLD_INTERNAL_ACTOR_OBSERVERS"));

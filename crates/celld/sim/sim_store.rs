@@ -480,6 +480,22 @@ impl ObjectStore for SimStore {
     ) -> Result<PutResult> {
         if !self.inner.split_phase_enabled.load(Ordering::SeqCst) {
             self.record_op(location.clone(), "put_opts", SplitPhaseStage::Received);
+            let fault = *self.inner.fault.lock().unwrap();
+            if fault == SimStorageFault::AmbiguousWrite {
+                let res = self.inner.backing.put_opts(location, payload, opts).await;
+                if res.is_ok() {
+                    self.inner
+                        .committed_paths
+                        .lock()
+                        .unwrap()
+                        .insert(location.as_ref().to_string());
+                    self.record_op(location.clone(), "put_opts", SplitPhaseStage::Committed);
+                }
+                return Err(object_store::Error::Generic {
+                    store: "SimStore",
+                    source: "Simulated ambiguous write delivery timeout".into(),
+                });
+            }
             self.check_fault(true)?;
             let res = self.inner.backing.put_opts(location, payload, opts).await?;
             self.inner
@@ -575,13 +591,27 @@ impl ObjectStore for SimStore {
     async fn delete(&self, location: &Path) -> Result<()> {
         if !self.inner.split_phase_enabled.load(Ordering::SeqCst) {
             self.record_op(location.clone(), "delete", SplitPhaseStage::Received);
+            let fault = *self.inner.fault.lock().unwrap();
+            if fault == SimStorageFault::AmbiguousWrite {
+                let _ = self.inner.backing.delete(location).await;
+                self.inner
+                    .committed_paths
+                    .lock()
+                    .unwrap()
+                    .remove(location.as_ref());
+                self.record_op(location.clone(), "delete", SplitPhaseStage::Committed);
+                return Err(object_store::Error::Generic {
+                    store: "SimStore",
+                    source: "Simulated ambiguous write delivery timeout".into(),
+                });
+            }
             self.check_fault(true)?;
             let res = self.inner.backing.delete(location).await?;
             self.inner
                 .committed_paths
                 .lock()
                 .unwrap()
-                .remove(location.as_ref().to_string().as_str());
+                .remove(location.as_ref());
             self.record_op(location.clone(), "delete", SplitPhaseStage::Committed);
             self.record_op(location.clone(), "delete", SplitPhaseStage::Delivered);
             return Ok(res);

@@ -146,21 +146,21 @@ mod conformance_world_s5c_tests {
     include!(env!("CELLD_CONFORMANCE_WORLD_S5C_TESTS"));
 }
 
-#[cfg(celld_internal_tests)]
+#[cfg(all(test, celld_internal_tests))]
 #[allow(clippy::disallowed_methods)]
 #[doc(hidden)]
 pub mod conformance_sim_store {
     include!(env!("CELLD_CONFORMANCE_SIM_STORE_TESTS"));
 }
 
-#[cfg(celld_internal_tests)]
+#[cfg(all(test, celld_internal_tests))]
 #[allow(clippy::disallowed_methods)]
 #[doc(hidden)]
 pub mod conformance_sim_cell_host {
     include!(env!("CELLD_CONFORMANCE_SIM_CELL_HOST_TESTS"));
 }
 
-#[cfg(celld_internal_tests)]
+#[cfg(all(test, celld_internal_tests))]
 #[allow(clippy::disallowed_methods)]
 pub mod sim {
     pub mod oracle {

@@ -28,37 +28,56 @@ fn test_simulation_event_loop_deterministic() {
     let mut sim1 = Simulation::new(42);
     let mut sim2 = Simulation::new(42);
 
-    let counter1 = Arc::new(AtomicU64::new(0));
-    let counter2 = Arc::new(AtomicU64::new(0));
+    let state1 = Arc::new(AtomicU64::new(1));
+    let state2 = Arc::new(AtomicU64::new(1));
 
-    let c1 = counter1.clone();
+    let s1 = state1.clone();
     sim1.schedule_action("action_a", move |_| {
-        c1.fetch_add(10, Ordering::SeqCst);
+        let cur = s1.load(Ordering::SeqCst);
+        s1.store(cur.wrapping_mul(3).wrapping_add(7), Ordering::SeqCst);
         Ok(())
     });
-    let c1 = counter1.clone();
+    let s1 = state1.clone();
     sim1.schedule_action("action_b", move |_| {
-        c1.fetch_add(5, Ordering::SeqCst);
+        let cur = s1.load(Ordering::SeqCst);
+        s1.store(cur.wrapping_mul(5).wrapping_add(2), Ordering::SeqCst);
+        Ok(())
+    });
+    let s1 = state1.clone();
+    sim1.schedule_action("action_c", move |_| {
+        let cur = s1.load(Ordering::SeqCst);
+        s1.store(cur ^ 0xdead_beef, Ordering::SeqCst);
         Ok(())
     });
 
-    let c2 = counter2.clone();
+    let s2 = state2.clone();
     sim2.schedule_action("action_a", move |_| {
-        c2.fetch_add(10, Ordering::SeqCst);
+        let cur = s2.load(Ordering::SeqCst);
+        s2.store(cur.wrapping_mul(3).wrapping_add(7), Ordering::SeqCst);
         Ok(())
     });
-    let c2 = counter2.clone();
+    let s2 = state2.clone();
     sim2.schedule_action("action_b", move |_| {
-        c2.fetch_add(5, Ordering::SeqCst);
+        let cur = s2.load(Ordering::SeqCst);
+        s2.store(cur.wrapping_mul(5).wrapping_add(2), Ordering::SeqCst);
+        Ok(())
+    });
+    let s2 = state2.clone();
+    sim2.schedule_action("action_c", move |_| {
+        let cur = s2.load(Ordering::SeqCst);
+        s2.store(cur ^ 0xdead_beef, Ordering::SeqCst);
         Ok(())
     });
 
     sim1.run_simulation().expect("sim1 failed");
     sim2.run_simulation().expect("sim2 failed");
 
-    // Both identical seeds must reach the identical end state
-    assert_eq!(counter1.load(Ordering::SeqCst), 15);
-    assert_eq!(counter2.load(Ordering::SeqCst), 15);
+    // Non-commutative actions under identical seeds must execute in the exact same order
+    assert_eq!(sim1.execution_trace, sim2.execution_trace);
+    assert_eq!(
+        state1.load(Ordering::SeqCst),
+        state2.load(Ordering::SeqCst)
+    );
 }
 
 #[tokio::test]
@@ -125,7 +144,7 @@ async fn test_split_phase_storage_interleaving() {
 
     // Now the caller completes
     let put_res = write_handle.await.unwrap().expect("store.put should succeed");
-    assert!(put_res.e_tag.is_some() || true);
+    assert!(put_res.e_tag.is_some());
 
     durability_oracle.record_ack("cell-1", 1);
 
@@ -1024,13 +1043,68 @@ async fn test_actor_output_gate_with_split_phase_sim_store_and_teeth() {
     // Client observed "v3" at position 3 while durable_position is still 2
     durability_oracle.record_kv_ack("cell-1", "k2", 3, "v3");
 
-    // Simulate a node crash/reset where the uncommitted LTX write at position 3 is dropped
-    store.set_fault(SimStorageFault::DroppedRequest);
-    store.set_fault(SimStorageFault::None);
+    // Simulate a replacement node recovering "cell-1" from durable storage in SimStore
+    // (where only position 2 was committed, so the uncommitted write at position 3 is lost):
+    let recovered_host = SimCellHost::new();
+    recovered_host.set_bucket(sim.bucket.clone());
+    recovered_host
+        .restore_cell(
+            "cell-1",
+            &celld_logic::RestoreSpec {
+                epoch: 2,
+                fresh: false,
+                took_over: true,
+                resume_local: false,
+                prior: None,
+            },
+        )
+        .await
+        .expect("restore_cell from SimStore should succeed");
 
-    // Verify LinearizableDurabilityOracle::verify_read catches InvariantViolation::DurabilityLoss
+    // Verify durable position 2 ("k1"="v1") survived the restore:
+    let k1_after_restore = recovered_host
+        .fetch_cell_for_world(
+            "cell-1".to_string(),
+            None,
+            RuntimeFetch {
+                url: "http://cell/kv/get?key=k1".to_string(),
+                method: "GET".to_string(),
+                body: RequestBody::Bytes(bytes::Bytes::new()),
+                headers: Vec::new(),
+                request_id: None,
+                order: None,
+                parent: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(k1_after_restore.body, b"v1");
+
+    // Read "k2" from the restored cell and verify LinearizableDurabilityOracle::verify_read
+    // catches InvariantViolation::DurabilityLoss because position 3 was never made durable:
+    let k2_after_restore = recovered_host
+        .fetch_cell_for_world(
+            "cell-1".to_string(),
+            None,
+            RuntimeFetch {
+                url: "http://cell/kv/get?key=k2".to_string(),
+                method: "GET".to_string(),
+                body: RequestBody::Bytes(bytes::Bytes::new()),
+                headers: Vec::new(),
+                request_id: None,
+                order: None,
+                parent: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let observed_k2 = std::str::from_utf8(&k2_after_restore.body)
+        .ok()
+        .filter(|v| !v.is_empty());
     let violation = durability_oracle
-        .verify_read("cell-1", "k2", None)
+        .verify_read("cell-1", "k2", observed_k2)
         .expect_err("verify_read must catch DurabilityLoss after uncommitted write is lost");
     assert!(matches!(violation, InvariantViolation::DurabilityLoss { .. }));
 

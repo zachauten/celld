@@ -28,9 +28,22 @@ struct CellRecord {
     db: Arc<Mutex<rusqlite::Connection>>,
 }
 
-fn create_cell_db() -> Arc<Mutex<rusqlite::Connection>> {
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct DurableCellSnapshot {
+    epoch: u64,
+    position: u64,
+    next_sequence: u64,
+    alarm_at_ms: Option<i64>,
+    alarm_epoch: u64,
+    alarm_sequence: u64,
+    alarm_position: u64,
+    kv: Vec<(String, String)>,
+}
+
+fn create_cell_db_for_scope(cell: &str, epoch: u64) -> Arc<Mutex<rusqlite::Connection>> {
     let conn = rusqlite::Connection::open_in_memory().expect("in-memory db open failed");
     crate::storage::schema(&conn).expect("schema initialization failed");
+    let _ = crate::storage::wake_record::initialize(&conn, cell, epoch.max(1));
     Arc::new(Mutex::new(conn))
 }
 
@@ -60,10 +73,14 @@ impl SimCellHost {
                 cells: Mutex::new(HashMap::new()),
                 next_heap_id: AtomicU64::new(1),
                 observes_alarms: AtomicBool::new(true),
-                wake_flusher: Mutex::new(None),
+                wake_flusher: Mutex::new(Some(Arc::new(crate::wake::WakeFlusher::new()))),
                 bucket: Mutex::new(None),
             }),
         }
+    }
+
+    pub fn wake_flusher(&self) -> Option<Arc<crate::wake::WakeFlusher>> {
+        self.inner.wake_flusher.lock().unwrap().clone()
     }
 
     pub fn set_bucket(&self, bucket: crate::bucket::Bucket) {
@@ -113,7 +130,7 @@ impl SimCellHost {
             next_sequence: 1,
             alarm: AlarmSnapshot::without_wake(None),
             alarm_covered: false,
-            db: create_cell_db(),
+            db: create_cell_db_for_scope(cell, 1),
         });
         record.db.clone()
     }
@@ -129,12 +146,19 @@ impl SimCellHost {
         let conn = self.cell_connection(cell);
         {
             let c = conn.lock().unwrap();
+            let _ = crate::storage::wake_record::initialize(&c, cell, epoch.max(1));
             c.execute(
                 "INSERT INTO _cf_ALARM(scope,at_ms,retry,counted_retry,generation) \
                  VALUES(?1,?2,0,0,random()) \
                  ON CONFLICT(scope) DO UPDATE SET \
                    at_ms=excluded.at_ms, retry=0, counted_retry=0, generation=random()",
                 rusqlite::params![cell, at_ms],
+            )?;
+            c.execute(
+                "INSERT INTO _cf_WAKE(scope,epoch,sequence,at_ms) VALUES(?1,?2,?3,?4) \
+                 ON CONFLICT(scope) DO UPDATE SET \
+                   epoch=excluded.epoch, sequence=excluded.sequence, at_ms=excluded.at_ms",
+                rusqlite::params![cell, format!("{:016x}", epoch.max(1)), sequence as i64, at_ms],
             )?;
         }
         let snapshot = AlarmSnapshot::committed(
@@ -146,6 +170,8 @@ impl SimCellHost {
         );
         let mut cells = self.inner.cells.lock().unwrap();
         if let Some(record) = cells.get_mut(cell) {
+            record.epoch = record.epoch.max(epoch);
+            record.next_sequence = record.next_sequence.max(sequence);
             record.alarm = snapshot;
             record.committed_position = record.committed_position.max(position);
         }
@@ -176,7 +202,7 @@ impl SimCellHost {
             next_sequence: 1,
             alarm: AlarmSnapshot::without_wake(None),
             alarm_covered: false,
-            db: create_cell_db(),
+            db: create_cell_db_for_scope(cell, 1),
         });
         record.alarm = alarm;
         record.alarm_covered = covered;
@@ -245,7 +271,7 @@ impl SimCellHost {
                     next_sequence: 1,
                     alarm: AlarmSnapshot::without_wake(None),
                     alarm_covered: false,
-                    db: create_cell_db(),
+                    db: create_cell_db_for_scope(&cell, 1),
                 });
                 record.committed_position += 1;
                 record.committed_position
@@ -344,7 +370,7 @@ impl SimCellHost {
                     next_sequence: 1,
                     alarm: AlarmSnapshot::without_wake(None),
                     alarm_covered: false,
-                    db: create_cell_db(),
+                    db: create_cell_db_for_scope(&cell, 1),
                 });
                 record.committed_position += 1;
                 record.next_sequence += 1;
@@ -384,7 +410,7 @@ impl SimCellHost {
                     next_sequence: 1,
                     alarm: AlarmSnapshot::without_wake(None),
                     alarm_covered: false,
-                    db: create_cell_db(),
+                    db: create_cell_db_for_scope(&cell, 1),
                 });
                 record.committed_position += 1;
                 record.next_sequence += 1;
@@ -431,6 +457,45 @@ impl SimCellHost {
         }
     }
 
+    fn serialize_cell_snapshot(&self, cell: &str, epoch: u64, target_pos: u64) -> bytes::Bytes {
+        let (db, next_sequence, alarm) = {
+            let cells = self.inner.cells.lock().unwrap();
+            if let Some(r) = cells.get(cell) {
+                (Some(r.db.clone()), r.next_sequence, r.alarm)
+            } else {
+                (None, 1, AlarmSnapshot::without_wake(None))
+            }
+        };
+        let mut kv = Vec::new();
+        if let Some(db) = db {
+            let c = db.lock().unwrap();
+            if let Ok(mut stmt) = c.prepare("SELECT k, v FROM _cf_KV WHERE scope=?1 ORDER BY k") {
+                if let Ok(rows) = stmt.query_map(rusqlite::params![cell], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                }) {
+                    for row in rows.flatten() {
+                        kv.push(row);
+                    }
+                }
+            };
+        }
+        let (alarm_epoch, alarm_sequence, alarm_position) = match alarm.source() {
+            Some(src) => (src.id.epoch, src.id.sequence, src.position),
+            None => (epoch, next_sequence, target_pos),
+        };
+        let snap = DurableCellSnapshot {
+            epoch,
+            position: target_pos,
+            next_sequence,
+            alarm_at_ms: alarm.at_ms(),
+            alarm_epoch,
+            alarm_sequence,
+            alarm_position,
+            kv,
+        };
+        bytes::Bytes::from(serde_json::to_vec(&snap).unwrap_or_else(|_| b"ltx_data".to_vec()))
+    }
+
     pub fn local_reload_cells(&self) -> anyhow::Result<Vec<LocalCell>> {
         Ok(Vec::new())
     }
@@ -440,22 +505,109 @@ impl SimCellHost {
         cell: &str,
         spec: &RestoreSpec,
     ) -> anyhow::Result<RestoreOutcome> {
-        let mut cells = self.inner.cells.lock().unwrap();
+        let mut latest_snap: Option<DurableCellSnapshot> = None;
+        if let Some(bucket) = self.bucket() {
+            let prefix = format!("cells/{cell}/ltx/");
+            if let Ok(mut entries) = bucket.list(&prefix).await {
+                entries.sort_by(|a, b| a.location.as_ref().cmp(b.location.as_ref()));
+                if let Some(last) = entries.last() {
+                    if let Ok(Some((bytes, _))) = bucket.get(last.location.as_ref()).await {
+                        latest_snap = serde_json::from_slice(&bytes).ok();
+                    }
+                }
+            }
+        }
+
         let heap_id = HeapId::new(self.inner.next_heap_id.fetch_add(1, Ordering::SeqCst));
-        cells.insert(
-            cell.to_string(),
-            CellRecord {
-                epoch: spec.epoch,
-                heap_id,
-                running: false,
-                committed_position: 1,
-                durable_position: 1,
-                next_sequence: 1,
-                alarm: AlarmSnapshot::without_wake(None),
-                alarm_covered: false,
-                db: create_cell_db(),
-            },
-        );
+        if let Some(snap) = latest_snap {
+            let epoch = spec.epoch.max(snap.epoch);
+            let db = create_cell_db_for_scope(cell, epoch);
+            {
+                let c = db.lock().unwrap();
+                for (k, v) in &snap.kv {
+                    c.execute(
+                        "INSERT INTO _cf_KV(scope, k, v) VALUES(?1, ?2, ?3) \
+                         ON CONFLICT(scope, k) DO UPDATE SET v=excluded.v",
+                        rusqlite::params![cell, k, v],
+                    )?;
+                }
+                if let Some(at_ms) = snap.alarm_at_ms {
+                    c.execute(
+                        "INSERT INTO _cf_ALARM(scope,at_ms,retry,counted_retry,generation) \
+                         VALUES(?1,?2,0,0,random()) \
+                         ON CONFLICT(scope) DO UPDATE SET \
+                           at_ms=excluded.at_ms, retry=0, counted_retry=0, generation=random()",
+                        rusqlite::params![cell, at_ms],
+                    )?;
+                }
+                c.execute(
+                    "INSERT INTO _cf_WAKE(scope,epoch,sequence,at_ms) VALUES(?1,?2,?3,?4) \
+                     ON CONFLICT(scope) DO UPDATE SET \
+                       epoch=excluded.epoch, sequence=excluded.sequence, at_ms=excluded.at_ms",
+                    rusqlite::params![
+                        cell,
+                        format!("{:016x}", epoch.max(1)),
+                        snap.alarm_sequence as i64,
+                        snap.alarm_at_ms
+                    ],
+                )?;
+            }
+            let alarm = if snap.alarm_sequence > 0 || snap.alarm_at_ms.is_some() {
+                AlarmSnapshot::committed(
+                    snap.alarm_at_ms,
+                    AlarmSource {
+                        id: PublicationId {
+                            epoch: snap.alarm_epoch.max(1),
+                            sequence: snap.alarm_sequence,
+                        },
+                        position: snap.alarm_position,
+                    },
+                )
+            } else {
+                AlarmSnapshot::without_wake(None)
+            };
+            let mut cells = self.inner.cells.lock().unwrap();
+            cells.insert(
+                cell.to_string(),
+                CellRecord {
+                    epoch,
+                    heap_id,
+                    running: false,
+                    committed_position: snap.position,
+                    durable_position: snap.position,
+                    next_sequence: snap.next_sequence,
+                    alarm,
+                    alarm_covered: false,
+                    db,
+                },
+            );
+            return Ok(RestoreOutcome {
+                restored: true,
+                alarm: None,
+            });
+        }
+
+        let mut cells = self.inner.cells.lock().unwrap();
+        if let Some(record) = cells.get_mut(cell) {
+            record.epoch = spec.epoch;
+            record.heap_id = heap_id;
+            record.running = false;
+        } else {
+            cells.insert(
+                cell.to_string(),
+                CellRecord {
+                    epoch: spec.epoch,
+                    heap_id,
+                    running: false,
+                    committed_position: 1,
+                    durable_position: 1,
+                    next_sequence: 1,
+                    alarm: AlarmSnapshot::without_wake(None),
+                    alarm_covered: false,
+                    db: create_cell_db_for_scope(cell, spec.epoch),
+                },
+            );
+        }
         Ok(RestoreOutcome {
             restored: true,
             alarm: None,
@@ -470,6 +622,7 @@ impl SimCellHost {
     ) -> anyhow::Result<HeapId> {
         let mut cells = self.inner.cells.lock().unwrap();
         let heap_id = HeapId::new(self.inner.next_heap_id.fetch_add(1, Ordering::SeqCst));
+        let cell_name = cell.clone();
         let record = cells.entry(cell).or_insert_with(|| CellRecord {
             epoch,
             heap_id,
@@ -479,7 +632,7 @@ impl SimCellHost {
             next_sequence: 1,
             alarm: AlarmSnapshot::without_wake(None),
             alarm_covered: false,
-            db: create_cell_db(),
+            db: create_cell_db_for_scope(&cell_name, epoch),
         });
         record.running = true;
         record.epoch = epoch;
@@ -522,7 +675,8 @@ impl SimCellHost {
             let bucket = self.bucket();
             if let Some(ref bucket) = bucket {
                 let path = format!("cells/{cell}/ltx/{epoch:016x}-{target_pos:016x}.ltx");
-                bucket.put(&path, bytes::Bytes::from("ltx_data")).await?;
+                let payload = self.serialize_cell_snapshot(cell, epoch, target_pos);
+                bucket.put(&path, payload).await?;
             }
             let mut cells = self.inner.cells.lock().unwrap();
             if let Some(record) = cells.get_mut(cell) {
@@ -547,7 +701,8 @@ impl SimCellHost {
             let bucket = self.bucket();
             if let Some(ref bucket) = bucket {
                 let path = format!("cells/{cell}/ltx/{epoch:016x}-{target_pos:016x}.ltx");
-                bucket.put(&path, bytes::Bytes::from("ltx_data")).await?;
+                let payload = self.serialize_cell_snapshot(cell, epoch, target_pos);
+                bucket.put(&path, payload).await?;
             }
             let mut cells = self.inner.cells.lock().unwrap();
             if let Some(record) = cells.get_mut(cell) {
@@ -597,10 +752,40 @@ impl SimCellHost {
         &self,
         _op: OpId,
         cell: String,
-        _scheduled_ms: i64,
+        scheduled_ms: i64,
     ) -> anyhow::Result<(AlarmSnapshot, bool, Option<u64>)> {
-        let cells = self.inner.cells.lock().unwrap();
-        if let Some(record) = cells.get(&cell) {
+        let mut cells = self.inner.cells.lock().unwrap();
+        if let Some(record) = cells.get_mut(&cell) {
+            if record.alarm.at_ms() == Some(scheduled_ms) {
+                record.committed_position += 1;
+                record.next_sequence += 1;
+                let pos = record.committed_position;
+                let seq = record.next_sequence;
+                let epoch = record.epoch.max(1);
+                {
+                    let c = record.db.lock().unwrap();
+                    let _ = c.execute("DELETE FROM _cf_ALARM WHERE scope=?1", rusqlite::params![cell]);
+                    let _ = c.execute(
+                        "INSERT INTO _cf_WAKE(scope,epoch,sequence,at_ms) VALUES(?1,?2,?3,NULL) \
+                         ON CONFLICT(scope) DO UPDATE SET \
+                           epoch=excluded.epoch, sequence=excluded.sequence, at_ms=NULL",
+                        rusqlite::params![cell, format!("{epoch:016x}"), seq as i64],
+                    );
+                }
+                let consumed = AlarmSnapshot::committed(
+                    None,
+                    AlarmSource {
+                        id: PublicationId {
+                            epoch,
+                            sequence: seq,
+                        },
+                        position: pos,
+                    },
+                );
+                record.alarm = consumed;
+                record.alarm_covered = false;
+                return Ok((consumed, false, Some(pos)));
+            }
             let flusher = self.inner.wake_flusher.lock().unwrap();
             let covered = if let Some(ref flusher) = *flusher {
                 flusher.covered(&cell, record.alarm)

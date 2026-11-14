@@ -23,6 +23,7 @@ static FALLBACK_SERVICES: OnceLock<Arc<HostServices>> = OnceLock::new();
 static RUNTIME_SERVICES: OnceLock<Mutex<HashMap<tokio::runtime::Id, Weak<HostServices>>>> =
     OnceLock::new();
 static SELECT_STATE: OnceLock<AtomicU64> = OnceLock::new();
+static RNG_STREAMS: OnceLock<Mutex<HashMap<&'static str, u64>>> = OnceLock::new();
 
 // Simulation controls
 static VIRTUAL_WALL_MS: AtomicI64 = AtomicI64::new(-1);
@@ -60,6 +61,16 @@ fn wake_due_virtual_timers(now_mono: u64) {
     }
 }
 
+pub fn next_virtual_timer_deadline() -> Option<u64> {
+    let now = mono_ms();
+    let timers = VIRTUAL_TIMERS.lock().unwrap();
+    timers
+        .iter()
+        .filter(|e| e.deadline_ms > now)
+        .map(|e| e.deadline_ms)
+        .min()
+}
+
 thread_local! {
     static SPAWNS: RefCell<Vec<Spawn>> = const { RefCell::new(Vec::new()) };
 }
@@ -85,7 +96,7 @@ impl ProductionDomain {
             filesystem: Arc::new(celld_ltx::DirectFileSystem),
             next_core_request: AtomicU64::new(1),
             next_async_op: AtomicU64::new(1),
-            process_tag: u64::from(std::process::id()),
+            process_tag: 1,
         }
     }
 }
@@ -330,15 +341,30 @@ pub fn seed_simulation(seed: u64) {
     SELECT_STATE
         .get_or_init(|| AtomicU64::new(seed))
         .store(seed, Ordering::Relaxed);
+    if let Some(streams) = RNG_STREAMS.get() {
+        streams.lock().unwrap().clear();
+    }
+    VIRTUAL_TIMERS.lock().unwrap().clear();
 }
 
 pub fn rng(consumer: &'static str) -> rng::Stream {
     let seed = SIMULATION_SEED.load(Ordering::Relaxed);
     if seed != 0 {
+        let seq = {
+            let mut streams = RNG_STREAMS
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap();
+            let count = streams.entry(consumer).or_insert(0);
+            let cur = *count;
+            *count = count.wrapping_add(1);
+            cur
+        };
         let mut h = seed;
         for b in consumer.bytes() {
             h = h.wrapping_mul(31).wrapping_add(u64::from(b));
         }
+        h = mix_select(h ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         rng::Stream::seeded(h)
     } else {
         rng::Stream::production()
@@ -427,10 +453,17 @@ pub fn sleep_until(deadline_ms: u64) -> Sleep {
                 Poll::Ready(())
             } else {
                 let mut timers = VIRTUAL_TIMERS.lock().unwrap();
-                timers.push(VirtualTimerEntry {
-                    deadline_ms,
-                    waker: cx.waker().clone(),
-                });
+                if let Some(existing) = timers
+                    .iter_mut()
+                    .find(|e| e.deadline_ms == deadline_ms && e.waker.will_wake(cx.waker()))
+                {
+                    existing.waker.clone_from(cx.waker());
+                } else {
+                    timers.push(VirtualTimerEntry {
+                        deadline_ms,
+                        waker: cx.waker().clone(),
+                    });
+                }
                 Poll::Pending
             }
         }))

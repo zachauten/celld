@@ -177,7 +177,7 @@ impl InvariantChecker for LinearizableDurabilityOracle {
 
 /// Invariant: At most one node can be the designated writer for any cell epoch.
 pub struct SingleWriterOracle {
-    active_writers: std::sync::Mutex<HashMap<(String, u64), String>>,
+    active_writers: std::sync::Mutex<HashMap<(String, u64), Vec<String>>>,
 }
 
 impl SingleWriterOracle {
@@ -194,16 +194,17 @@ impl SingleWriterOracle {
         node: &str,
     ) -> Result<(), InvariantViolation> {
         let mut writers = self.active_writers.lock().unwrap();
-        if let Some(existing) = writers.get(&(cell.to_string(), epoch)) {
-            if existing != node {
-                return Err(InvariantViolation::MultipleWritersInEpoch {
-                    cell: cell.to_string(),
-                    epoch,
-                    nodes: vec![existing.clone(), node.to_string()],
-                });
-            }
+        let entry = writers.entry((cell.to_string(), epoch)).or_default();
+        if !entry.iter().any(|n| n == node) {
+            entry.push(node.to_string());
         }
-        writers.insert((cell.to_string(), epoch), node.to_string());
+        if entry.len() > 1 {
+            return Err(InvariantViolation::MultipleWritersInEpoch {
+                cell: cell.to_string(),
+                epoch,
+                nodes: entry.clone(),
+            });
+        }
         Ok(())
     }
 
@@ -249,6 +250,16 @@ impl InvariantChecker for SingleWriterOracle {
     }
 
     fn check(&self) -> Result<(), InvariantViolation> {
+        let writers = self.active_writers.lock().unwrap();
+        for ((cell, epoch), nodes) in writers.iter() {
+            if nodes.len() > 1 {
+                return Err(InvariantViolation::MultipleWritersInEpoch {
+                    cell: cell.clone(),
+                    epoch: *epoch,
+                    nodes: nodes.clone(),
+                });
+            }
+        }
         Ok(())
     }
 }

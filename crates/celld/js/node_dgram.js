@@ -603,12 +603,36 @@
       }
       if (destAddress === "localhost") destAddress = this.#loopback();
 
-      const flow = this.#flows.get(flowKey(destAddress, destPort));
+      const key = flowKey(destAddress, destPort);
+      let flow = this.#flows.get(key);
       if (flow === undefined) {
-        if (cb !== undefined) {
-          nextTick(cb, EHOSTUNREACH(destAddress, destPort));
+        try {
+          const target =
+            isIP(destAddress) === 6 && !destAddress.startsWith("[")
+              ? `[${destAddress}]:${destPort}`
+              : `${destAddress}:${destPort}`;
+          const socket = __celld.__cfSockets.connect(target, {
+            protocol: "udp",
+          });
+          flow = {
+            socket,
+            reader: socket.readable.getReader(),
+            writer: socket.writable.getWriter(),
+          };
+          this.#flows.set(key, flow);
+          this.#pumpOutboundFlow(
+            key,
+            this.#rinfo(destAddress, destPort),
+            flow,
+          );
+        } catch (err) {
+          if (cb !== undefined) {
+            nextTick(cb, err);
+          } else {
+            nextTick(() => this.emit("error", err));
+          }
+          return;
         }
-        return;
       }
       const payload = new Uint8Array(msg.buffer, msg.byteOffset, msg.length);
       flow.writer.write(payload).then(
@@ -616,7 +640,11 @@
           cb?.(null, msg.length);
         },
         (err) => {
-          cb?.(err);
+          if (cb !== undefined) {
+            cb(err);
+          } else {
+            this.emit("error", err);
+          }
         },
       );
     }
@@ -679,6 +707,7 @@
       }
       for (const flow of this.#flows.values()) {
         flow.reader.cancel().catch(() => {});
+        flow.socket?.close().catch(() => {});
       }
       this.#flows.clear();
       nextTick(() => {
@@ -824,6 +853,33 @@
         family: isIP(address) === 6 ? "IPv6" : "IPv4",
         port,
       };
+    }
+
+    async #pumpOutboundFlow(key, rinfo, flow) {
+      try {
+        await flow.socket.opened;
+        if (this.#closed) {
+          await flow.socket.close();
+          return;
+        }
+        for (;;) {
+          const { value, done } = await flow.reader.read();
+          if (done) break;
+          const bytes = value instanceof Uint8Array ? value : value.data;
+          const msg = Buffer.from(
+            bytes.buffer,
+            bytes.byteOffset,
+            bytes.byteLength,
+          );
+          this.emit("message", msg, { ...rinfo, size: msg.length });
+        }
+      } catch {
+        // Connect or read errors are surfaced by writer.write() or close().
+      } finally {
+        if (this.#flows.get(key) === flow) this.#flows.delete(key);
+        await flow.writer.close().catch(() => {});
+        await flow.socket.close().catch(() => {});
+      }
     }
 
     async #onFlow(socket) {

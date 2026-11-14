@@ -29,6 +29,14 @@ impl Actor {
     }
 
     pub fn wake_flusher_for_world(&self) -> Arc<crate::wake::WakeFlusher> {
+        if let Some(CellHost::Scripted(ref host)) = self.host {
+            if let Some(flusher) = host.wake_flusher() {
+                return flusher;
+            }
+        }
+        if let Some(gate) = crate::asyncrt::services().wake_entry().gate.get() {
+            return gate.flusher.clone();
+        }
         Arc::new(crate::wake::WakeFlusher::new())
     }
 }

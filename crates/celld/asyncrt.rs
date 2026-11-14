@@ -189,12 +189,6 @@ impl<T> Future for TaskHandle<T> {
 /// Install the process runtime handle, exactly once. A second call would
 /// otherwise be ignored and leave the first runtime in place.
 pub fn set_host_handle(handle: tokio::runtime::Handle) {
-    #[cfg(test)]
-    {
-        let _ = PROCESS_DOMAIN.set(ProductionDomain::new(handle));
-        return;
-    }
-    #[cfg(not(test))]
     assert!(
         PROCESS_DOMAIN.set(ProductionDomain::new(handle)).is_ok(),
         "asyncrt::set_host_handle must run exactly once"
@@ -202,7 +196,7 @@ pub fn set_host_handle(handle: tokio::runtime::Handle) {
 }
 
 #[cfg(test)]
-pub fn test_runtime() -> &'static tokio::runtime::Runtime {
+pub(crate) fn test_runtime() -> &'static tokio::runtime::Runtime {
     static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
     RT.get_or_init(|| {
         crate::runtime::init_v8();

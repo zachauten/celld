@@ -21,8 +21,14 @@
     return COMPACT_HEADERS[lower] || lower;
   }
 
+  // Enumerable function-valued brand so V8 structured clone throws and RPC
+  // serialization takes the __stubLift / __stubRevive path instead of
+  // flattening SIP classes into plain objects.
+  const _noClone = () => {};
+
   class SipHeaders {
     constructor(init) {
+      this.__celldHost = _noClone;
       this._headers = [];
       if (init) {
         if (init instanceof SipHeaders) {
@@ -152,6 +158,7 @@
       if (!method || !uri) {
         throw new TypeError("SipRequest requires method and URI");
       }
+      this.__celldHost = _noClone;
       this.method = String(method).toUpperCase();
       this.uri = String(uri);
       this.headers = new SipHeaders(init.headers);
@@ -160,6 +167,10 @@
       this.remoteAddress = init.remoteAddress || "127.0.0.1:5060";
       this.txId = init.txId || 0;
       this.peer = init.peer;
+    }
+
+    get body() {
+      return this._bodyBytes;
     }
 
     get callId() {
@@ -190,8 +201,18 @@
       );
     }
 
-    createResponse(status, init = {}) {
-      return new SipResponse(status, { ...init, request: this });
+    createResponse(status, maybeReasonOrInit = {}, maybeHeaders, maybeBody) {
+      if (typeof maybeReasonOrInit === "string") {
+        let init = { reason: maybeReasonOrInit, request: this };
+        if (maybeHeaders && typeof maybeHeaders === "object" && !(maybeHeaders instanceof Uint8Array)) {
+          init.headers = maybeHeaders;
+          init.body = maybeBody;
+        } else if (maybeHeaders !== undefined) {
+          init.body = maybeHeaders;
+        }
+        return new SipResponse(status, init);
+      }
+      return new SipResponse(status, { ...maybeReasonOrInit, request: this });
     }
 
     async respond(response) {
@@ -210,8 +231,8 @@
       await __sip_respond(this.txId, JSON.stringify(raw));
     }
 
-    async reply(status, init = {}) {
-      const res = this.createResponse(status, init);
+    async reply(status, maybeReasonOrInit = {}, maybeHeaders, maybeBody) {
+      const res = this.createResponse(status, maybeReasonOrInit, maybeHeaders, maybeBody);
       await this.respond(res);
       return res;
     }
@@ -222,6 +243,7 @@
       if (typeof status !== "number" || status < 100 || status > 699) {
         throw new RangeError(`Invalid SIP status code: ${status}`);
       }
+      this.__celldHost = _noClone;
       this.status = status;
 
       let init = {};
@@ -257,8 +279,15 @@
         // 3. To (add tag for non-100 if none exists)
         if (!this.headers.has("to") && req.headers.has("to")) {
           let toVal = req.headers.get("to");
-          if (this.status !== 100 && !toVal.includes(";tag=")) {
-            const randomTag = Math.random().toString(16).slice(2, 10);
+          if (this.status !== 100 && !toVal.toLowerCase().includes(";tag=")) {
+            const randBytes = new Uint8Array(4);
+            if (globalThis.crypto && crypto.getRandomValues) {
+              crypto.getRandomValues(randBytes);
+            }
+            const randomTag = Array.from(
+              randBytes,
+              (b) => b.toString(16).padStart(2, "0")
+            ).join("");
             toVal += `;tag=${randomTag}`;
           }
           this.headers.set("To", toVal);
@@ -272,6 +301,10 @@
           this.headers.set("CSeq", req.headers.get("cseq"));
         }
       }
+    }
+
+    get body() {
+      return this._bodyBytes;
     }
 
     get ok() {

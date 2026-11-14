@@ -21,8 +21,9 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{tcp::OwnedWriteHalf, TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, oneshot, Mutex};
+use rand::RngCore;
 
 /// Request shape transferred across isolate boundaries and network hops.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -87,16 +88,45 @@ pub fn response_to_wire(res: &rsip::Response) -> SipResponseWire {
             headers.push((name.trim().to_string(), val.trim().to_string()));
         }
     }
+    let full_status = res.status_code.to_string();
+    let code_prefix = res.status_code.code().to_string();
+    let reason = full_status
+        .strip_prefix(&code_prefix)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&full_status)
+        .to_string();
     SipResponseWire {
         status: res.status_code.code(),
-        reason: res.status_code.to_string(),
+        reason,
         headers,
         body: res.body.clone(),
     }
 }
 
 pub fn wire_to_response(wire: &SipResponseWire) -> Result<rsip::Response> {
-    let status_code: rsip::StatusCode = wire.status.into();
+    let default_sc: rsip::StatusCode = wire.status.into();
+    let status_code = if !wire.reason.is_empty() {
+        let code_prefix = wire.status.to_string();
+        let clean_reason = wire
+            .reason
+            .strip_prefix(&code_prefix)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(wire.reason.trim());
+        let default_full = default_sc.to_string();
+        let default_reason = default_full
+            .strip_prefix(&code_prefix)
+            .map(str::trim)
+            .unwrap_or(default_full.as_str());
+        if clean_reason.eq_ignore_ascii_case(default_reason) {
+            default_sc
+        } else {
+            rsip::StatusCode::Other(wire.status, clean_reason.to_string())
+        }
+    } else {
+        default_sc
+    };
     let version: rsip::Version = rsip::Version::V2;
     let mut headers = rsip::Headers::default();
 
@@ -260,11 +290,13 @@ pub async fn send_outbound_request(
 // Main SIP Server Loop
 // ---------------------------------------------------------------------------
 
+type TcpWriterMap = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<Vec<u8>>>>>;
+
 fn spawn_send_response_target(
     target: ResponseTarget,
     bytes: Vec<u8>,
     udp: Arc<UdpSocket>,
-    writers: Arc<Mutex<HashMap<u64, OwnedWriteHalf>>>,
+    writers: TcpWriterMap,
 ) {
     crate::asyncrt::spawn(async move {
         match target {
@@ -272,14 +304,95 @@ fn spawn_send_response_target(
                 let _ = udp.send_to(&bytes, addr).await;
             }
             ResponseTarget::SameConnection(conn_id) => {
-                let mut guard = writers.lock().await;
-                if let Some(w) = guard.get_mut(&conn_id) {
-                    let _ = w.write_all(&bytes).await;
+                let tx = writers.lock().await.get(&conn_id).cloned();
+                if let Some(tx) = tx {
+                    let _ = tx.send(bytes);
                 }
             }
         }
     })
     .detach();
+}
+
+fn spawn_tcp_connection(
+    stream: TcpStream,
+    source: SocketAddr,
+    cmd_tx: mpsc::UnboundedSender<SipCommand>,
+    writers: TcpWriterMap,
+    peer_map: Arc<Mutex<HashMap<SocketAddr, u64>>>,
+    initial_write: Option<Vec<u8>>,
+) -> u64 {
+    let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
+    let (mut read_half, mut write_half) = stream.into_split();
+    let (write_tx, mut write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    if let Some(bytes) = initial_write {
+        let _ = write_tx.send(bytes);
+    }
+
+    crate::asyncrt::spawn(async move {
+        while let Some(msg) = write_rx.recv().await {
+            if write_half.write_all(&msg).await.is_err() {
+                break;
+            }
+        }
+    })
+    .detach();
+
+    let writers_insert = writers.clone();
+    let peer_insert = peer_map.clone();
+    crate::asyncrt::spawn(async move {
+        writers_insert.lock().await.insert(conn_id, write_tx);
+        peer_insert.lock().await.insert(source, conn_id);
+
+        let mut buffer = BytesMut::with_capacity(8192);
+        let max_bytes = 65535;
+        let mut temp = [0u8; 4096];
+        loop {
+            match read_half.read(&mut temp).await {
+                Ok(0) => break, // EOF
+                Ok(n) => {
+                    buffer.extend_from_slice(&temp[..n]);
+                    let mut rejected = false;
+                    loop {
+                        match sip::frame(&buffer, max_bytes) {
+                            FrameDecision::NeedMore => break,
+                            FrameDecision::KeepAlive { len } => {
+                                let _ = buffer.split_to(len);
+                            }
+                            FrameDecision::Message { len } => {
+                                let msg_bytes = buffer.split_to(len).to_vec();
+                                if cmd_tx
+                                    .send(SipCommand::InboundTcp {
+                                        conn_id,
+                                        bytes: msg_bytes,
+                                        source,
+                                    })
+                                    .is_err()
+                                {
+                                    rejected = true;
+                                    break;
+                                }
+                            }
+                            FrameDecision::Reject(_) => {
+                                rejected = true;
+                                break;
+                            }
+                        }
+                    }
+                    if rejected {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        writers.lock().await.remove(&conn_id);
+        peer_map.lock().await.remove(&source);
+        let _ = cmd_tx.send(SipCommand::TcpClosed { conn_id });
+    })
+    .detach();
+
+    conn_id
 }
 
 pub async fn start_sip_server(
@@ -291,8 +404,7 @@ pub async fn start_sip_server(
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
     *SIP_CMD_TX.write().unwrap() = Some(cmd_tx.clone());
 
-    let tcp_writers: Arc<Mutex<HashMap<u64, OwnedWriteHalf>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let tcp_writers: TcpWriterMap = Arc::new(Mutex::new(HashMap::new()));
     let peer_conn_map: Arc<Mutex<HashMap<SocketAddr, u64>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
@@ -332,57 +444,14 @@ pub async fn start_sip_server(
             loop {
                 match tcp.accept().await {
                     Ok((stream, source)) => {
-                        let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
-                        let (mut read_half, write_half) = stream.into_split();
-                        writers.lock().await.insert(conn_id, write_half);
-                        peer_map.lock().await.insert(source, conn_id);
-
-                        let cmd_tx_conn = cmd_tx_tcp.clone();
-                        let writers_cleanup = writers.clone();
-                        let peer_cleanup = peer_map.clone();
-                        crate::asyncrt::spawn(async move {
-                            let mut buffer = BytesMut::with_capacity(8192);
-                            let max_bytes = 65535;
-                            let mut temp = [0u8; 4096];
-                            loop {
-                                match read_half.read(&mut temp).await {
-                                    Ok(0) => break, // EOF
-                                    Ok(n) => {
-                                        buffer.extend_from_slice(&temp[..n]);
-                                        loop {
-                                            match sip::frame(&buffer, max_bytes) {
-                                                FrameDecision::NeedMore => break,
-                                                FrameDecision::KeepAlive { len } => {
-                                                    let _ = buffer.split_to(len);
-                                                }
-                                                FrameDecision::Message { len } => {
-                                                    let msg_bytes = buffer.split_to(len).to_vec();
-                                                    if cmd_tx_conn
-                                                        .send(SipCommand::InboundTcp {
-                                                            conn_id,
-                                                            bytes: msg_bytes,
-                                                            source,
-                                                        })
-                                                        .is_err()
-                                                    {
-                                                        return;
-                                                    }
-                                                }
-                                                FrameDecision::Reject(_) => {
-                                                    // Frame reject -> abort connection
-                                                    return;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(_) => break,
-                                }
-                            }
-                            writers_cleanup.lock().await.remove(&conn_id);
-                            peer_cleanup.lock().await.remove(&source);
-                            let _ = cmd_tx_conn.send(SipCommand::TcpClosed { conn_id });
-                        })
-                        .detach();
+                        spawn_tcp_connection(
+                            stream,
+                            source,
+                            cmd_tx_tcp.clone(),
+                            writers.clone(),
+                            peer_map.clone(),
+                            None,
+                        );
                     }
                     Err(err) => {
                         tracing::warn!(%err, "SIP TCP accept error");
@@ -398,8 +467,8 @@ pub async fn start_sip_server(
     {
         let cmd_tx_tick = cmd_tx.clone();
         crate::asyncrt::spawn(async move {
-            let mut interval = tokio::time::interval(tokio::time::Duration::from_millis(50));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut interval = crate::asyncrt::interval(std::time::Duration::from_millis(50));
+            interval.set_missed_tick_behavior(crate::asyncrt::MissedTickBehavior::Delay);
             loop {
                 interval.tick().await;
                 if cmd_tx_tick.send(SipCommand::Tick).is_err() {
@@ -412,22 +481,23 @@ pub async fn start_sip_server(
 
     // 4. Main transaction host actor task
     let mut server_txs = ServerTransactions::new(10_000, 32_000);
+    let mut server_reqs: HashMap<u64, rsip::Request> = HashMap::new();
     let mut client_txs = ClientTransactions::new(10_000);
     let mut pending_client_replies: HashMap<u64, oneshot::Sender<Result<SipResponseWire>>> =
         HashMap::new();
 
+    let cmd_tx_loop = cmd_tx.clone();
     crate::asyncrt::spawn(async move {
         while let Some(cmd) = cmd_rx.recv().await {
-            let now_ms = (crate::telemetry::now_unix_us() / 1000) as u64;
+            let now_ms = crate::asyncrt::mono_ms();
 
             match cmd {
                 SipCommand::InboundUdp { bytes, source } => {
-                    if !matches!(sip::datagram(bytes.len(), 65535), DatagramDecision::Accept) {
+                    if !matches!(sip::datagram(&bytes, 65535), DatagramDecision::Accept) {
                         continue;
                     }
                     match parse_message(&bytes) {
                         Ok(rsip::SipMessage::Request(mut req)) => {
-                            // Extract Via details for fixup and routing
                             let (sent_by_host, sent_by_port, has_rport, branch) =
                                 extract_via_details(&req.headers);
                             let fixup = sip::via_fixup(&sent_by_host, has_rport, source);
@@ -443,9 +513,14 @@ pub async fn start_sip_server(
                                 source,
                             );
 
+                            let sent_by = match sent_by_port {
+                                Some(p) => format!("{sent_by_host}:{p}"),
+                                None => sent_by_host.clone(),
+                            };
+
                             let outcome = server_txs.on_request(
                                 &branch,
-                                &sent_by_host,
+                                &sent_by,
                                 &req.method.to_string(),
                                 SipTransport::Udp,
                                 target.clone(),
@@ -459,6 +534,10 @@ pub async fn start_sip_server(
                                 source,
                                 listen_addr,
                                 target,
+                                now_ms,
+                                &mut server_txs,
+                                &mut server_reqs,
+                                &cmd_tx_loop,
                                 &udp,
                                 &tcp_writers,
                                 &runtime_provider,
@@ -474,28 +553,24 @@ pub async fn start_sip_server(
                                 now_ms,
                             );
                             if let Some(effect) = ack_effect {
-                                handle_client_effect(effect, &udp, &tcp_writers, &peer_conn_map);
+                                handle_client_effect(
+                                    effect,
+                                    &cmd_tx_loop,
+                                    &udp,
+                                    &tcp_writers,
+                                    &peer_conn_map,
+                                    &mut pending_client_replies,
+                                );
                             }
                             match outcome {
-                                ClientTxResponseOutcome::Final(_)
-                                | ClientTxResponseOutcome::Provisional(_) => {
+                                ClientTxResponseOutcome::Final { tx_id, .. } => {
                                     let wire = response_to_wire(&res);
-                                    // Match against pending client requests
-                                    // In a production transaction, branch uniquely pairs with client tx_id
-                                    // Here we find matching pending client reply by branch
-                                    let mut resolved_id = None;
-                                    for (id, _) in pending_client_replies.iter() {
-                                        // Simple match by outstanding ID
-                                        resolved_id = Some(*id);
-                                        break;
-                                    }
-                                    if let Some(id) = resolved_id {
-                                        if let Some(reply) = pending_client_replies.remove(&id) {
-                                            let _ = reply.send(Ok(wire));
-                                        }
+                                    if let Some(reply) = pending_client_replies.remove(&tx_id) {
+                                        let _ = reply.send(Ok(wire));
                                     }
                                 }
-                                ClientTxResponseOutcome::Absorbed => {}
+                                ClientTxResponseOutcome::Provisional { .. }
+                                | ClientTxResponseOutcome::Absorbed => {}
                             }
                         }
                         Err(_) => {}
@@ -522,9 +597,14 @@ pub async fn start_sip_server(
                             source,
                         );
 
+                        let sent_by = match sent_by_port {
+                            Some(p) => format!("{sent_by_host}:{p}"),
+                            None => sent_by_host.clone(),
+                        };
+
                         let outcome = server_txs.on_request(
                             &branch,
-                            &sent_by_host,
+                            &sent_by,
                             &req.method.to_string(),
                             SipTransport::Tcp,
                             target.clone(),
@@ -538,6 +618,10 @@ pub async fn start_sip_server(
                             source,
                             listen_addr,
                             target,
+                            now_ms,
+                            &mut server_txs,
+                            &mut server_reqs,
+                            &cmd_tx_loop,
                             &udp,
                             &tcp_writers,
                             &runtime_provider,
@@ -553,24 +637,24 @@ pub async fn start_sip_server(
                             now_ms,
                         );
                         if let Some(effect) = ack_effect {
-                            handle_client_effect(effect, &udp, &tcp_writers, &peer_conn_map);
+                            handle_client_effect(
+                                effect,
+                                &cmd_tx_loop,
+                                &udp,
+                                &tcp_writers,
+                                &peer_conn_map,
+                                &mut pending_client_replies,
+                            );
                         }
                         match outcome {
-                            ClientTxResponseOutcome::Final(_)
-                            | ClientTxResponseOutcome::Provisional(_) => {
+                            ClientTxResponseOutcome::Final { tx_id, .. } => {
                                 let wire = response_to_wire(&res);
-                                let mut resolved_id = None;
-                                for (id, _) in pending_client_replies.iter() {
-                                    resolved_id = Some(*id);
-                                    break;
-                                }
-                                if let Some(id) = resolved_id {
-                                    if let Some(reply) = pending_client_replies.remove(&id) {
-                                        let _ = reply.send(Ok(wire));
-                                    }
+                                if let Some(reply) = pending_client_replies.remove(&tx_id) {
+                                    let _ = reply.send(Ok(wire));
                                 }
                             }
-                            ClientTxResponseOutcome::Absorbed => {}
+                            ClientTxResponseOutcome::Provisional { .. }
+                            | ClientTxResponseOutcome::Absorbed => {}
                         }
                     }
                     Err(_) => {}
@@ -592,7 +676,12 @@ pub async fn start_sip_server(
                         server_txs.on_response(tx_id, response.status, resp_bytes, now_ms);
                     match outcome {
                         ServerTxResponseOutcome::Send { target, response } => {
-                            spawn_send_response_target(target, response, udp.clone(), tcp_writers.clone());
+                            spawn_send_response_target(
+                                target,
+                                response,
+                                udp.clone(),
+                                tcp_writers.clone(),
+                            );
                             let _ = reply.send(Ok(()));
                         }
                         ServerTxResponseOutcome::Drop => {
@@ -601,12 +690,45 @@ pub async fn start_sip_server(
                     }
                 }
                 SipCommand::SendRequest {
-                    request,
+                    mut request,
                     destination,
                     forced_transport,
                     reply,
                 } => {
-                    let req_wire = request.clone();
+                    let preliminary_req = match wire_to_request(&request) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let _ = reply.send(Err(e));
+                            continue;
+                        }
+                    };
+                    let preliminary_len = serialize_request(&preliminary_req).len();
+                    let target = sip::request_target(
+                        destination.as_deref(),
+                        None,
+                        &request.uri,
+                        forced_transport,
+                        preliminary_len,
+                    );
+
+                    // Ensure a valid RFC 3261 Via header with unique z9hG4bK branch is present
+                    let branch = match extract_optional_branch(&preliminary_req.headers) {
+                        Some(b) => b,
+                        None => {
+                            let mut entropy = [0u8; 16];
+                            crate::asyncrt::rng("sip.branch").fill_bytes(&mut entropy);
+                            let generated = sip::format_branch(entropy);
+                            let proto = match target.transport {
+                                SipTransport::Udp => "UDP",
+                                SipTransport::Tcp => "TCP",
+                            };
+                            let via_val =
+                                format!("SIP/2.0/{proto} {listen_addr};branch={generated};rport");
+                            request.headers.insert(0, ("Via".to_string(), via_val));
+                            generated
+                        }
+                    };
+
                     let rsip_req = match wire_to_request(&request) {
                         Ok(r) => r,
                         Err(e) => {
@@ -615,33 +737,26 @@ pub async fn start_sip_server(
                         }
                     };
                     let req_bytes = serialize_request(&rsip_req);
-                    let target = sip::request_target(
-                        destination.as_deref(),
-                        None,
-                        &req_wire.uri,
-                        forced_transport,
-                        req_bytes.len(),
-                    );
 
-                    let branch = extract_branch(&rsip_req.headers);
                     match client_txs.start(
                         &branch,
-                        &req_wire.method,
+                        &request.method,
                         target.clone(),
                         req_bytes.clone(),
                         now_ms,
                     ) {
                         Ok(tx_id) => {
                             pending_client_replies.insert(tx_id, reply);
-                            // Initial transmission
                             handle_client_effect(
                                 ClientTxEffect::SendRequest {
                                     target,
                                     request: req_bytes,
                                 },
+                                &cmd_tx_loop,
                                 &udp,
                                 &tcp_writers,
                                 &peer_conn_map,
+                                &mut pending_client_replies,
                             );
                         }
                         Err(err) => {
@@ -656,23 +771,57 @@ pub async fn start_sip_server(
                     let s_effects = server_txs.on_tick(now_ms);
                     for effect in s_effects {
                         match effect {
-                            ServerTxEffect::SendResponse { target, response } => {
-                                if !response.is_empty() {
-                                    spawn_send_response_target(target, response, udp.clone(), tcp_writers.clone());
+                            ServerTxEffect::SendAuto100Trying { tx_id, target } => {
+                                if let Some(req) = server_reqs.get(&tx_id) {
+                                    let trying = build_synthetic_response(req, 100, false, &[]);
+                                    spawn_send_response_target(
+                                        target,
+                                        trying,
+                                        udp.clone(),
+                                        tcp_writers.clone(),
+                                    );
                                 }
                             }
-                            ServerTxEffect::SendTimeoutResponse { target, .. } => {
-                                let err_resp =
-                                    b"SIP/2.0 408 Request Timeout\r\nContent-Length: 0\r\n\r\n";
-                                spawn_send_response_target(target, err_resp.to_vec(), udp.clone(), tcp_writers.clone());
+                            ServerTxEffect::SendResponse { target, response } => {
+                                if !response.is_empty() {
+                                    spawn_send_response_target(
+                                        target,
+                                        response,
+                                        udp.clone(),
+                                        tcp_writers.clone(),
+                                    );
+                                }
                             }
-                            ServerTxEffect::Terminated { .. } => {}
+                            ServerTxEffect::SendTimeoutResponse { tx_id, target } => {
+                                let timeout_resp = if let Some(req) = server_reqs.get(&tx_id) {
+                                    build_synthetic_response(req, 408, true, &[])
+                                } else {
+                                    b"SIP/2.0 408 Request Timeout\r\nContent-Length: 0\r\n\r\n"
+                                        .to_vec()
+                                };
+                                spawn_send_response_target(
+                                    target,
+                                    timeout_resp,
+                                    udp.clone(),
+                                    tcp_writers.clone(),
+                                );
+                            }
+                            ServerTxEffect::Terminated { tx_id } => {
+                                server_reqs.remove(&tx_id);
+                            }
                         }
                     }
 
                     let c_effects = client_txs.on_tick(now_ms);
                     for effect in c_effects {
-                        handle_client_effect(effect, &udp, &tcp_writers, &peer_conn_map);
+                        handle_client_effect(
+                            effect,
+                            &cmd_tx_loop,
+                            &udp,
+                            &tcp_writers,
+                            &peer_conn_map,
+                            &mut pending_client_replies,
+                        );
                     }
                 }
             }
@@ -683,77 +832,96 @@ pub async fn start_sip_server(
     Ok(())
 }
 
+fn send_outbound_bytes(
+    target: sip::RequestTarget,
+    payload: Vec<u8>,
+    cmd_tx: &mpsc::UnboundedSender<SipCommand>,
+    udp: &Arc<UdpSocket>,
+    writers: &TcpWriterMap,
+    peer_conn_map: &Arc<Mutex<HashMap<SocketAddr, u64>>>,
+) {
+    match target.transport {
+        SipTransport::Udp => {
+            let udp_send = udp.clone();
+            let host = target.host;
+            let port = target.port;
+            crate::asyncrt::spawn(async move {
+                if let Ok(mut addrs) = tokio::net::lookup_host((host.as_str(), port)).await {
+                    if let Some(dest) = addrs.next() {
+                        let _ = udp_send.send_to(&payload, dest).await;
+                    }
+                }
+            })
+            .detach();
+        }
+        SipTransport::Tcp => {
+            let writers_clone = writers.clone();
+            let peer_map = peer_conn_map.clone();
+            let cmd_tx_conn = cmd_tx.clone();
+            crate::asyncrt::spawn(async move {
+                if let Ok(mut addrs) =
+                    tokio::net::lookup_host((target.host.as_str(), target.port)).await
+                {
+                    if let Some(dest) = addrs.next() {
+                        let conn_id = peer_map.lock().await.get(&dest).copied();
+                        if let Some(cid) = conn_id {
+                            let tx = writers_clone.lock().await.get(&cid).cloned();
+                            if let Some(tx) = tx {
+                                if tx.send(payload.clone()).is_ok() {
+                                    return;
+                                }
+                            }
+                        }
+                        // Connect new TCP stream and spawn both reader and writer loops
+                        if let Ok(stream) = TcpStream::connect(dest).await {
+                            spawn_tcp_connection(
+                                stream,
+                                dest,
+                                cmd_tx_conn,
+                                writers_clone,
+                                peer_map,
+                                Some(payload),
+                            );
+                        }
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+}
+
 fn handle_client_effect(
     effect: ClientTxEffect,
+    cmd_tx: &mpsc::UnboundedSender<SipCommand>,
     udp: &Arc<UdpSocket>,
-    writers: &Arc<Mutex<HashMap<u64, OwnedWriteHalf>>>,
+    writers: &TcpWriterMap,
     peer_conn_map: &Arc<Mutex<HashMap<SocketAddr, u64>>>,
+    pending_client_replies: &mut HashMap<u64, oneshot::Sender<Result<SipResponseWire>>>,
 ) {
     match effect {
         ClientTxEffect::SendRequest { target, request } => {
-            match target.transport {
-                SipTransport::Udp => {
-                    let udp_send = udp.clone();
-                    let host = target.host;
-                    let port = target.port;
-                    crate::asyncrt::spawn(async move {
-                        if let Ok(mut addrs) = tokio::net::lookup_host((host.as_str(), port)).await {
-                            if let Some(dest) = addrs.next() {
-                                let _ = udp_send.send_to(&request, dest).await;
-                            }
-                        }
-                    })
-                    .detach();
-                }
-                SipTransport::Tcp => {
-                    let writers_clone = writers.clone();
-                    let peer_map = peer_conn_map.clone();
-                    crate::asyncrt::spawn(async move {
-                        if let Ok(mut addrs) = tokio::net::lookup_host((target.host.as_str(), target.port)).await {
-                            if let Some(dest) = addrs.next() {
-                                let conn_id = peer_map.lock().await.get(&dest).copied();
-                                if let Some(cid) = conn_id {
-                                    let mut guard = writers_clone.lock().await;
-                                    if let Some(w) = guard.get_mut(&cid) {
-                                        let _ = w.write_all(&request).await;
-                                        return;
-                                    }
-                                }
-                                // Connect new TCP stream
-                                if let Ok(stream) = TcpStream::connect(dest).await {
-                                    let cid = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
-                                    let (_, mut write_half) = stream.into_split();
-                                    let _ = write_half.write_all(&request).await;
-                                    writers_clone.lock().await.insert(cid, write_half);
-                                    peer_map.lock().await.insert(dest, cid);
-                                }
-                            }
-                        }
-                    })
-                    .detach();
-                }
+            send_outbound_bytes(target, request, cmd_tx, udp, writers, peer_conn_map);
+        }
+        ClientTxEffect::SendAck {
+            target,
+            request,
+            response,
+        } => {
+            if let Some(ack_bytes) = build_ack_for_non_2xx(&request, &response) {
+                send_outbound_bytes(target, ack_bytes, cmd_tx, udp, writers, peer_conn_map);
             }
         }
-        ClientTxEffect::SendAck { target, ack } => {
-            if target.transport == SipTransport::Udp && !ack.is_empty() {
-                let udp_send = udp.clone();
-                let host = target.host;
-                let port = target.port;
-                crate::asyncrt::spawn(async move {
-                    if let Ok(mut addrs) = tokio::net::lookup_host((host.as_str(), port)).await {
-                        if let Some(dest) = addrs.next() {
-                            let _ = udp_send.send_to(&ack, dest).await;
-                        }
-                    }
-                })
-                .detach();
+        ClientTxEffect::Timeout { tx_id } => {
+            if let Some(reply) = pending_client_replies.remove(&tx_id) {
+                let _ = reply.send(Err(anyhow!("SIP client transaction {tx_id} timed out")));
             }
         }
-        ClientTxEffect::Timeout { .. } => {}
         ClientTxEffect::Terminated { .. } => {}
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_server_request_outcome(
     outcome: ServerTxRequestOutcome,
     req: &rsip::Request,
@@ -761,12 +929,17 @@ fn handle_server_request_outcome(
     source: SocketAddr,
     listen_addr: SocketAddr,
     target: ResponseTarget,
+    now_ms: u64,
+    server_txs: &mut ServerTransactions,
+    server_reqs: &mut HashMap<u64, rsip::Request>,
+    cmd_tx: &mpsc::UnboundedSender<SipCommand>,
     udp: &Arc<UdpSocket>,
-    writers: &Arc<Mutex<HashMap<u64, OwnedWriteHalf>>>,
+    writers: &TcpWriterMap,
     runtime_provider: &Arc<dyn Fn() -> Option<crate::runtime::StatelessRuntime> + Send + Sync>,
 ) {
     match outcome {
         ServerTxRequestOutcome::New { tx_id, .. } => {
+            server_reqs.insert(tx_id, req.clone());
             let Some(runtime) = runtime_provider() else {
                 return;
             };
@@ -777,14 +950,15 @@ fn handle_server_request_outcome(
                 local_address: listen_addr.to_string(),
             };
 
-            let udp_reply = udp.clone();
-            let writers_reply = writers.clone();
+            let cmd_tx_reply = cmd_tx.clone();
             crate::asyncrt::spawn(async move {
                 if let Ok(Some(resp_wire)) = runtime.sip(None, req_wire, peer_wire).await {
-                    if let Ok(rsip_res) = wire_to_response(&resp_wire) {
-                        let bytes = serialize_response(&rsip_res);
-                        spawn_send_response_target(target, bytes, udp_reply, writers_reply);
-                    }
+                    let (reply_tx, _reply_rx) = oneshot::channel();
+                    let _ = cmd_tx_reply.send(SipCommand::Respond {
+                        tx_id,
+                        response: resp_wire,
+                        reply: reply_tx,
+                    });
                 }
             })
             .detach();
@@ -807,21 +981,160 @@ fn handle_server_request_outcome(
                 .detach();
             }
         }
-        ServerTxRequestOutcome::CancelMatched { .. } => {
-            // Cancel matched in transaction layer: auto respond 200 OK to CANCEL
-            let ok_cancel = b"SIP/2.0 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec();
+        ServerTxRequestOutcome::CancelMatched { invite_tx_id } => {
+            let ok_cancel = build_synthetic_response(req, 200, true, &[]);
             spawn_send_response_target(target, ok_cancel, udp.clone(), writers.clone());
+
+            if let Some(invite_req) = server_reqs.get(&invite_tx_id) {
+                let resp_487 = build_synthetic_response(invite_req, 487, true, &[]);
+                if let ServerTxResponseOutcome::Send {
+                    target: invite_target,
+                    response,
+                } = server_txs.on_response(invite_tx_id, 487, resp_487, now_ms)
+                {
+                    spawn_send_response_target(
+                        invite_target,
+                        response,
+                        udp.clone(),
+                        writers.clone(),
+                    );
+                }
+            }
         }
         ServerTxRequestOutcome::TableFull => {
-            let resp_503 = b"SIP/2.0 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 0\r\n\r\n".to_vec();
+            let resp_503 = build_synthetic_response(req, 503, true, &[("Retry-After", "5")]);
             spawn_send_response_target(target, resp_503, udp.clone(), writers.clone());
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Header parsing helpers
+// Header & RFC 3261 message synthesis helpers
 // ---------------------------------------------------------------------------
+
+fn build_synthetic_response(
+    req: &rsip::Request,
+    status: u16,
+    add_to_tag: bool,
+    extra_headers: &[(&str, &str)],
+) -> Vec<u8> {
+    let mut headers = Vec::new();
+    for h in req.headers.iter() {
+        let s = h.to_string();
+        let Some((name, val)) = s.split_once(':') else {
+            continue;
+        };
+        let name_trim = name.trim();
+        let val_trim = val.trim();
+        if name_trim.eq_ignore_ascii_case("Via")
+            || name_trim.eq_ignore_ascii_case("v")
+            || name_trim.eq_ignore_ascii_case("From")
+            || name_trim.eq_ignore_ascii_case("f")
+            || name_trim.eq_ignore_ascii_case("Call-ID")
+            || name_trim.eq_ignore_ascii_case("i")
+            || name_trim.eq_ignore_ascii_case("CSeq")
+        {
+            headers.push((name_trim.to_string(), val_trim.to_string()));
+        } else if name_trim.eq_ignore_ascii_case("To") || name_trim.eq_ignore_ascii_case("t") {
+            let to_val = if add_to_tag && !val_trim.to_ascii_lowercase().contains(";tag=") {
+                let tag_rand = crate::asyncrt::rng("sip.totag").next_u64();
+                format!("{val_trim};tag={tag_rand:08x}")
+            } else {
+                val_trim.to_string()
+            };
+            headers.push(("To".to_string(), to_val));
+        }
+    }
+    for (k, v) in extra_headers {
+        headers.push(((*k).to_string(), (*v).to_string()));
+    }
+    let wire = SipResponseWire {
+        status,
+        reason: String::new(),
+        headers,
+        body: Vec::new(),
+    };
+    match wire_to_response(&wire) {
+        Ok(res) => serialize_response(&res),
+        Err(_) => format!("SIP/2.0 {status}\r\nContent-Length: 0\r\n\r\n").into_bytes(),
+    }
+}
+
+fn build_ack_for_non_2xx(invite_bytes: &[u8], resp_bytes: &[u8]) -> Option<Vec<u8>> {
+    let Ok(rsip::SipMessage::Request(inv_req)) = parse_message(invite_bytes) else {
+        return None;
+    };
+    let resp_to = if let Ok(rsip::SipMessage::Response(res)) = parse_message(resp_bytes) {
+        res.headers.iter().find_map(|h| {
+            let s = h.to_string();
+            let (name, val) = s.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("To") || name.trim().eq_ignore_ascii_case("t") {
+                Some(val.trim().to_string())
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    let mut headers = Vec::new();
+    let mut took_first_via = false;
+    for h in inv_req.headers.iter() {
+        let s = h.to_string();
+        let Some((name, val)) = s.split_once(':') else {
+            continue;
+        };
+        let name_trim = name.trim();
+        let val_trim = val.trim();
+        if name_trim.eq_ignore_ascii_case("Via") || name_trim.eq_ignore_ascii_case("v") {
+            if !took_first_via {
+                headers.push(("Via".to_string(), val_trim.to_string()));
+                took_first_via = true;
+            }
+        } else if name_trim.eq_ignore_ascii_case("From") || name_trim.eq_ignore_ascii_case("f") {
+            headers.push(("From".to_string(), val_trim.to_string()));
+        } else if name_trim.eq_ignore_ascii_case("To") || name_trim.eq_ignore_ascii_case("t") {
+            headers.push((
+                "To".to_string(),
+                resp_to.clone().unwrap_or_else(|| val_trim.to_string()),
+            ));
+        } else if name_trim.eq_ignore_ascii_case("Call-ID") || name_trim.eq_ignore_ascii_case("i") {
+            headers.push(("Call-ID".to_string(), val_trim.to_string()));
+        } else if name_trim.eq_ignore_ascii_case("CSeq") {
+            let seq_num = val_trim.split_whitespace().next().unwrap_or("1");
+            headers.push(("CSeq".to_string(), format!("{seq_num} ACK")));
+        } else if name_trim.eq_ignore_ascii_case("Route") {
+            headers.push(("Route".to_string(), val_trim.to_string()));
+        }
+    }
+    headers.push(("Max-Forwards".to_string(), "70".to_string()));
+
+    let ack_wire = SipRequestWire {
+        method: "ACK".to_string(),
+        uri: inv_req.uri.to_string(),
+        version: "SIP/2.0".to_string(),
+        headers,
+        body: Vec::new(),
+        tx_id: 0,
+    };
+    wire_to_request(&ack_wire).ok().map(|r| serialize_request(&r))
+}
+
+fn parse_via_host_port(hp: &str) -> (String, Option<u16>) {
+    if let Some(rest) = hp.strip_prefix('[') {
+        if let Some((h, after)) = rest.split_once(']') {
+            let port = after.strip_prefix(':').and_then(|p| p.parse().ok());
+            return (format!("[{h}]"), port);
+        }
+        return (hp.to_string(), None);
+    }
+    if let Some((h, p)) = hp.rsplit_once(':') {
+        (h.to_string(), p.parse().ok())
+    } else {
+        (hp.to_string(), None)
+    }
+}
 
 fn extract_via_details(headers: &rsip::Headers) -> (String, Option<u16>, bool, String) {
     let mut sent_by_host = "127.0.0.1".to_string();
@@ -835,7 +1148,11 @@ fn extract_via_details(headers: &rsip::Headers) -> (String, Option<u16>, bool, S
             // Format: "Via: SIP/2.0/UDP host:port;branch=...;rport"
             if let Some(semi) = s.find(';') {
                 let params = &s[semi..];
-                has_rport = params.contains(";rport");
+                has_rport = params.split(';').any(|p| {
+                    let trimmed = p.trim();
+                    trimmed.eq_ignore_ascii_case("rport")
+                        || trimmed.to_ascii_lowercase().starts_with("rport=")
+                });
                 for param in params.split(';') {
                     if let Some((k, v)) = param.split_once('=') {
                         if k.trim().eq_ignore_ascii_case("branch") {
@@ -846,21 +1163,11 @@ fn extract_via_details(headers: &rsip::Headers) -> (String, Option<u16>, bool, S
                 let host_port_part = &s[..semi];
                 if let Some(last_space) = host_port_part.rfind(' ') {
                     let hp = host_port_part[last_space + 1..].trim();
-                    if let Some((h, p)) = hp.split_once(':') {
-                        sent_by_host = h.to_string();
-                        sent_by_port = p.parse().ok();
-                    } else {
-                        sent_by_host = hp.to_string();
-                    }
+                    (sent_by_host, sent_by_port) = parse_via_host_port(hp);
                 }
             } else if let Some(last_space) = s.rfind(' ') {
                 let hp = s[last_space + 1..].trim();
-                if let Some((h, p)) = hp.split_once(':') {
-                    sent_by_host = h.to_string();
-                    sent_by_port = p.parse().ok();
-                } else {
-                    sent_by_host = hp.to_string();
-                }
+                (sent_by_host, sent_by_port) = parse_via_host_port(hp);
             }
             break;
         }
@@ -877,7 +1184,8 @@ fn apply_via_fixup(headers: &mut rsip::Headers, fixup: &sip::ViaFixup) {
     for h in headers.iter_mut() {
         if let rsip::Header::Via(via) = h {
             let mut s = via.to_string();
-            if let Some(stripped) = s.strip_prefix("Via:")
+            if let Some(stripped) = s
+                .strip_prefix("Via:")
                 .or_else(|| s.strip_prefix("via:"))
                 .or_else(|| s.strip_prefix("v:"))
                 .or_else(|| s.strip_prefix("V:"))
@@ -902,20 +1210,23 @@ fn apply_via_fixup(headers: &mut rsip::Headers, fixup: &sip::ViaFixup) {
     }
 }
 
-fn extract_branch(headers: &rsip::Headers) -> String {
+fn extract_optional_branch(headers: &rsip::Headers) -> Option<String> {
     for h in headers.iter() {
         if let rsip::Header::Via(via) = h {
             let s = via.to_string();
             for param in s.split(';') {
                 if let Some((k, v)) = param.split_once('=') {
                     if k.trim().eq_ignore_ascii_case("branch") {
-                        return v.trim().to_string();
+                        let b = v.trim();
+                        if !b.is_empty() {
+                            return Some(b.to_string());
+                        }
                     }
                 }
             }
         }
     }
-    "z9hG4bK-outbound".to_string()
+    None
 }
 
 fn extract_response_keys(headers: &rsip::Headers) -> (String, String) {
@@ -1057,7 +1368,7 @@ mod tests {
             client.send_to(sip_msg.as_bytes(), listen_addr).await.unwrap();
 
             let mut buf = vec![0u8; 4096];
-            let (n, _) = tokio::time::timeout(
+            let (n, _) = crate::asyncrt::timeout(
                 std::time::Duration::from_secs(3),
                 client.recv_from(&mut buf),
             )
@@ -1119,7 +1430,7 @@ mod tests {
             stream.write_all(sip_msg.as_bytes()).await.unwrap();
 
             let mut buf = vec![0u8; 4096];
-            let n = tokio::time::timeout(
+            let n = crate::asyncrt::timeout(
                 std::time::Duration::from_secs(3),
                 stream.read(&mut buf),
             )
@@ -1140,7 +1451,7 @@ mod tests {
             let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let peer_addr = peer.local_addr().unwrap();
 
-            tokio::spawn(async move {
+            crate::asyncrt::spawn(async move {
                 let mut buf = vec![0u8; 4096];
                 if let Ok((n, source)) = peer.recv_from(&mut buf).await {
                     let req_str = String::from_utf8_lossy(&buf[..n]);
@@ -1153,7 +1464,8 @@ mod tests {
                     );
                     let _ = peer.send_to(ok_resp.as_bytes(), source).await;
                 }
-            });
+            })
+            .detach();
 
             let src = format!(
                 r#"

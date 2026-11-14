@@ -4320,17 +4320,17 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
     } else if (v instanceof AbortSignal) {
       marker = __liftSignal(v);
     } else if (__celld.SipRequest && v instanceof __celld.SipRequest) {
-      if (!allowCapabilities) return v;
       marker = {
         "__celld$sipreq": v.uri,
         m: v.method,
         h: [...v.headers],
         b: v._bodyBytes,
+        tr: v.transport,
+        ra: v.remoteAddress,
         t: v.txId,
         p: v.peer,
       };
     } else if (__celld.SipResponse && v instanceof __celld.SipResponse) {
-      if (!allowCapabilities) return v;
       marker = {
         "__celld$sipres": v.status,
         r: v.reason,
@@ -4338,7 +4338,6 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
         b: v._bodyBytes,
       };
     } else if (__celld.SipHeaders && v instanceof __celld.SipHeaders) {
-      if (!allowCapabilities) return v;
       marker = { "__celld$siphdr": [...v] };
     }
     if (marker !== undefined) {
@@ -4528,19 +4527,26 @@ const __stubRevive = (value) => {
     const sigId = v["__celld$sig"];
     if (sigId !== undefined) return __reviveSignal(v, sigId);
     const sipHdr = v["__celld$siphdr"];
-    if (sipHdr !== undefined) return new __celld.SipHeaders(sipHdr);
+    if (sipHdr !== undefined) {
+      if (!__celld.SipHeaders) __builtin_module("celld:sip");
+      return new __celld.SipHeaders(sipHdr);
+    }
     const sipReq = v["__celld$sipreq"];
     if (sipReq !== undefined) {
+      if (!__celld.SipRequest) __builtin_module("celld:sip");
       return new __celld.SipRequest(sipReq, {
         method: v.m,
         headers: v.h,
         body: v.b,
+        transport: v.tr,
+        remoteAddress: v.ra,
         txId: v.t,
         peer: v.p,
       });
     }
     const sipRes = v["__celld$sipres"];
     if (sipRes !== undefined) {
+      if (!__celld.SipResponse) __builtin_module("celld:sip");
       return new __celld.SipResponse(sipRes, {
         reason: v.r,
         headers: v.h,
@@ -5609,18 +5615,37 @@ __celld.__dispatchEntrypointConnect = async (name, socketMetaJson) => {
   await __dispatchEntrypointMethodInCurrentEvent(name, "connect", socket);
 };
 __celld.__dispatchEntrypointSip = async (name, reqJson, peerJson) => {
+  if (!__celld.SipRequest) __builtin_module("celld:sip");
   const reqObj = JSON.parse(reqJson);
   const peerObj = peerJson ? JSON.parse(peerJson) : null;
+  let peer;
+  if (peerObj) {
+    const remoteAddress = peerObj.remote_address || peerObj.remoteAddress || peerObj.address || "127.0.0.1:5060";
+    const localAddress = peerObj.local_address || peerObj.localAddress || "127.0.0.1:5060";
+    const transport = peerObj.transport || "udp";
+    const lastColon = remoteAddress.lastIndexOf(":");
+    const address = peerObj.address || (lastColon > 0
+      ? remoteAddress.slice(0, lastColon).replace(/^\[|\]$/g, "")
+      : remoteAddress);
+    const port = peerObj.port || (lastColon > 0
+      ? Number(remoteAddress.slice(lastColon + 1)) || 5060
+      : 5060);
+    peer = {
+      transport,
+      remoteAddress,
+      localAddress,
+      address,
+      port,
+    };
+  }
   const req = new __celld.SipRequest(reqObj.uri, {
     method: reqObj.method,
     headers: reqObj.headers,
     body: new Uint8Array(reqObj.body || []),
+    transport: peer ? peer.transport : "udp",
+    remoteAddress: peer ? peer.remoteAddress : "127.0.0.1:5060",
     txId: reqObj.tx_id,
-    peer: peerObj ? {
-      address: peerObj.address,
-      port: peerObj.port,
-      transport: peerObj.transport,
-    } : undefined,
+    peer,
   });
   return await __dispatchEntrypointMethodInCurrentEvent(name, "sip", req);
 };
@@ -5939,42 +5964,6 @@ __celld.__fireAlarm = async (scope, scheduledTime, retryCount) => {
     const inst = await _readyInstance(scope);
     if (typeof inst.alarm !== "function") return;
     await inst.alarm({ scheduledTime, retryCount, isRetry: retryCount > 0 });
-  } finally {
-    __endActorEvent(actorEvent);
-  }
-};
-__celld.__dispatchCellConnect = async (scope, socketMetaJson) => {
-  const actorEvent = __beginActorEvent(scope);
-  try {
-    const inst = await _readyInstance(scope);
-    if (typeof inst.connect !== "function")
-      throw new Error("Handler does not export a connect() function.");
-    const socket = __celld.__fromInboundSocket(JSON.parse(socketMetaJson));
-    await inst.connect(socket);
-  } finally {
-    __endActorEvent(actorEvent);
-  }
-};
-__celld.__dispatchCellSip = async (scope, reqJson, peerJson) => {
-  const actorEvent = __beginActorEvent(scope);
-  try {
-    const inst = await _readyInstance(scope);
-    if (typeof inst.sip !== "function")
-      throw new Error("Handler does not export a sip() function.");
-    const reqObj = JSON.parse(reqJson);
-    const peerObj = peerJson ? JSON.parse(peerJson) : null;
-    const req = new __celld.SipRequest(reqObj.uri, {
-      method: reqObj.method,
-      headers: reqObj.headers,
-      body: new Uint8Array(reqObj.body || []),
-      txId: reqObj.tx_id,
-      peer: peerObj ? {
-        address: peerObj.address,
-        port: peerObj.port,
-        transport: peerObj.transport,
-      } : undefined,
-    });
-    return await inst.sip(req);
   } finally {
     __endActorEvent(actorEvent);
   }
@@ -11095,7 +11084,10 @@ globalThis.process.exit = (code = 0) => {
   __process_exit(Number(code) || 0, actorScope);
 };
 globalThis.process.getBuiltinModule =
-  (id) => __builtin_module(String(id));
+  (id) => {
+    const spec = String(id);
+    return spec.startsWith("celld:") ? undefined : __builtin_module(spec);
+  };
 if (!globalThis.global) globalThis.global = globalThis;
 // Events belong to the request, and the host owns the request. `__event_*`
 // and `__wait_until` operate on whichever context the host has made current

@@ -255,7 +255,17 @@ function printTerminalReport(records: StatRecord[], sourceFile: string) {
 // Interactive HTML Dashboard Generator (Chart.js)
 // ---------------------------------------------------------------------------
 
+function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 function generateHtmlDashboard(records: StatRecord[], sourceFile: string): string {
+  const safeSourceFile = escapeHtml(sourceFile);
   const totalCalls = records.length > 0 ? records[records.length - 1].successfulC + records[records.length - 1].failedC : 0;
   const successfulCalls = records.length > 0 ? records[records.length - 1].successfulC : 0;
   const failedCalls = records.length > 0 ? records[records.length - 1].failedC : 0;
@@ -284,7 +294,7 @@ function generateHtmlDashboard(records: StatRecord[], sourceFile: string): strin
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>SIPp Performance Report - ${sourceFile}</title>
+  <title>SIPp Performance Report - ${safeSourceFile}</title>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
   <style>
     :root {
@@ -404,7 +414,7 @@ function generateHtmlDashboard(records: StatRecord[], sourceFile: string): strin
   <div class="header">
     <div>
       <h1>⚡ SIPp Performance Report</h1>
-      <p style="color: var(--text-dim); font-size: 0.9rem; margin-top: 4px;">Data source: <code>${sourceFile}</code></p>
+      <p style="color: var(--text-dim); font-size: 0.9rem; margin-top: 4px;">Data source: <code>${safeSourceFile}</code></p>
     </div>
     <span class="badge">${records.length} Sample Points</span>
   </div>
@@ -485,7 +495,7 @@ function generateHtmlDashboard(records: StatRecord[], sourceFile: string): strin
         <tbody>
           ${records.map((r) => `
             <tr>
-              <td><code>${r.elapsedTime}</code></td>
+              <td><code>${escapeHtml(r.elapsedTime)}</code></td>
               <td>${r.targetRate.toFixed(1)}</td>
               <td><strong>${r.callRateP.toFixed(1)}</strong></td>
               <td>${r.callRateC.toFixed(1)}</td>
@@ -738,9 +748,10 @@ Examples:
     // If --open, launch in browser
     if (openBrowser) {
       console.log(`Opening ${htmlPath} in browser...`);
-      const cmd = Deno.build.os === "darwin" ? "open" : Deno.build.os === "windows" ? "cmd /c start" : "xdg-open";
+      const cmd = Deno.build.os === "darwin" ? "open" : Deno.build.os === "windows" ? "cmd" : "xdg-open";
+      const cmdArgs = Deno.build.os === "windows" ? ["/c", "start", "", htmlPath] : [htmlPath];
       try {
-        const p = new Deno.Command(cmd, { args: [htmlPath] });
+        const p = new Deno.Command(cmd, { args: cmdArgs });
         await p.spawn();
       } catch (_e) {
         console.log(`(Could not auto-launch browser with ${cmd}. Please open ${htmlPath} manually.)`);
@@ -750,7 +761,7 @@ Examples:
     // If --serve, start local HTTP server
     if (servePort !== null) {
       console.log(`\n\x1b[1m🚀 Serving dashboard at:\x1b[0m \x1b[36mhttp://127.0.0.1:${servePort}/\x1b[0m (Press Ctrl+C to stop)`);
-      Deno.serve({ port: servePort }, () => {
+      Deno.serve({ hostname: "127.0.0.1", port: servePort }, () => {
         return new Response(htmlContent, {
           headers: { "content-type": "text/html; charset=utf-8" },
         });
