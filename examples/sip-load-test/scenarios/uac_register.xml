@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="ISO-8859-1" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<scenario name="Flow 2: SIP Endpoint Registration (UAC)">
+  <!-- 1. Send REGISTER with Contact binding and Expires -->
+  <send retrans="500" start_rtd="true">
+    <![CDATA[
+      REGISTER sip:[remote_ip]:[remote_port] SIP/2.0
+      Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch];rport
+      From: user[call_number] <sip:user[call_number]@[remote_ip]:[remote_port]>;tag=[pid]SIPpTag01[call_number]
+      To: [service] <sip:[service]@[remote_ip]:[remote_port]>
+      Call-ID: [call_id]
+      CSeq: 1 REGISTER
+      Contact: <sip:user[call_number]@[local_ip]:[local_port];transport=[transport]>
+      Expires: 3600
+      Max-Forwards: 70
+      User-Agent: SIPp-Celld-Bench/1.0
+      Content-Length: 0
+
+    ]]>
+  </send>
+
+  <recv response="100" optional="true" />
+
+  <!-- 2. Receive 200 OK confirming registration -->
+  <recv response="200" rtd="true" crlf="true" />
+
+  <ResponseTimeRepartition value="1, 2, 5, 10, 20, 50, 100, 200" />
+  <CallLengthRepartition value="1, 2, 5, 10, 20, 50, 100, 200" />
+</scenario>

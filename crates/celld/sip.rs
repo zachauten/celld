@@ -480,9 +480,9 @@ pub async fn start_sip_server(
     }
 
     // 4. Main transaction host actor task
-    let mut server_txs = ServerTransactions::new(10_000, 32_000);
+    let mut server_txs = ServerTransactions::new(65_536, 32_000);
     let mut server_reqs: HashMap<u64, rsip::Request> = HashMap::new();
-    let mut client_txs = ClientTransactions::new(10_000);
+    let mut client_txs = ClientTransactions::new(65_536);
     let mut pending_client_replies: HashMap<u64, oneshot::Sender<Result<SipResponseWire>>> =
         HashMap::new();
 
@@ -738,6 +738,25 @@ pub async fn start_sip_server(
                     };
                     let req_bytes = serialize_request(&rsip_req);
 
+                    // RFC 3261 §17.1.1.2: 2xx ACK is not a client transaction and elicits no response.
+                    if request.method.eq_ignore_ascii_case("ACK") {
+                        send_outbound_bytes(
+                            target,
+                            req_bytes,
+                            &cmd_tx_loop,
+                            &udp,
+                            &tcp_writers,
+                            &peer_conn_map,
+                        );
+                        let _ = reply.send(Ok(SipResponseWire {
+                            status: 200,
+                            reason: "OK".to_string(),
+                            headers: Vec::new(),
+                            body: Vec::new(),
+                        }));
+                        continue;
+                    }
+
                     match client_txs.start(
                         &branch,
                         &request.method,
@@ -846,7 +865,9 @@ fn send_outbound_bytes(
             let host = target.host;
             let port = target.port;
             crate::asyncrt::spawn(async move {
-                if let Ok(mut addrs) = tokio::net::lookup_host((host.as_str(), port)).await {
+                if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                    let _ = udp_send.send_to(&payload, SocketAddr::new(ip, port)).await;
+                } else if let Ok(mut addrs) = tokio::net::lookup_host((host.as_str(), port)).await {
                     if let Some(dest) = addrs.next() {
                         let _ = udp_send.send_to(&payload, dest).await;
                     }
@@ -859,30 +880,35 @@ fn send_outbound_bytes(
             let peer_map = peer_conn_map.clone();
             let cmd_tx_conn = cmd_tx.clone();
             crate::asyncrt::spawn(async move {
-                if let Ok(mut addrs) =
+                let resolved = if let Ok(ip) = target.host.parse::<std::net::IpAddr>() {
+                    Some(SocketAddr::new(ip, target.port))
+                } else if let Ok(mut addrs) =
                     tokio::net::lookup_host((target.host.as_str(), target.port)).await
                 {
-                    if let Some(dest) = addrs.next() {
-                        let conn_id = peer_map.lock().await.get(&dest).copied();
-                        if let Some(cid) = conn_id {
-                            let tx = writers_clone.lock().await.get(&cid).cloned();
-                            if let Some(tx) = tx {
-                                if tx.send(payload.clone()).is_ok() {
-                                    return;
-                                }
+                    addrs.next()
+                } else {
+                    None
+                };
+                if let Some(dest) = resolved {
+                    let conn_id = peer_map.lock().await.get(&dest).copied();
+                    if let Some(cid) = conn_id {
+                        let tx = writers_clone.lock().await.get(&cid).cloned();
+                        if let Some(tx) = tx {
+                            if tx.send(payload.clone()).is_ok() {
+                                return;
                             }
                         }
-                        // Connect new TCP stream and spawn both reader and writer loops
-                        if let Ok(stream) = TcpStream::connect(dest).await {
-                            spawn_tcp_connection(
-                                stream,
-                                dest,
-                                cmd_tx_conn,
-                                writers_clone,
-                                peer_map,
-                                Some(payload),
-                            );
-                        }
+                    }
+                    // Connect new TCP stream and spawn both reader and writer loops
+                    if let Ok(stream) = TcpStream::connect(dest).await {
+                        spawn_tcp_connection(
+                            stream,
+                            dest,
+                            cmd_tx_conn,
+                            writers_clone,
+                            peer_map,
+                            Some(payload),
+                        );
                     }
                 }
             })
@@ -1602,6 +1628,129 @@ mod tests {
             let resp = runtime.sip(Some("MySipService".to_string()), req, peer).await.unwrap().expect("expected response");
             assert_eq!(resp.status, 200);
             assert_eq!(resp.body, b"service-handled");
+        });
+    }
+
+    #[test]
+    fn test_sip_b2bua_invite_ack_bye_forwarding() {
+        test_runtime().block_on(async {
+            // Downstream B-leg UAS peer
+            let b_leg = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let b_leg_addr = b_leg.local_addr().unwrap();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel::<bool>();
+
+            crate::asyncrt::spawn(async move {
+                let mut ack_tx = Some(ack_tx);
+                let mut buf = vec![0u8; 4096];
+                for _ in 0..3 {
+                    let Ok((n, source)) = b_leg.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    let Ok(rsip::SipMessage::Request(req)) = parse_message(&buf[..n]) else {
+                        continue;
+                    };
+                    let method = req.method.to_string();
+                    if method == "INVITE" || method == "BYE" {
+                        let resp_bytes = build_synthetic_response(
+                            &req,
+                            200,
+                            true,
+                            &[("Contact", "<sip:uas@127.0.0.1:5070>")],
+                        );
+                        let _ = b_leg.send_to(&resp_bytes, source).await;
+                    } else if method == "ACK" {
+                        if let Some(tx) = ack_tx.take() {
+                            let _ = tx.send(true);
+                        }
+                    }
+                }
+            })
+            .detach();
+
+            let src = format!(
+                r#"
+                import {{ SipRequest, send }} from "celld:sip";
+                export default {{
+                    async fetch() {{ return new Response("ok"); }},
+                    async sip(req) {{
+                        const callId = req.headers.get("Call-ID") || "b2b-1";
+                        const cseq = req.headers.get("CSeq") || `1 ${{req.method}}`;
+                        const outReq = new SipRequest(req.method, "sip:uas@{b_leg_addr}", {{
+                            headers: {{
+                                "From": req.headers.get("From") || "<sip:a@test>;tag=1",
+                                "To": req.headers.get("To") || "<sip:b@test>",
+                                "Call-ID": `b2b-${{callId}}`,
+                                "CSeq": cseq,
+                            }},
+                            body: req.body,
+                        }});
+                        const outRes = await send(outReq);
+                        if (req.method === "ACK") {{
+                            return;
+                        }}
+                        return req.createResponse(outRes.status, outRes.reason, {{
+                            "Contact": "<sip:b2bua@127.0.0.1:5060>",
+                        }}, outRes.body);
+                    }}
+                }};
+                "#
+            );
+
+            let runtime = start_stateless_worker(&src);
+            let runtime_clone = runtime.clone();
+            let runtime_provider: Arc<dyn Fn() -> Option<StatelessRuntime> + Send + Sync> =
+                Arc::new(move || Some(runtime_clone.clone()));
+
+            let udp = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let listen_addr = udp.local_addr().unwrap();
+            let tcp = tokio::net::TcpListener::bind(listen_addr).await.unwrap();
+
+            start_sip_server(udp.clone(), tcp, listen_addr, runtime_provider).await.unwrap();
+
+            let uac = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let uac_addr = uac.local_addr().unwrap();
+            let mut buf = vec![0u8; 4096];
+
+            // 1. Send INVITE
+            let invite = format!(
+                "INVITE sip:b2bua@{listen_addr} SIP/2.0\r\nVia: SIP/2.0/UDP {uac_addr};branch=z9hG4bK-b2b-inv;rport\r\nFrom: <sip:caller@test>;tag=uac1\r\nTo: <sip:b2bua@test>\r\nCall-ID: call-b2b-1\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n"
+            );
+            uac.send_to(invite.as_bytes(), listen_addr).await.unwrap();
+            let (n, _) = crate::asyncrt::timeout(
+                std::time::Duration::from_secs(3),
+                uac.recv_from(&mut buf),
+            )
+            .await
+            .expect("INVITE 200 OK timeout")
+            .unwrap();
+            let inv_resp = String::from_utf8_lossy(&buf[..n]);
+            assert!(inv_resp.starts_with("SIP/2.0 200"), "unexpected INVITE resp: {inv_resp}");
+
+            // 2. Send ACK (forwarded via send() to B-leg without hanging)
+            let ack = format!(
+                "ACK sip:b2bua@{listen_addr} SIP/2.0\r\nVia: SIP/2.0/UDP {uac_addr};branch=z9hG4bK-b2b-ack;rport\r\nFrom: <sip:caller@test>;tag=uac1\r\nTo: <sip:b2bua@test>;tag=uas1\r\nCall-ID: call-b2b-1\r\nCSeq: 1 ACK\r\nContent-Length: 0\r\n\r\n"
+            );
+            uac.send_to(ack.as_bytes(), listen_addr).await.unwrap();
+            let ack_received = crate::asyncrt::timeout(std::time::Duration::from_secs(3), ack_rx)
+                .await
+                .expect("B-leg ACK timeout")
+                .unwrap();
+            assert!(ack_received);
+
+            // 3. Send BYE
+            let bye = format!(
+                "BYE sip:b2bua@{listen_addr} SIP/2.0\r\nVia: SIP/2.0/UDP {uac_addr};branch=z9hG4bK-b2b-bye;rport\r\nFrom: <sip:caller@test>;tag=uac1\r\nTo: <sip:b2bua@test>;tag=uas1\r\nCall-ID: call-b2b-1\r\nCSeq: 2 BYE\r\nContent-Length: 0\r\n\r\n"
+            );
+            uac.send_to(bye.as_bytes(), listen_addr).await.unwrap();
+            let (n, _) = crate::asyncrt::timeout(
+                std::time::Duration::from_secs(3),
+                uac.recv_from(&mut buf),
+            )
+            .await
+            .expect("BYE 200 OK timeout")
+            .unwrap();
+            let bye_resp = String::from_utf8_lossy(&buf[..n]);
+            assert!(bye_resp.starts_with("SIP/2.0 200"), "unexpected BYE resp: {bye_resp}");
         });
     }
 }

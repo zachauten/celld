@@ -1,0 +1,19 @@
+{
+  "name": "sip-load-test",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "durable_objects": {
+    "bindings": [
+      { "name": "CALL_SESSION", "class_name": "CallSession" },
+      { "name": "REGISTRAR", "class_name": "Registrar" },
+      { "name": "B2BUA_SESSION", "class_name": "B2buaSession" },
+      { "name": "BENCH_METRICS", "class_name": "BenchMetrics" }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["CallSession", "Registrar", "B2buaSession", "BenchMetrics"]
+    }
+  ]
+}

@@ -89,22 +89,23 @@ export class CallSession extends DurableObject {
             eventCount: 1,
           };
 
-          // Arm a watchdog alarm to clean up orphaned calls if the client dies
-          await this.ctx.storage.setAlarm(now + MAX_CALL_DURATION_MS);
-
+          // Arm watchdog alarm and save session in the same JS turn
           if (this.env.CALL_REGISTRY) {
             const regId = this.env.CALL_REGISTRY.idFromName("global");
             const regStub = this.env.CALL_REGISTRY.get(regId);
             this.ctx.waitUntil(regStub.recordEvent("INVITE", { callId }));
           }
+          await Promise.all([
+            this._saveSession(session),
+            this.ctx.storage.setAlarm(now + MAX_CALL_DURATION_MS),
+          ]);
         } else {
           // re-INVITE (e.g. session refresh / codec update)
           session.cseq = cseq;
           session.eventCount = (session.eventCount || 0) + 1;
           to = session.to;
+          await this._saveSession(session);
         }
-
-        await this._saveSession(session);
 
         // Return 200 OK with SDP negotiation
         return new SipResponse(200, "OK", {
@@ -126,7 +127,7 @@ export class CallSession extends DurableObject {
           session.status = "ACTIVE";
           session.connectedAt = session.connectedAt || Date.now();
           session.eventCount = (session.eventCount || 0) + 1;
-          await this._saveSession(session);
+          this.session = session;
         }
         // In SIP (RFC 3261), 2xx ACK is an end-to-end confirmation with no response
         return;
@@ -149,10 +150,11 @@ export class CallSession extends DurableObject {
         session.terminationReason = "Normal Clearing (BYE)";
         session.eventCount = (session.eventCount || 0) + 1;
 
-        // Disarm watchdog alarm and write final Call Detail Record (CDR)
-        await this.ctx.storage.deleteAlarm();
-        await this._saveSession(session);
-        await this.ctx.storage.put("cdr", session);
+        // Coalesce session/CDR write and watchdog alarm deletion in the same JS turn
+        await Promise.all([
+          this._saveSession(session),
+          this.ctx.storage.deleteAlarm(),
+        ]);
 
         if (this.env.CALL_REGISTRY) {
           const regId = this.env.CALL_REGISTRY.idFromName("global");
@@ -181,8 +183,10 @@ export class CallSession extends DurableObject {
         session.status = "CANCELLED";
         session.endedAt = Date.now();
         session.terminationReason = "Caller Cancelled";
-        await this.ctx.storage.deleteAlarm();
-        await this._saveSession(session);
+        await Promise.all([
+          this._saveSession(session),
+          this.ctx.storage.deleteAlarm(),
+        ]);
 
         if (this.env.CALL_REGISTRY) {
           const regId = this.env.CALL_REGISTRY.idFromName("global");
@@ -235,7 +239,6 @@ export class CallSession extends DurableObject {
       session.durationSeconds = +(durationMs / 1000).toFixed(3);
       session.terminationReason = "Watchdog Timeout";
       await this._saveSession(session);
-      await this.ctx.storage.put("cdr", session);
 
       if (this.env.CALL_REGISTRY) {
         const regId = this.env.CALL_REGISTRY.idFromName("global");
@@ -256,7 +259,7 @@ export class CallSession extends DurableObject {
     }
     return Response.json({
       session,
-      cdr: (await this.ctx.storage.get("cdr")) || null,
+      cdr: session.status === "TERMINATED" ? session : null,
     });
   }
 }
