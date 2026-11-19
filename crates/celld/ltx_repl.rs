@@ -5466,7 +5466,10 @@ fn node_config(
     region: &str,
     credentials: Option<&StorageCredentials>,
 ) -> ObjectStoreConfig {
-    let endpoint = endpoint.unwrap_or_default().to_string();
+    let endpoint = endpoint
+        .map(str::to_string)
+        .or_else(crate::bucket::resolve_env_endpoint)
+        .unwrap_or_default();
     // Static credentials come from the managed control plane when present,
     // else the `AWS_*` env the node already carries. Without this,
     // `build_store` sees empty keys and object_store walks the refreshable

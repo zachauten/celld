@@ -3384,8 +3384,33 @@ fn shutdown_accept_failure_test_action() -> Action {
         trust_forwarded_headers: false,
         udp_listen: Vec::new(),
         sip_listen: None,
+        sip_listen_configured: false,
+        sip_udp_listen: Vec::new(),
+        sip_tcp_listen: None,
         dev_store: None,
     })
+}
+
+fn resolved_sip_specs(settings: &cli::Settings) -> Option<(Vec<String>, String)> {
+    let enabled = settings.sip_listen.is_some()
+        || !settings.sip_udp_listen.is_empty()
+        || settings.sip_tcp_listen.is_some();
+    if !enabled {
+        return None;
+    }
+    let fallback = settings
+        .sip_listen
+        .clone()
+        .or_else(|| settings.sip_tcp_listen.clone())
+        .or_else(|| settings.sip_udp_listen.first().cloned())
+        .unwrap_or_else(|| "127.0.0.1:5060".to_string());
+    let udp_specs = if !settings.sip_udp_listen.is_empty() {
+        settings.sip_udp_listen.clone()
+    } else {
+        vec![fallback.clone()]
+    };
+    let tcp_spec = settings.sip_tcp_listen.clone().unwrap_or(fallback);
+    Some((udp_specs, tcp_spec))
 }
 
 fn node_bucket(
@@ -3589,10 +3614,16 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     ),
                 ),
             ];
-            if let Some(sip_listen) = &settings.sip_listen {
-                let bound = celld::startup::bind_sip_listener(sip_listen).await?;
+            if let Some((udp_specs, tcp_spec)) = resolved_sip_specs(&settings) {
+                let bound = celld::startup::bind_sip_listeners(&udp_specs, &tcp_spec).await?;
+                let udp_addrs = bound
+                    .udp_listens
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 preamble.push(celld::fleet::Check::ok(
-                    format!("sip listen {}", bound.listen),
+                    format!("sip listen udp=[{udp_addrs}] tcp={}", bound.tcp_listen),
                     "bind check; diagnose does not serve",
                 ));
             }
@@ -3674,13 +3705,14 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     let listen = ingress.listen.to_string();
     let listener = ingress.listener;
     let internal_listener = internal.listener;
-    let sip_listener = if let Some(sip_listen) = &settings.sip_listen {
-        match celld::startup::bind_sip_listener(sip_listen).await {
+    let sip_listener = if let Some((udp_specs, tcp_spec)) = resolved_sip_specs(&settings) {
+        match celld::startup::bind_sip_listeners(&udp_specs, &tcp_spec).await {
             Ok(listener) => Some(listener),
             Err(error) if !settings.sip_listen_configured => {
                 tracing::warn!(
                     event = "sip_default_bind_skipped",
-                    address = %sip_listen,
+                    udp = ?udp_specs,
+                    tcp = %tcp_spec,
                     %error,
                     "default SIP listener address unavailable; starting without SIP"
                 );
@@ -4755,16 +4787,23 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         app.advertise
     ))?;
     if let Some(sip) = &sip_listener {
+        let udp_addrs = sip
+            .udp_listens
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
         celld::cli_output::Output::new(celld::cli_output::Format::Text).line(format_args!(
-            "celld sip listening on {} (udp+tcp)",
-            sip.listen,
+            "celld sip listening on udp=[{udp_addrs}] tcp={}",
+            sip.tcp_listen,
         ))?;
     }
     if let Some(sip) = sip_listener {
         let sip_app = app.clone();
         let runtime_provider: Arc<dyn Fn() -> Option<celld::runtime::StatelessRuntime> + Send + Sync> =
             Arc::new(move || sip_app.runtime.as_ref().map(|r| r.generation().stateless()));
-        celld::sip::start_sip_server(sip.udp.into(), sip.tcp, sip.listen, runtime_provider).await?;
+        let udps = sip.udps.into_iter().map(Arc::new).collect();
+        celld::sip::start_sip_server_multi(udps, sip.tcp, sip.tcp_listen, runtime_provider).await?;
     }
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel();
     #[cfg(all(test, celld_internal_tests))]

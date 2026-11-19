@@ -1,0 +1,10 @@
+.git/
+target/
+.celld/
+node_modules/
+.dev.vars
+deploy/fly/.env.fly
+deploy/fly/results/
+examples/*/results/
+*.profraw
+*.profdata

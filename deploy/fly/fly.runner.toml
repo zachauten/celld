@@ -1,0 +1,13 @@
+# Co-located 6PN-only test runner and SIPp load generator on Fly.io.
+# Deployed via deploy/fly/provision.sh with `-a <RUNNER_APP>`.
+
+primary_region = "iad"
+kill_signal = "SIGTERM"
+kill_timeout = "10s"
+
+[build]
+  dockerfile = "Dockerfile"
+  build-target = "runner"
+
+[[vm]]
+  size = "shared-cpu-2x"

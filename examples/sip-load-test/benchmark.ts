@@ -48,6 +48,9 @@ interface CliConfig {
   b2buaPort: number;
   externalSip: string | null;
   externalHttp: string | null;
+  localIp: string | null;
+  b2buaBind: string;
+  skipB2buaUas: boolean;
   celldBin: string | null;
   outDir: string;
 }
@@ -101,6 +104,9 @@ Options:
   --b2bua-port <port>               Downstream B-leg UAS port (default: 15070)
   --external-sip <host:port>        Target an already-running celld fleet SIP address (skips celld dev)
   --external-http <host:port>       Optional HTTP base host:port for /health check on external fleet
+  --local-ip <ip>                   Local IP passed to SIPp -i (default: 127.0.0.1 in local mode)
+  --b2bua-bind <ip>                 Bind IP for embedded B-leg UAS (default: 127.0.0.1; supports IPv6)
+  --skip-b2bua-uas                  Skip starting the embedded downstream B-leg UAS
   --celld-bin <path>                Explicit path to celld binary
   --out-dir <dir>                   Output directory for CSV/HTML stats (default: ./results)
   -h, --help                        Display this help message
@@ -121,6 +127,9 @@ function parseCli(args: string[]): CliConfig {
     b2buaPort: 15070,
     externalSip: null,
     externalHttp: null,
+    localIp: null,
+    b2buaBind: "127.0.0.1",
+    skipB2buaUas: false,
     celldBin: null,
     outDir: path.join(SCRIPT_DIR, "results"),
   };
@@ -169,6 +178,12 @@ function parseCli(args: string[]): CliConfig {
       cfg.externalSip = args[++i];
     } else if (arg === "--external-http" && args[i + 1]) {
       cfg.externalHttp = args[++i];
+    } else if (arg === "--local-ip" && args[i + 1]) {
+      cfg.localIp = args[++i];
+    } else if (arg === "--b2bua-bind" && args[i + 1]) {
+      cfg.b2buaBind = args[++i];
+    } else if (arg === "--skip-b2bua-uas") {
+      cfg.skipB2buaUas = true;
     } else if (arg === "--celld-bin" && args[i + 1]) {
       cfg.celldBin = path.resolve(args[++i]);
     } else if (arg === "--out-dir" && args[i + 1]) {
@@ -185,23 +200,34 @@ function parseCli(args: string[]): CliConfig {
 // Embedded Downstream B-Leg UAS Server (for Flow 3: B2BUA Proxy Call)
 // ---------------------------------------------------------------------------
 
-const BLEG_SDP = [
-  "v=0",
-  "o=bleg-uas 2000 2000 IN IP4 127.0.0.1",
-  "s=Downstream B-Leg Media",
-  "c=IN IP4 127.0.0.1",
-  "t=0 0",
-  "m=audio 20000 RTP/AVP 0",
-  "a=rtpmap:0 PCMU/8000",
-  "",
-].join("\r\n");
+function formatHostPort(ip: string, port: number): string {
+  const clean = ip.replace(/^\[|\]$/g, "");
+  return clean.includes(":") ? `[${clean}]:${port}` : `${clean}:${port}`;
+}
+
+function buildBlegSdp(bindIp: string): string {
+  const clean = bindIp.replace(/^\[|\]$/g, "");
+  const isV6 = clean.includes(":");
+  const addrType = isV6 ? "IP6" : "IP4";
+  const addr = clean === "::" ? "::1" : clean === "0.0.0.0" ? "127.0.0.1" : clean;
+  return [
+    "v=0",
+    `o=bleg-uas 2000 2000 IN ${addrType} ${addr}`,
+    "s=Downstream B-Leg Media",
+    `c=IN ${addrType} ${addr}`,
+    "t=0 0",
+    "m=audio 20000 RTP/AVP 0",
+    "a=rtpmap:0 PCMU/8000",
+    "",
+  ].join("\r\n");
+}
 
 interface DownstreamUas {
   stats: { invites: number; acks: number; byes: number };
   close: () => Promise<void>;
 }
 
-function buildDownstreamResponse(rawReq: string, port: number): string | null {
+function buildDownstreamResponse(rawReq: string, port: number, contactHostPort: string, sdpBody: string): string | null {
   const headerEnd = rawReq.indexOf("\r\n\r\n");
   const headerBlock = headerEnd >= 0 ? rawReq.slice(0, headerEnd) : rawReq;
   const lines = headerBlock.split("\r\n");
@@ -235,7 +261,7 @@ function buildDownstreamResponse(rawReq: string, port: number): string | null {
     to = `${to};tag=bleg-uas-1`;
   }
 
-  const body = method === "INVITE" ? BLEG_SDP : "";
+  const body = method === "INVITE" ? sdpBody : "";
   const respHeaders = [
     "SIP/2.0 200 OK",
     ...vias.map((v) => `Via: ${v}`),
@@ -243,7 +269,7 @@ function buildDownstreamResponse(rawReq: string, port: number): string | null {
     `To: ${to}`,
     `Call-ID: ${callId}`,
     `CSeq: ${cseq}`,
-    `Contact: <sip:uas@127.0.0.1:${port}>`,
+    `Contact: <sip:uas@${contactHostPort}>`,
   ];
   if (body) {
     respHeaders.push("Content-Type: application/sdp");
@@ -252,10 +278,14 @@ function buildDownstreamResponse(rawReq: string, port: number): string | null {
   return `${respHeaders.join("\r\n")}\r\n\r\n${body}`;
 }
 
-async function startDownstreamUas(port: number): Promise<DownstreamUas> {
+async function startDownstreamUas(port: number, bindIp: string): Promise<DownstreamUas> {
   const stats = { invites: 0, acks: 0, byes: 0 };
+  const cleanBind = bindIp.replace(/^\[|\]$/g, "");
+  const isV6 = cleanBind.includes(":");
+  const contactHostPort = formatHostPort(cleanBind, port);
+  const sdpBody = buildBlegSdp(cleanBind);
 
-  const udpSocket = dgram.createSocket("udp4");
+  const udpSocket = dgram.createSocket(isV6 ? "udp6" : "udp4");
   udpSocket.on("message", (msg, rinfo) => {
     const str = msg.toString("utf8");
     const firstWord = str.slice(0, 10).split(" ")[0]?.toUpperCase();
@@ -265,7 +295,7 @@ async function startDownstreamUas(port: number): Promise<DownstreamUas> {
       return;
     } else if (firstWord === "BYE") stats.byes++;
 
-    const resp = buildDownstreamResponse(str, port);
+    const resp = buildDownstreamResponse(str, port, contactHostPort, sdpBody);
     if (resp) {
       udpSocket.send(Buffer.from(resp, "utf8"), rinfo.port, rinfo.address);
     }
@@ -273,7 +303,7 @@ async function startDownstreamUas(port: number): Promise<DownstreamUas> {
 
   await new Promise<void>((resolve, reject) => {
     udpSocket.once("error", reject);
-    udpSocket.bind(port, "127.0.0.1", () => resolve());
+    udpSocket.bind(port, cleanBind, () => resolve());
   });
 
   const tcpSockets = new Set<net.Socket>();
@@ -301,7 +331,7 @@ async function startDownstreamUas(port: number): Promise<DownstreamUas> {
           continue;
         } else if (firstWord === "BYE") stats.byes++;
 
-        const resp = buildDownstreamResponse(msgStr, port);
+        const resp = buildDownstreamResponse(msgStr, port, contactHostPort, sdpBody);
         if (resp) {
           socket.write(resp);
         }
@@ -313,7 +343,7 @@ async function startDownstreamUas(port: number): Promise<DownstreamUas> {
 
   await new Promise<void>((resolve, reject) => {
     tcpServer.once("error", reject);
-    tcpServer.listen(port, "127.0.0.1", () => resolve());
+    tcpServer.listen(port, cleanBind, () => resolve());
   });
 
   return {
@@ -539,6 +569,9 @@ async function runScenario(
   }
 
   const sipTarget = cfg.externalSip ?? `127.0.0.1:${cfg.sipPort}`;
+  const effectiveLocalIp = cfg.localIp ?? (cfg.externalSip
+    ? (sipTarget.startsWith("[") ? (Deno.env.get("FLY_PRIVATE_IP") ?? null) : null)
+    : "127.0.0.1");
   const sippArgs = [
     sipTarget,
     "-sf",
@@ -553,8 +586,7 @@ async function runScenario(
     String(cfg.durationMs),
     "-l",
     String(Math.max(cfg.rate * 4, 200)),
-    "-i",
-    "127.0.0.1",
+    ...(effectiveLocalIp ? ["-i", effectiveLocalIp] : []),
     "-trace_stat",
     "-fd",
     "1",
@@ -724,9 +756,16 @@ async function main() {
   const cfg = parseCli(Deno.args);
   fs.mkdirSync(cfg.outDir, { recursive: true });
 
-  // 1. Start Downstream B-leg UAS responder for Flow 3 (B2BUA)
-  console.log(`  ● Starting downstream B-leg UAS on 127.0.0.1:${cfg.b2buaPort} (UDP+TCP)...`);
-  const downstreamUas = await startDownstreamUas(cfg.b2buaPort);
+  // 1. Start Downstream B-leg UAS responder for Flow 3 (B2BUA) unless skipped
+  const needB2buaUas = !cfg.skipB2buaUas && (cfg.flowFilter === "all" || cfg.flowFilter === "b2bua");
+  let downstreamUas: DownstreamUas = {
+    stats: { invites: 0, acks: 0, byes: 0 },
+    close: async () => {},
+  };
+  if (needB2buaUas) {
+    console.log(`  ● Starting downstream B-leg UAS on ${formatHostPort(cfg.b2buaBind, cfg.b2buaPort)} (UDP+TCP)...`);
+    downstreamUas = await startDownstreamUas(cfg.b2buaPort, cfg.b2buaBind);
+  }
 
   const devVarsPath = path.join(SCRIPT_DIR, ".dev.vars");
   let celldChild: Deno.ChildProcess | null = null;

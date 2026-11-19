@@ -1,0 +1,40 @@
+{
+  "name": "celld-fly-fleet-test",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "vars": {
+    "DEPLOY_VERSION": "v1"
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "LEDGER", "class_name": "LedgerCell" },
+      { "name": "CHAT_ROOM", "class_name": "ChatRoom" },
+      { "name": "QUEUE_AUDIT", "class_name": "QueueAudit" }
+    ]
+  },
+  "kv_namespaces": [
+    { "binding": "FLEET_KV", "id": "fly-fleet-kv" }
+  ],
+  "r2_buckets": [
+    { "binding": "FLEET_R2", "bucket_name": "fly-fleet-r2" }
+  ],
+  "queues": {
+    "producers": [
+      { "binding": "FLEET_QUEUE", "queue": "fly-fleet-events" }
+    ],
+    "consumers": [
+      {
+        "queue": "fly-fleet-events",
+        "max_batch_size": 10,
+        "max_batch_timeout": 1,
+        "max_retries": 2
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["LedgerCell", "ChatRoom", "QueueAudit"]
+    }
+  ]
+}

@@ -61,6 +61,10 @@ function resolveB2buaTarget(request, env) {
   );
 }
 
+function resolveContactHost(env) {
+  return (env && env.SIP_CONTACT_HOST) || "127.0.0.1:5060";
+}
+
 /**
  * Flow 1 (Stateful): CallSession Durable Object
  *
@@ -142,7 +146,7 @@ export class CallSession extends DurableObject {
           To: to,
           "Call-ID": callId,
           CSeq: cseq,
-          Contact: "<sip:stateful-call@127.0.0.1:5060>",
+          Contact: `<sip:stateful-call@${resolveContactHost(this.env)}>`,
           "Content-Type": "application/sdp",
           Allow: "INVITE, ACK, CANCEL, BYE, OPTIONS",
         },
@@ -179,7 +183,7 @@ export class CallSession extends DurableObject {
 
       return request.createResponse(200, "OK", {
         To: session.to || to,
-        Contact: "<sip:stateful-call@127.0.0.1:5060>",
+        Contact: `<sip:stateful-call@${resolveContactHost(this.env)}>`,
       });
     }
 
@@ -339,7 +343,7 @@ export class B2buaSession extends DurableObject {
           To: `<sip:uas@${b2bTarget}>`,
           "Call-ID": bLegCallId,
           CSeq: cseq,
-          Contact: "<sip:b2bua@127.0.0.1:5060>",
+          Contact: `<sip:b2bua@${resolveContactHost(this.env)}>`,
           "Content-Type": request.headers.get("Content-Type") || "application/sdp",
         },
         body: request.body,
@@ -365,7 +369,7 @@ export class B2buaSession extends DurableObject {
           To: to,
           "Call-ID": callId,
           CSeq: cseq,
-          Contact: "<sip:stateful-b2bua@127.0.0.1:5060>",
+          Contact: `<sip:stateful-b2bua@${resolveContactHost(this.env)}>`,
           "Content-Type": bRes.headers.get("Content-Type") || "application/sdp",
         },
         bRes.body.byteLength > 0 ? bRes.body : SDP_ANSWER
@@ -423,7 +427,7 @@ export class B2buaSession extends DurableObject {
 
       return request.createResponse(bRes.status, bRes.reason, {
         To: state.to || to,
-        Contact: "<sip:stateful-b2bua@127.0.0.1:5060>",
+        Contact: `<sip:stateful-b2bua@${resolveContactHost(this.env)}>`,
       });
     }
 
@@ -448,14 +452,15 @@ export class BenchMetrics extends DurableObject {
 // Stateless Worker Handlers for the 3 Call Flows
 // ---------------------------------------------------------------------------
 
-function handleStatelessCall(request) {
+function handleStatelessCall(request, env) {
   const method = request.method;
+  const contactHost = resolveContactHost(env);
   if (method === "INVITE") {
     return request.createResponse(
       200,
       "OK",
       {
-        Contact: "<sip:stateless-call@127.0.0.1:5060>",
+        Contact: `<sip:stateless-call@${contactHost}>`,
         "Content-Type": "application/sdp",
         Allow: "INVITE, ACK, CANCEL, BYE, OPTIONS",
       },
@@ -467,7 +472,7 @@ function handleStatelessCall(request) {
   }
   if (method === "BYE" || method === "CANCEL") {
     return request.createResponse(200, "OK", {
-      Contact: "<sip:stateless-call@127.0.0.1:5060>",
+      Contact: `<sip:stateless-call@${contactHost}>`,
     });
   }
   return request.createResponse(405, "Method Not Allowed");
@@ -489,6 +494,7 @@ async function handleStatelessB2bua(request, env) {
   const to = request.headers.get("To") || "<sip:b2bua@127.0.0.1>";
   const cseq = request.headers.get("CSeq") || `1 ${method}`;
   const b2bTarget = resolveB2buaTarget(request, env);
+  const contactHost = resolveContactHost(env);
   const bLegUri = `sip:uas@${b2bTarget}`;
   const bLegCallId = `b2b-${callId}`;
 
@@ -499,7 +505,7 @@ async function handleStatelessB2bua(request, env) {
         To: `<sip:uas@${b2bTarget}>`,
         "Call-ID": bLegCallId,
         CSeq: cseq,
-        Contact: "<sip:stateless-b2bua@127.0.0.1:5060>",
+        Contact: `<sip:stateless-b2bua@${contactHost}>`,
         "Content-Type": request.headers.get("Content-Type") || "application/sdp",
       },
       body: request.body,
@@ -509,7 +515,7 @@ async function handleStatelessB2bua(request, env) {
       bRes.status,
       bRes.reason,
       {
-        Contact: "<sip:stateless-b2bua@127.0.0.1:5060>",
+        Contact: `<sip:stateless-b2bua@${contactHost}>`,
         "Content-Type": bRes.headers.get("Content-Type") || "application/sdp",
       },
       bRes.body.byteLength > 0 ? bRes.body : SDP_ANSWER
@@ -541,7 +547,7 @@ async function handleStatelessB2bua(request, env) {
     const bRes = await send(bBye);
     return request.createResponse(bRes.status, bRes.reason, {
       To: to,
-      Contact: "<sip:stateless-b2bua@127.0.0.1:5060>",
+      Contact: `<sip:stateless-b2bua@${contactHost}>`,
     });
   }
 
@@ -587,7 +593,7 @@ export default {
 
     // Flow 1: Call Setup & Teardown (INVITE -> 200 OK -> ACK -> BYE -> 200 OK)
     if (targetUser === "stateless-call" || modeHeader === "stateless") {
-      return handleStatelessCall(request);
+      return handleStatelessCall(request, env);
     }
 
     const id = env.CALL_SESSION.idFromName(shardKey(callId, "call", shardCount));

@@ -302,15 +302,22 @@ pub fn split_spec(spec: &str) -> (StorageBackend, &str, String) {
 }
 
 /// The S3 endpoint the environment supplies when no explicit one was
-/// given: the AWS SDK's standard `AWS_ENDPOINT_URL`, then the older
-/// `AWS_ENDPOINT` — the same variables `AmazonS3Builder::from_env`
-/// injects into the client. Resolved here so the path-style decision and
-/// the client always agree about whether an endpoint is in play.
+/// given: the AWS SDK's standard `AWS_ENDPOINT_URL_S3` and `AWS_ENDPOINT_URL`,
+/// then the older `AWS_ENDPOINT`. Resolved here so the path-style decision and
+/// both `Bucket` and `LtxRepl` agree about whether an endpoint is in play.
 #[doc(hidden)]
 pub fn resolve_env_endpoint() -> Option<String> {
-    ["AWS_ENDPOINT_URL", "AWS_ENDPOINT"]
+    resolve_env_endpoint_with(|var| std::env::var(var).ok())
+}
+
+fn resolve_env_endpoint_with(mut get: impl FnMut(&str) -> Option<String>) -> Option<String> {
+    ["AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL", "AWS_ENDPOINT"]
         .iter()
-        .find_map(|var| std::env::var(var).ok().filter(|value| !value.is_empty()))
+        .find_map(|var| {
+            get(var)
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
 }
 
 /// The byte range a `get` asked for. R2 spells a range four ways and so
@@ -2147,4 +2154,27 @@ pub fn is_unauthorized(error: &anyhow::Error) -> bool {
             || text.contains("status code: 403 Forbidden")
             || text.contains("status code: 401 Unauthorized")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_endpoint_precedence_prefers_service_specific_s3_url() {
+        let resolved = resolve_env_endpoint_with(|name| match name {
+            "AWS_ENDPOINT_URL_S3" => Some(" https://fly.storage.tigris.dev ".to_string()),
+            "AWS_ENDPOINT_URL" => Some("https://generic.example".to_string()),
+            "AWS_ENDPOINT" => Some("https://legacy.example".to_string()),
+            _ => None,
+        });
+        assert_eq!(resolved.as_deref(), Some("https://fly.storage.tigris.dev"));
+
+        let fallback = resolve_env_endpoint_with(|name| match name {
+            "AWS_ENDPOINT_URL_S3" => Some("   ".to_string()),
+            "AWS_ENDPOINT_URL" => Some("https://generic.example".to_string()),
+            _ => None,
+        });
+        assert_eq!(fallback.as_deref(), Some("https://generic.example"));
+    }
 }

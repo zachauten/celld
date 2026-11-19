@@ -1,0 +1,68 @@
+# Production-like 3-node celld fleet configuration on Fly.io.
+# Deployed via deploy/fly/provision.sh with `-a <FLEET_APP>`.
+
+primary_region = "iad"
+kill_signal = "SIGTERM"
+kill_timeout = "60s"
+
+[build]
+  dockerfile = "Dockerfile"
+  build-target = "fleet"
+
+[deploy]
+  strategy = "rolling"
+  max_unavailable = 1
+
+[[mounts]]
+  source = "celld_data"
+  destination = "/data"
+  initial_size = "10gb"
+
+[[restart]]
+  policy = "always"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = false
+  min_machines_running = 3
+
+  [[http_service.checks]]
+    interval = "5s"
+    timeout = "3s"
+    grace_period = "30s"
+    method = "GET"
+    path = "/.well-known/celld/health"
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 5060
+  auto_stop_machines = "off"
+  auto_start_machines = false
+  min_machines_running = 3
+
+  [[services.ports]]
+    port = 5060
+
+[[services]]
+  protocol = "udp"
+  internal_port = 5060
+
+  [[services.ports]]
+    port = 5060
+
+[env]
+  CELLD_DURABILITY = "fleet"
+  CELLD_TRUST_FORWARDED_HEADERS = "1"
+  CELLD_SHUTDOWN_TOTAL_MS = "40000"
+  CELLD_TTL_MS = "10000"
+  CELLD_IDLE_EVICT_S = "30"
+  CELLD_REBALANCE_INTERVAL_MS = "5000"
+  CELLD_WAKER_TICK_MS = "5000"
+  CELLD_OTEL = "1"
+  CELLD_OTEL_FLUSH_MS = "15000"
+  RUST_LOG = "celld=info,celld_ltx=info"
+
+[[vm]]
+  size = "performance-2x"

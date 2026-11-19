@@ -110,9 +110,10 @@ pub struct BoundInternalListener {
 
 #[derive(Debug)]
 pub struct BoundSipListener {
-    pub udp: tokio::net::UdpSocket,
+    pub udps: Vec<tokio::net::UdpSocket>,
     pub tcp: TcpListener,
-    pub listen: SocketAddr,
+    pub udp_listens: Vec<SocketAddr>,
+    pub tcp_listen: SocketAddr,
 }
 
 /// Descriptors one resident cell holds: its SQLite database, WAL, and shared-
@@ -169,6 +170,26 @@ fn bind_tcp_listener(address: SocketAddr) -> std::io::Result<TcpListener> {
         SocketAddr::V4(_) => TcpSocket::new_v4()?,
         SocketAddr::V6(_) => TcpSocket::new_v6()?,
     };
+    #[cfg(unix)]
+    if matches!(address, SocketAddr::V6(v6) if v6.ip().is_unspecified()) {
+        use std::os::fd::AsRawFd as _;
+        // Explicitly allow dual-stack IPv4+IPv6 traffic on `[::]` regardless
+        // of kernel net.ipv6.bindv6only defaults (needed for Fly Proxy IPv4
+        // alongside 6PN IPv6).
+        let only: libc::c_int = 0;
+        let rc = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IPV6,
+                libc::IPV6_V6ONLY,
+                (&raw const only).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
     #[cfg(unix)]
     socket.set_reuseaddr(true)?;
     socket.bind(address)?;
@@ -261,30 +282,94 @@ pub async fn bind_internal_listener(
     })
 }
 
-pub async fn bind_sip_listener(address_str: &str) -> anyhow::Result<BoundSipListener> {
-    let address: SocketAddr = address_str
+/// Validate a SIP listener specification, accepting either a literal `IP:PORT`
+/// (IPv4 or bracketed IPv6) or a `HOST:PORT` DNS name (such as
+/// `fly-global-services:5060`).
+pub fn validate_sip_listen_spec(value: &str) -> anyhow::Result<()> {
+    let trimmed = value.trim();
+    if trimmed.parse::<SocketAddr>().is_ok() {
+        return Ok(());
+    }
+    let (host, port_str) = trimmed.rsplit_once(':').ok_or_else(|| {
+        anyhow!("invalid SIP listener address {value:?}: expected IP:PORT or HOST:PORT")
+    })?;
+    let _port: u16 = port_str
         .parse()
-        .with_context(|| format!("invalid --sip-listen address {address_str:?}"))?;
+        .with_context(|| format!("invalid SIP listener port in {value:?}"))?;
+    if !is_dns_name(host) {
+        return Err(anyhow!(
+            "invalid SIP listener host {host:?} in {value:?}"
+        ));
+    }
+    Ok(())
+}
 
-    let std_udp = std::net::UdpSocket::bind(address)
-        .with_context(|| format!("bind SIP UDP listener {address}"))?;
-    std_udp
-        .set_nonblocking(true)
-        .with_context(|| format!("set nonblocking on SIP UDP listener {address}"))?;
-    let bound_addr = std_udp
+async fn resolve_sip_socket_addr(spec: &str, option: &str) -> anyhow::Result<SocketAddr> {
+    let trimmed = spec.trim();
+    if let Ok(address) = trimmed.parse::<SocketAddr>() {
+        return Ok(address);
+    }
+    validate_sip_listen_spec(trimmed)?;
+    let (host, port_str) = trimmed
+        .rsplit_once(':')
+        .with_context(|| format!("invalid {option} address {spec:?}"))?;
+    let port: u16 = port_str
+        .parse()
+        .with_context(|| format!("invalid {option} port in {spec:?}"))?;
+    let mut addrs = tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("resolve {option} address {spec:?}"))?;
+    addrs
+        .next()
+        .ok_or_else(|| anyhow!("resolve {option} address {spec:?}: no addresses returned"))
+}
+
+pub async fn bind_sip_listeners(
+    udp_specs: &[String],
+    tcp_spec: &str,
+) -> anyhow::Result<BoundSipListener> {
+    anyhow::ensure!(
+        !udp_specs.is_empty(),
+        "at least one SIP UDP listen address is required"
+    );
+    let mut udps = Vec::with_capacity(udp_specs.len());
+    let mut udp_listens = Vec::with_capacity(udp_specs.len());
+    for spec in udp_specs {
+        let address = resolve_sip_socket_addr(spec, "--sip-udp-listen").await?;
+        let std_udp = std::net::UdpSocket::bind(address)
+            .with_context(|| format!("bind SIP UDP listener {address} (from {spec})"))?;
+        std_udp
+            .set_nonblocking(true)
+            .with_context(|| format!("set nonblocking on SIP UDP listener {address}"))?;
+        let bound_addr = std_udp
+            .local_addr()
+            .context("read bound SIP UDP listener address")?;
+        let udp = tokio::net::UdpSocket::from_std(std_udp)
+            .with_context(|| format!("register SIP UDP listener {bound_addr} with tokio"))?;
+        udps.push(udp);
+        udp_listens.push(bound_addr);
+    }
+
+    let mut tcp_addr = resolve_sip_socket_addr(tcp_spec, "--sip-tcp-listen").await?;
+    if udp_specs.len() == 1 && udp_specs[0].trim() == tcp_spec.trim() && tcp_addr.port() == 0 {
+        tcp_addr.set_port(udp_listens[0].port());
+    }
+    let tcp = bind_tcp_listener(tcp_addr)
+        .with_context(|| format!("bind SIP TCP listener {tcp_addr} (from {tcp_spec})"))?;
+    let tcp_listen = tcp
         .local_addr()
-        .context("read bound SIP UDP listener address")?;
-
-    let tcp = bind_tcp_listener(bound_addr)
-        .with_context(|| format!("bind SIP TCP listener {bound_addr}"))?;
-    let udp = tokio::net::UdpSocket::from_std(std_udp)
-        .with_context(|| format!("register SIP UDP listener {bound_addr} with tokio"))?;
+        .context("read bound SIP TCP listener address")?;
 
     Ok(BoundSipListener {
-        udp,
+        udps,
         tcp,
-        listen: bound_addr,
+        udp_listens,
+        tcp_listen,
     })
+}
+
+pub async fn bind_sip_listener(address_str: &str) -> anyhow::Result<BoundSipListener> {
+    bind_sip_listeners(&[address_str.to_string()], address_str).await
 }
 
 fn parse_socket_address(value: &str, option: &str) -> anyhow::Result<SocketAddr> {
@@ -582,4 +667,68 @@ pub fn spawn_udp_listener_for_stateless(
     });
     spawn_managed_udp_loop(socket, managed);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sip_listen_spec_accepts_literal_and_hostname() {
+        assert!(validate_sip_listen_spec("127.0.0.1:5060").is_ok());
+        assert!(validate_sip_listen_spec("[::]:5060").is_ok());
+        assert!(validate_sip_listen_spec("[fdaa:0:1::1]:5060").is_ok());
+        assert!(validate_sip_listen_spec("fly-global-services:5060").is_ok());
+        assert!(validate_sip_listen_spec("127.0.0.1:0").is_ok());
+
+        assert!(validate_sip_listen_spec("fly-global-services").is_err());
+        assert!(validate_sip_listen_spec(":5060").is_err());
+        assert!(validate_sip_listen_spec("bad host:5060").is_err());
+        assert!(validate_sip_listen_spec("127.0.0.1:99999").is_err());
+    }
+
+    #[test]
+    fn bind_sip_listeners_supports_multi_udp_and_split_tcp() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let bound = bind_sip_listeners(
+                &["127.0.0.1:0".to_string(), "127.0.0.1:0".to_string()],
+                "127.0.0.1:0",
+            )
+            .await
+            .unwrap();
+            assert_eq!(bound.udps.len(), 2);
+            assert_eq!(bound.udp_listens.len(), 2);
+            assert_ne!(bound.udp_listens[0], bound.udp_listens[1]);
+            assert_ne!(bound.tcp_listen.port(), 0);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dual_stack_tcp_listener_accepts_ipv4_on_unspecified_v6() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let addr: SocketAddr = "[::]:0".parse().unwrap();
+            let listener = match bind_tcp_listener(addr) {
+                Ok(l) => l,
+                Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => return,
+                Err(e) => panic!("bind [::]:0 failed: {e}"),
+            };
+            let port = listener.local_addr().unwrap().port();
+            let v4_target = SocketAddr::from(([127, 0, 0, 1], port));
+            let (accepted, connected) = tokio::join!(
+                listener.accept(),
+                tokio::net::TcpStream::connect(v4_target)
+            );
+            accepted.unwrap();
+            connected.unwrap();
+        });
+    }
 }

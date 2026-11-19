@@ -17,6 +17,8 @@ pub(crate) struct Settings {
     pub(crate) udp_listen: Vec<String>,
     pub(crate) sip_listen: Option<String>,
     pub(crate) sip_listen_configured: bool,
+    pub(crate) sip_udp_listen: Vec<String>,
+    pub(crate) sip_tcp_listen: Option<String>,
     pub(crate) advertise: Option<String>,
     pub(crate) unsafe_public_advertise: bool,
     /// Whether forwarded scheme and host headers can set `request.url`.
@@ -123,6 +125,23 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
         .map(str::to_string)
         .collect();
     let configured_sip_listen = env("CELLD_SIP_ADDR");
+    let configured_sip_udp_listen: Vec<String> = env("CELLD_SIP_UDP_ADDR")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect();
+    let configured_sip_tcp_listen = env("CELLD_SIP_TCP_ADDR");
+    for spec in &configured_sip_udp_listen {
+        celld::startup::validate_sip_listen_spec(spec)?;
+    }
+    if let Some(spec) = &configured_sip_tcp_listen {
+        celld::startup::validate_sip_listen_spec(spec)?;
+    }
+    if let Some(spec) = &configured_sip_listen {
+        celld::startup::validate_sip_listen_spec(spec)?;
+    }
     let no_sip = celld::env_vars::flag("CELLD_NO_SIP", false)?;
     let configured_advertise = env("CELLD_ADVERTISE");
     if !diagnose
@@ -134,6 +153,8 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
         && configured_internal_listen.is_none()
         && configured_udp_listen.is_empty()
         && configured_sip_listen.is_none()
+        && configured_sip_udp_listen.is_empty()
+        && configured_sip_tcp_listen.is_none()
         && configured_advertise.is_none()
     {
         return Ok(Action::Help);
@@ -162,11 +183,24 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
             .map(celld::startup::Listen::Explicit)
             .unwrap_or(celld::startup::Listen::LoopbackEphemeral),
         udp_listen: configured_udp_listen,
-        sip_listen_configured: !no_sip && configured_sip_listen.is_some(),
+        sip_listen_configured: !no_sip
+            && (configured_sip_listen.is_some()
+                || !configured_sip_udp_listen.is_empty()
+                || configured_sip_tcp_listen.is_some()),
         sip_listen: if no_sip {
             None
         } else {
             configured_sip_listen.or_else(|| Some("127.0.0.1:5060".to_string()))
+        },
+        sip_udp_listen: if no_sip {
+            Vec::new()
+        } else {
+            configured_sip_udp_listen
+        },
+        sip_tcp_listen: if no_sip {
+            None
+        } else {
+            configured_sip_tcp_listen
         },
         advertise: configured_advertise,
         unsafe_public_advertise: celld::env_vars::flag("CELLD_UNSAFE_PUBLIC_ADVERTISE", false)?,
@@ -225,13 +259,36 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
                 let addr = args
                     .next()
                     .ok_or_else(|| anyhow::anyhow!("--sip-listen requires a value"))?;
-                addr.parse::<std::net::SocketAddr>()
-                    .map_err(|err| anyhow::anyhow!("invalid --sip-listen address {addr:?}: {err}"))?;
+                celld::startup::validate_sip_listen_spec(&addr)?;
                 settings.sip_listen = Some(addr);
+                settings.sip_listen_configured = true;
+            }
+            "--sip-udp-listen" => {
+                let addr = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--sip-udp-listen requires a value"))?;
+                celld::startup::validate_sip_listen_spec(&addr)?;
+                settings.sip_udp_listen.push(addr);
+                if settings.sip_listen.is_none() {
+                    settings.sip_listen = Some("127.0.0.1:5060".to_string());
+                }
+                settings.sip_listen_configured = true;
+            }
+            "--sip-tcp-listen" => {
+                let addr = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--sip-tcp-listen requires a value"))?;
+                celld::startup::validate_sip_listen_spec(&addr)?;
+                settings.sip_tcp_listen = Some(addr);
+                if settings.sip_listen.is_none() {
+                    settings.sip_listen = Some("127.0.0.1:5060".to_string());
+                }
                 settings.sip_listen_configured = true;
             }
             "--no-sip" => {
                 settings.sip_listen = None;
+                settings.sip_udp_listen.clear();
+                settings.sip_tcp_listen = None;
                 settings.sip_listen_configured = false;
             }
             "--advertise" => {
@@ -337,7 +394,11 @@ OPTIONS:
   --region REGION        Storage region (default: AWS_REGION or us-east-1)
   --listen IP:PORT       Public Worker listener (default: 127.0.0.1:8080;
                          a non-loopback address requires --internal-listen)
-  --sip-listen IP:PORT   SIP listener on TCP and UDP (default: 127.0.0.1:5060)
+  --sip-listen ADDR:PORT SIP listener on TCP and UDP (default: 127.0.0.1:5060)
+  --sip-udp-listen ADDR:PORT
+                         Additional or override SIP UDP listener (repeatable)
+  --sip-tcp-listen ADDR:PORT
+                         Override SIP TCP listener
   --no-sip               Disable the SIP listener
   --internal-listen IP:PORT
                          Peer and unauthenticated operator listener
@@ -371,6 +432,8 @@ ENVIRONMENT:
                                   Explicit credentials in the standard AWS chain
   CELLD_ADDR                      Public Worker listener; same as --listen
   CELLD_SIP_ADDR                  SIP listener address; same as --sip-listen
+  CELLD_SIP_UDP_ADDR              Comma-separated SIP UDP listeners; same as --sip-udp-listen
+  CELLD_SIP_TCP_ADDR              SIP TCP listener override; same as --sip-tcp-listen
   CELLD_NO_SIP                    `1` disables the SIP listener; same as --no-sip
   CELLD_INTERNAL_ADDR             Peer and operator listener; same as --internal-listen
   CELLD_ADVERTISE                 Peer-reachable address; same as --advertise
