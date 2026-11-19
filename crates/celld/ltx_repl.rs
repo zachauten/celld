@@ -885,6 +885,12 @@ struct Cell {
     client: SharedObjectStoreClient,
     req_seq: AtomicU64,
     synced_seq: AtomicU64,
+    /// Highest SQLite write position registered via `await_durable`, and the
+    /// highest position whose capture + bucket upload has finished. Returned on
+    /// `ProofSource::Bucket` proofs so coalesced barriers know they shared the
+    /// same upload and can join a single `VerifyOwnership` GET.
+    req_pos: AtomicU64,
+    synced_pos: AtomicU64,
     /// Highest ticket whose write is fsync'd on every ensemble member —
     /// the log tier's proof. The gate accepts either proof, so this stays 0
     /// forever when no shipper is installed.
@@ -2601,6 +2607,10 @@ impl LtxRepl {
             if let Some(pages) = truncate_pages {
                 db.truncate_page_n = pages;
             }
+            // Durability for node/power loss is proved by fleet quorum or
+            // bucket upload, not the local staging file (matching storage.rs's
+            // PRAGMA synchronous = NORMAL). Skip per-capture local L0 fsyncs.
+            db.sync_l0_fsync = false;
             let marker = match continuation {
                 Some((txid, commit)) => Some((txid, db.seed_continuation(txid, commit)?)),
                 None => None,
@@ -2672,6 +2682,8 @@ impl LtxRepl {
             client: client.clone(),
             req_seq: AtomicU64::new(0),
             synced_seq: AtomicU64::new(0),
+            req_pos: AtomicU64::new(0),
+            synced_pos: AtomicU64::new(0),
             shipped_seq: AtomicU64::new(0),
             submitted_seq: AtomicU64::new(0),
             // Frames at or below the seed came from the bucket (or a proven
@@ -2996,6 +3008,7 @@ impl LtxRepl {
         else {
             anyhow::bail!("ltx cell not resident: {cell} epoch {epoch}");
         };
+        handle.req_pos.fetch_max(position, Ordering::SeqCst);
         let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
         #[cfg(all(test, celld_internal_tests))]
         handle.record_durability_ticket_for_world(position, ticket);
@@ -3004,7 +3017,11 @@ impl LtxRepl {
         let source = self
             .wait_for_durability_ticket(&handle, cell, epoch, ticket)
             .await?;
-        Ok((position, source))
+        let covered = match source {
+            celld_logic::ProofSource::Bucket => handle.synced_pos.load(Ordering::SeqCst).max(position),
+            celld_logic::ProofSource::Fleet => position,
+        };
+        Ok((covered, source))
     }
 
     /// Prove that every write before handoff nomination reached either the
@@ -4101,18 +4118,22 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
     // Tickets taken before the capture: their writes committed before
     // `db.sync` runs, so it captures them. Read before the capture so a
     // ticket taken during the sync is credited by the next one, not this.
-    type Staged = (u64, Vec<(u64, Vec<u8>)>);
+    type Staged = (u64, u64, Vec<(u64, Vec<u8>)>);
     let handle_ = handle.clone();
     let staged: Option<Result<Staged, ()>> = asyncrt::blocking(move || {
         let captured = handle_.req_seq.load(Ordering::SeqCst);
+        let captured_pos = handle_.req_pos.load(Ordering::SeqCst);
         note_capture(&handle_, captured);
         let mut replica = handle_.replica.lock().unwrap();
         let from = replica.as_mut()?.pos().txid.0 + 1;
         let db = replica.as_mut()?.db_mut()?;
-        if let Err(error) = db.sync() {
-            warn!(%error, "ltx wal capture failed");
-            return Some(Err(()));
-        }
+        let mut captured_l0 = match db.sync_capturing() {
+            Ok(captured_l0) => captured_l0,
+            Err(error) => {
+                warn!(%error, "ltx wal capture failed");
+                return Some(Err(()));
+            }
+        };
         let dpos = match db.pos() {
             Ok(pos) => pos,
             Err(error) => {
@@ -4122,6 +4143,14 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
         };
         let mut files = Vec::new();
         for txid in from..=dpos.txid.0 {
+            if captured_l0
+                .as_ref()
+                .is_some_and(|(cap_txid, _)| cap_txid.0 == txid)
+            {
+                let (_, bytes) = captured_l0.take().unwrap();
+                files.push((txid, bytes));
+                continue;
+            }
             match db.read_ltx_file(0, TXID(txid), TXID(txid)) {
                 Ok(bytes) => files.push((txid, bytes)),
                 Err(error) => {
@@ -4130,11 +4159,11 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
                 }
             }
         }
-        Some(Ok((captured, files)))
+        Some(Ok((captured, captured_pos, files)))
     })
     .await
     .unwrap_or(Some(Err(())));
-    let (captured, files) = match staged {
+    let (captured, captured_pos, files) = match staged {
         None => return None,
         Some(Err(())) => {
             handle.ready.notify_waiters();
@@ -4202,6 +4231,7 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
         #[cfg(all(test, celld_internal_tests))]
         handle.pause_after_sync_credit_for_world().await;
     }
+    handle.synced_pos.fetch_max(captured_pos, Ordering::SeqCst);
     handle.synced_seq.fetch_max(captured, Ordering::SeqCst);
     maybe_queue_compaction(&handle, handle.durable_txid.load(Ordering::SeqCst));
     handle
@@ -5061,7 +5091,7 @@ async fn ship_loop(
                     let Some(db) = managed_db_mut(&mut replica) else {
                         continue;
                     };
-                    let synced = db.sync();
+                    let synced = db.sync_capturing();
                     sync_us += asyncrt::mono_us().saturating_sub(sync_started);
                     let cell_timing = db.last_sync_timing();
                     timing.prepare_us += cell_timing.prepare_us;
@@ -5087,14 +5117,27 @@ async fn ship_loop(
                     }
                     read_kinds[cell_timing.wal_read_kind.min(3) as usize] += 1;
                     read_bytes += cell_timing.wal_read_bytes;
-                    if synced.is_err() {
+                    let Ok(mut captured_l0) = synced else {
                         continue;
-                    }
+                    };
                     let Ok(pos) = db.pos() else { continue };
                     let from = handle.submitted_txid.load(Ordering::SeqCst) + 1;
                     let mut complete = true;
                     let read_started = asyncrt::mono_us();
                     for txid in from..=pos.txid.0 {
+                        if captured_l0
+                            .as_ref()
+                            .is_some_and(|(cap_txid, _)| cap_txid.0 == txid)
+                        {
+                            let (_, bytes) = captured_l0.take().unwrap();
+                            entries.push(ShipEntry {
+                                cell: cell.clone(),
+                                epoch,
+                                txid,
+                                bytes,
+                            });
+                            continue;
+                        }
                         match db.read_ltx_file(0, TXID(txid), TXID(txid)) {
                             Ok(bytes) => entries.push(ShipEntry {
                                 cell: cell.clone(),

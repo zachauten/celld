@@ -290,19 +290,60 @@ impl State {
         let Some(gate) = self.barriers.get(&op) else {
             return;
         };
-        let proven = matches!(result, Ok(durable) if durable >= gate.position);
+        let (cell, epoch, position) = (gate.cell.clone(), gate.epoch, gate.position);
+        if self
+            .ownership_verifications
+            .get(&(cell.clone(), epoch))
+            .is_some_and(|group| {
+                group.in_flight_barriers.contains(&op) || group.queued_barriers.contains(&op)
+            })
+        {
+            return;
+        }
+        let durable = match result {
+            Ok(durable) if durable >= position => durable,
+            _ => {
+                self.settle_gate(op, false, effects);
+                return;
+            }
+        };
         // A bucket proof reveals nothing until an ownership read confirms the
         // record still names this node at this epoch: "durable in `e<epoch>/`" is not
         // durable if the prefix was orphaned, and the bucket cannot refuse a
         // stale writer. A fleet proof needs no read — the ensemble
         // arbitrated it: a takeover seals a member before restoring, so a
         // stale owner's ack-all fails closed.
-        if proven && source == ProofSource::Bucket {
-            let (cell, epoch) = (gate.cell.clone(), gate.epoch);
-            effects.push(Effect::VerifyOwnership { op, cell, epoch });
+        if source == ProofSource::Bucket {
+            if let Some(group) = self.ownership_verifications.get_mut(&(cell.clone(), epoch)) {
+                if position <= group.in_flight_covered_pos {
+                    group.in_flight_barriers.push(op);
+                } else {
+                    group.queued_barriers.push(op);
+                    group.queued_covered_pos = group.queued_covered_pos.max(durable);
+                }
+                return;
+            }
+            let verify_op = self.op();
+            self.ownership_verifications.insert(
+                (cell.clone(), epoch),
+                OwnershipVerifyGroup {
+                    in_flight_op: verify_op,
+                    in_flight_covered_pos: durable,
+                    in_flight_barriers: vec![op],
+                    queued_covered_pos: 0,
+                    queued_barriers: Vec::new(),
+                },
+            );
+            self.ownership_verify_ops
+                .insert(verify_op, (cell.clone(), epoch));
+            effects.push(Effect::VerifyOwnership {
+                op: verify_op,
+                cell,
+                epoch,
+            });
             return;
         }
-        self.settle_gate(op, proven, effects);
+        self.settle_gate(op, true, effects);
     }
 
     /// Ownership verification for a bucket-proof gate. A record that no longer
@@ -315,10 +356,50 @@ impl State {
         result: Result<(), Failure>,
         effects: &mut Vec<Effect>,
     ) {
-        if !self.barriers.contains_key(&op) {
+        let Some(key) = self.ownership_verify_ops.remove(&op) else {
             return;
+        };
+        let Some(group) = self.ownership_verifications.remove(&key) else {
+            return;
+        };
+        if result.is_ok() {
+            for barrier_op in group.in_flight_barriers {
+                self.settle_gate(barrier_op, true, effects);
+            }
+            let next_barriers: Vec<OpId> = group
+                .queued_barriers
+                .into_iter()
+                .filter(|barrier_op| self.barriers.contains_key(barrier_op))
+                .collect();
+            if !next_barriers.is_empty() {
+                let next_op = self.op();
+                let (cell, epoch) = key.clone();
+                self.ownership_verifications.insert(
+                    key.clone(),
+                    OwnershipVerifyGroup {
+                        in_flight_op: next_op,
+                        in_flight_covered_pos: group.queued_covered_pos,
+                        in_flight_barriers: next_barriers,
+                        queued_covered_pos: 0,
+                        queued_barriers: Vec::new(),
+                    },
+                );
+                self.ownership_verify_ops.insert(next_op, key);
+                effects.push(Effect::VerifyOwnership {
+                    op: next_op,
+                    cell,
+                    epoch,
+                });
+            }
+        } else {
+            for barrier_op in group
+                .in_flight_barriers
+                .into_iter()
+                .chain(group.queued_barriers)
+            {
+                self.settle_gate(barrier_op, false, effects);
+            }
         }
-        self.settle_gate(op, result.is_ok(), effects);
     }
 
     /// Release one withheld output, unpinning it first so the cleanup that

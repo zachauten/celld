@@ -17,16 +17,28 @@ const SDP_ANSWER = [
 
 const MAX_CALL_DURATION_MS = 3600 * 1000; // 1 hour watchdog
 const DEFAULT_B2BUA_TARGET = "127.0.0.1:5070";
-const DO_SHARD_COUNT = 16;
+const DEFAULT_DO_SHARD_COUNT = 16;
 
-function shardKey(key, prefix = "shard") {
+function resolveShardCount(env) {
+  const raw = env && env.DO_SHARD_COUNT;
+  if (raw === undefined || raw === null || raw === "") {
+    return DEFAULT_DO_SHARD_COUNT;
+  }
+  const parsed = parseInt(String(raw), 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_DO_SHARD_COUNT;
+}
+
+function shardKey(key, prefix = "shard", shardCount = DEFAULT_DO_SHARD_COUNT) {
+  if (shardCount === 0) {
+    return `${prefix}-${key}`;
+  }
   let hash = 2166136261;
   const str = String(key);
   for (let i = 0; i < str.length; i++) {
     hash ^= str.charCodeAt(i);
     hash = Math.imul(hash, 16777619);
   }
-  return `${prefix}-${(hash >>> 0) % DO_SHARD_COUNT}`;
+  return `${prefix}-${(hash >>> 0) % shardCount}`;
 }
 
 function extractUser(uriOrHeader) {
@@ -553,12 +565,14 @@ export default {
       });
     }
 
+    const shardCount = resolveShardCount(env);
+
     // Flow 2: Endpoint Registration (REGISTER -> 200 OK)
     if (method === "REGISTER" || targetUser.includes("reg")) {
       if (targetUser === "stateless-reg" || modeHeader === "stateless") {
         return handleStatelessRegister(request);
       }
-      const id = env.REGISTRAR.idFromName(shardKey(callId || targetUser, "reg"));
+      const id = env.REGISTRAR.idFromName(shardKey(callId || targetUser, "reg", shardCount));
       return env.REGISTRAR.get(id).sip(request);
     }
 
@@ -567,7 +581,7 @@ export default {
       if (targetUser === "stateless-b2bua" || modeHeader === "stateless") {
         return handleStatelessB2bua(request, env);
       }
-      const id = env.B2BUA_SESSION.idFromName(shardKey(callId, "b2b"));
+      const id = env.B2BUA_SESSION.idFromName(shardKey(callId, "b2b", shardCount));
       return env.B2BUA_SESSION.get(id).sip(request);
     }
 
@@ -576,12 +590,13 @@ export default {
       return handleStatelessCall(request);
     }
 
-    const id = env.CALL_SESSION.idFromName(shardKey(callId, "call"));
+    const id = env.CALL_SESSION.idFromName(shardKey(callId, "call", shardCount));
     return env.CALL_SESSION.get(id).sip(request);
   },
 
   async fetch(request, env) {
     const url = new URL(request.url);
+    const shardCount = resolveShardCount(env);
 
     if (url.pathname === "/health") {
       return Response.json({ status: "ok", service: "sip-load-test" });
@@ -590,7 +605,7 @@ export default {
     const callMatch = url.pathname.match(/^\/calls\/([^/]+)$/);
     if (callMatch) {
       const callId = decodeURIComponent(callMatch[1]);
-      const id = env.CALL_SESSION.idFromName(shardKey(callId, "call"));
+      const id = env.CALL_SESSION.idFromName(shardKey(callId, "call", shardCount));
       return env.CALL_SESSION.get(id).fetch(request);
     }
 

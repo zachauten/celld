@@ -387,6 +387,21 @@ struct Barrier {
     followers: Vec<Held>,
 }
 
+/// Coalesces `Effect::VerifyOwnership` reads per `(CellId, Epoch)` in bucket-proof mode.
+///
+/// Linearizability requires that an ownership read started at `t_start` only
+/// settles writes whose L0 upload finished before `t_start`: barriers whose
+/// covered position was proved in that same or an earlier upload fast-join
+/// `in_flight_barriers`, while higher positions queue for Wave 2.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OwnershipVerifyGroup {
+    in_flight_op: OpId,
+    in_flight_covered_pos: u64,
+    in_flight_barriers: Vec<OpId>,
+    queued_covered_pos: u64,
+    queued_barriers: Vec<OpId>,
+}
+
 /// One withheld output: which request raised it, and which way it leaves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Held {
@@ -701,6 +716,10 @@ pub struct State {
     /// underneath it; a fence drains these to a failed response so a write is
     /// never acknowledged after the node loses authority.
     barriers: BTreeMap<OpId, Barrier>,
+    /// Coalesced in-flight ownership verifications for bucket-proof writes,
+    /// indexed both by `(cell, epoch)` and by verification `OpId`.
+    ownership_verifications: BTreeMap<(CellId, Epoch), OwnershipVerifyGroup>,
+    ownership_verify_ops: BTreeMap<OpId, (CellId, Epoch)>,
     /// Requests whose activity ended while a write of theirs was still on the
     /// output gate. The pin outlives the activity: it keeps the cell from being
     /// evicted under the gate, and keeps a later write of the same request able
@@ -871,6 +890,8 @@ impl State {
             admitted_gates: BTreeSet::new(),
             admitted_gate_cells: BTreeMap::new(),
             barriers: BTreeMap::new(),
+            ownership_verifications: BTreeMap::new(),
+            ownership_verify_ops: BTreeMap::new(),
             gate_pinned: BTreeSet::new(),
             worker_cursor: None,
             activity: ActivitySnapshot::default(),
@@ -1683,6 +1704,50 @@ impl State {
             // never trails one.
             for held in &barrier.followers {
                 Self::validate_held(held, op, barrier, &self.active_requests, &mut held_outputs)?;
+            }
+        }
+        if self.ownership_verifications.len() != self.ownership_verify_ops.len() {
+            return Err(format!(
+                "ownership verification map mismatch: {} groups vs {} ops",
+                self.ownership_verifications.len(),
+                self.ownership_verify_ops.len()
+            ));
+        }
+        let mut seen_verify_barriers = BTreeSet::new();
+        for ((cell, epoch), group) in &self.ownership_verifications {
+            if self.ownership_verify_ops.get(&group.in_flight_op) != Some(&(cell.clone(), *epoch))
+            {
+                return Err(format!(
+                    "ownership verification op {} missing reverse mapping for ({cell:?}, {epoch})",
+                    group.in_flight_op
+                ));
+            }
+            if group.in_flight_barriers.is_empty() && group.queued_barriers.is_empty() {
+                return Err(format!(
+                    "empty ownership verification group for ({cell:?}, {epoch})"
+                ));
+            }
+            for &barrier_op in group
+                .in_flight_barriers
+                .iter()
+                .chain(group.queued_barriers.iter())
+            {
+                if !seen_verify_barriers.insert(barrier_op) {
+                    return Err(format!(
+                        "barrier {barrier_op} listed twice in ownership verifications"
+                    ));
+                }
+                let Some(barrier) = self.barriers.get(&barrier_op) else {
+                    return Err(format!(
+                        "ownership verification references missing barrier {barrier_op}"
+                    ));
+                };
+                if barrier.cell != *cell || barrier.epoch != *epoch {
+                    return Err(format!(
+                        "ownership verification ({cell:?}, {epoch}) references barrier {barrier_op} on ({:?}, {})",
+                        barrier.cell, barrier.epoch
+                    ));
+                }
             }
         }
         for (id, cell) in &self.cells {
@@ -2838,6 +2903,7 @@ impl State {
                 // A held write response: a swallowed durability proof must not
                 // hang a client forever.
                 | Effect::AwaitDurable { op, .. }
+                | Effect::VerifyOwnership { op, .. }
                 | Effect::FireAlarm { op, .. } => Some(*op),
                 _ => None,
             })
@@ -2872,6 +2938,10 @@ impl State {
             // Source is irrelevant on a failed proof; Bucket is the
             // conservative label.
             self.durable_reached(op, Err(Failure::Ambiguous), ProofSource::Bucket, effects);
+            return;
+        }
+        if self.ownership_verify_ops.contains_key(&op) {
+            self.ownership_verified(op, Err(Failure::Ambiguous), effects);
             return;
         }
         // A peek, not a take: each arm below re-enters the op's own
@@ -5601,6 +5671,27 @@ impl State {
                 self.release_held(follower, Err(RequestError::DurabilityUnproven), effects);
             }
         }
+        let keys: Vec<(CellId, Epoch)> = self
+            .ownership_verifications
+            .keys()
+            .filter(|(cell, _)| cell == id)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(group) = self.ownership_verifications.get_mut(&key) {
+                group
+                    .in_flight_barriers
+                    .retain(|barrier_op| self.barriers.contains_key(barrier_op));
+                group
+                    .queued_barriers
+                    .retain(|barrier_op| self.barriers.contains_key(barrier_op));
+                if group.in_flight_barriers.is_empty() && group.queued_barriers.is_empty() {
+                    if let Some(removed) = self.ownership_verifications.remove(&key) {
+                        self.ownership_verify_ops.remove(&removed.in_flight_op);
+                    }
+                }
+            }
+        }
     }
 
     /// The drain pump, run after every event once draining: keep
@@ -6411,6 +6502,12 @@ impl State {
                 });
             }
         }
+        if let Some(group) = self
+            .ownership_verifications
+            .remove(&(id.to_string(), epoch))
+        {
+            self.ownership_verify_ops.remove(&group.in_flight_op);
+        }
         // Requests already running against this runtime lose it here, exactly
         // as a fence does. Leaving them in `active_requests` would leave the
         // core believing a stopped cell is still serving, which its own
@@ -6584,6 +6681,8 @@ impl State {
         // must fail rather than be acknowledged — the fence and the fail are
         // atomic. A late DurableReached for a drained op is ignored.
         self.gate_pinned.clear();
+        self.ownership_verifications.clear();
+        self.ownership_verify_ops.clear();
         for (_, gate) in std::mem::take(&mut self.barriers) {
             // An alarm has no output to fail, and unlike `reset_cell` it is not
             // replayed either. The per-cell teardown below retires its firing

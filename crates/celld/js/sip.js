@@ -25,6 +25,8 @@
   // serialization takes the __stubLift / __stubRevive path instead of
   // flattening SIP classes into plain objects.
   const _noClone = () => {};
+  const _encoder = new TextEncoder();
+  const _decoder = new TextDecoder();
 
   class SipHeaders {
     constructor(init) {
@@ -136,9 +138,9 @@
       return new Uint8Array(body);
     }
     if (typeof body === "string") {
-      return new TextEncoder().encode(body);
+      return _encoder.encode(body);
     }
-    return new TextEncoder().encode(String(body));
+    return _encoder.encode(String(body));
   }
 
   class SipRequest {
@@ -186,7 +188,7 @@
     }
 
     async text() {
-      return new TextDecoder().decode(this._bodyBytes);
+      return _decoder.decode(this._bodyBytes);
     }
 
     async json() {
@@ -226,9 +228,8 @@
         status: response.status,
         reason: response.reason,
         headers: [...response.headers],
-        body: Array.from(response._bodyBytes),
       };
-      await __sip_respond(this.txId, JSON.stringify(raw));
+      await __sip_respond(this.txId, JSON.stringify(raw), response._bodyBytes);
     }
 
     async reply(status, maybeReasonOrInit = {}, maybeHeaders, maybeBody) {
@@ -316,7 +317,7 @@
     }
 
     async text() {
-      return new TextDecoder().decode(this._bodyBytes);
+      return _decoder.decode(this._bodyBytes);
     }
 
     async json() {
@@ -363,18 +364,23 @@
       uri: request.uri,
       version: "SIP/2.0",
       headers: [...request.headers],
-      body: Array.from(request._bodyBytes),
     };
-    const rawResp = await __sip_send(
+    const framed = await __sip_send(
       JSON.stringify(rawReq),
       options.destination || null,
-      options.transport || null
+      options.transport || null,
+      request._bodyBytes
     );
-    const respObj = JSON.parse(rawResp);
-    return new SipResponse(respObj.status, {
-      reason: respObj.reason,
-      headers: respObj.headers,
-      body: new Uint8Array(respObj.body || []),
+    const metaLen = new DataView(
+      framed.buffer,
+      framed.byteOffset,
+      4
+    ).getUint32(0, true);
+    const meta = JSON.parse(_decoder.decode(framed.subarray(4, 4 + metaLen)));
+    return new SipResponse(meta.status, {
+      reason: meta.reason,
+      headers: meta.headers,
+      body: framed.subarray(4 + metaLen),
     });
   }
 

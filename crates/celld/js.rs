@@ -5119,16 +5119,41 @@ fn begin_sip(
     let guard = CurrentGuard::enter(context.clone());
     context.begin_cpu_turn();
     let started = (|| {
+        #[derive(serde::Serialize)]
+        struct SipRequestMeta<'a> {
+            method: &'a str,
+            uri: &'a str,
+            version: &'a str,
+            headers: &'a [(String, String)],
+            tx_id: u64,
+        }
         let dispatch = internal_function(tc, "__dispatchEntrypointSip")?;
         let entrypoint = v8::String::new(tc, entrypoint.unwrap_or("default")).unwrap();
-        let req_json = serde_json::to_string(&request)?;
+        let req_meta = SipRequestMeta {
+            method: &request.method,
+            uri: &request.uri,
+            version: &request.version,
+            headers: &request.headers,
+            tx_id: request.tx_id,
+        };
+        let req_json = serde_json::to_string(&req_meta)?;
         let req_str = v8::String::new(tc, &req_json).unwrap();
         let peer_json = serde_json::to_string(&peer)?;
         let peer_str = v8::String::new(tc, &peer_json).unwrap();
+        let body_val = bytes_value(tc, request.body);
         let recv = v8::undefined(tc).into();
         begin_event_context(tc)?;
         let ret = dispatch
-            .call(tc, recv, &[entrypoint.into(), req_str.into(), peer_str.into()])
+            .call(
+                tc,
+                recv,
+                &[
+                    entrypoint.into(),
+                    req_str.into(),
+                    peer_str.into(),
+                    body_val,
+                ],
+            )
             .ok_or_else(|| anyhow!("sip dispatch threw"))?;
         match ret.try_cast::<v8::Promise>() {
             Ok(promise) => Ok(promise),
@@ -7230,10 +7255,15 @@ fn op_sip_respond(
     }
     let tx_id = args.get(0).to_integer(scope).map(|i| i.value() as u64).unwrap_or(0);
     let raw = args.get(1).to_rust_string_lossy(scope);
-    let response: crate::sip::SipResponseWire = match serde_json::from_str(&raw) {
+    let mut response: crate::sip::SipResponseWire = match serde_json::from_str(&raw) {
         Ok(r) => r,
         Err(err) => return loader_throw(scope, &format!("op_sip_respond invalid json: {err}")),
     };
+    if args.length() > 2 {
+        if let Some(body) = view_bytes(args.get(2)) {
+            response.body = body;
+        }
+    }
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Sip);
     let async_id = asyncrt::enqueue(async move {
         await_egress_gate(gate).await?;
@@ -7266,10 +7296,15 @@ fn op_sip_send(
         }
     }
     let raw = args.get(0).to_rust_string_lossy(scope);
-    let request: crate::sip::SipRequestWire = match serde_json::from_str(&raw) {
+    let mut request: crate::sip::SipRequestWire = match serde_json::from_str(&raw) {
         Ok(r) => r,
         Err(err) => return loader_throw(scope, &format!("op_sip_send invalid json: {err}")),
     };
+    if args.length() > 3 {
+        if let Some(body) = view_bytes(args.get(3)) {
+            request.body = body;
+        }
+    }
     let destination = if args.get(1).is_string() {
         Some(args.get(1).to_rust_string_lossy(scope))
     } else {
@@ -7286,11 +7321,29 @@ fn op_sip_send(
     };
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Sip);
     let async_id = asyncrt::enqueue(async move {
+        #[derive(serde::Serialize)]
+        struct SipResponseMeta<'a> {
+            status: u16,
+            reason: &'a str,
+            headers: &'a [(String, String)],
+        }
         await_egress_gate(gate).await?;
         let resp = crate::sip::send_outbound_request(request, destination, forced_transport)
             .await
             .map_err(|e| e.to_string())?;
-        serde_json::to_string(&resp).map_err(|e| e.to_string())
+        let meta_bytes = serde_json::to_vec(&SipResponseMeta {
+            status: resp.status,
+            reason: &resp.reason,
+            headers: &resp.headers,
+        })
+        .map_err(|e| e.to_string())?;
+        let meta_len = u32::try_from(meta_bytes.len())
+            .map_err(|_| "SIP response headers exceeded 4 GiB".to_string())?;
+        let mut framed = Vec::with_capacity(4 + meta_bytes.len() + resp.body.len());
+        framed.extend_from_slice(&meta_len.to_le_bytes());
+        framed.extend_from_slice(&meta_bytes);
+        framed.extend_from_slice(&resp.body);
+        Ok::<asyncrt::OpOut, String>(asyncrt::OpOut::Bytes(framed))
     });
     rv.set(promise_for(scope, async_id));
 }

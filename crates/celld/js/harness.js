@@ -3734,9 +3734,11 @@ const __rpcUnsupportedType = (value) => new DOMException(
 // erase that distinction. The projection also snapshots enumerable getters,
 // so validation and serialization cannot invoke one getter twice. Native
 // clone types and RPC host types keep their own serializers.
-const __rpcProject = (value) => {
+const __rpcProject = (value, lift = true) => {
   const seen = new Map();
   const originals = new WeakMap();
+  const allowCapabilities = lift !== false;
+  let needsLift = false;
   const set = (target, key, value) => Object.defineProperty(target, key, {
     value, enumerable: true, configurable: true, writable: true,
   });
@@ -3745,15 +3747,22 @@ const __rpcProject = (value) => {
       return v;
     const cached = seen.get(v);
     if (cached !== undefined) return cached;
-    if (typeof v === "function" || v instanceof __cf.RpcTarget ||
-        __stubMeta.has(v) || __svcMeta.has(v) || __doStubMeta.has(v) ||
-        (__celld.SipRequest && v instanceof __celld.SipRequest) ||
+    if ((__celld.SipRequest && v instanceof __celld.SipRequest) ||
         (__celld.SipResponse && v instanceof __celld.SipResponse) ||
         (__celld.SipHeaders && v instanceof __celld.SipHeaders) ||
+        v instanceof AbortSignal) {
+      needsLift = true;
+      return v;
+    }
+    if (typeof v === "function" || v instanceof __cf.RpcTarget ||
+        __stubMeta.has(v) || __svcMeta.has(v) || __doStubMeta.has(v) ||
         v instanceof Headers || v instanceof Blob || v instanceof Request ||
         v instanceof Response || v instanceof ReadableStream ||
-        v instanceof WritableStream || v instanceof AbortSignal ||
-        v instanceof Date || v instanceof RegExp || v instanceof Error ||
+        v instanceof WritableStream) {
+      if (allowCapabilities) needsLift = true;
+      return v;
+    }
+    if (v instanceof Date || v instanceof RegExp || v instanceof Error ||
         v instanceof ArrayBuffer || ArrayBuffer.isView(v) ||
         (typeof SharedArrayBuffer !== "undefined" &&
           v instanceof SharedArrayBuffer) ||
@@ -3790,7 +3799,7 @@ const __rpcProject = (value) => {
     for (const key of Object.keys(v)) set(out, key, project(v[key]));
     return out;
   };
-  return { tree: project(value), originals };
+  return { tree: project(value), originals, needsLift };
 };
 const __tagged = (tag, sc) => {
   const out = new Uint8Array(sc.length + 1);
@@ -5052,7 +5061,18 @@ const __ctxExports = () => __ctxExportsCache ??= (() => {
 // where stub-able values may cross as markers; elsewhere they stay
 // a DataCloneError, exactly as before stubs existed.
 const __rpcOut = (value, lift) => {
-  const projected = __rpcProject(value);
+  const projected = __rpcProject(value, lift);
+  if (projected.needsLift) {
+    const lifted = __stubLift(projected.tree, lift, projected.originals);
+    if (lifted !== null) {
+      try {
+        return __tagged(
+          lifted.caps ? 1 : 2, __sc_encode(lifted.tree));
+      } catch (error_) {
+        throw __dataCloneError(error_);
+      }
+    }
+  }
   try {
     return __sc_encode(projected.tree);
   } catch (error) {
@@ -5614,7 +5634,7 @@ __celld.__dispatchEntrypointConnect = async (name, socketMetaJson) => {
   const socket = __celld.__fromInboundSocket(JSON.parse(socketMetaJson));
   await __dispatchEntrypointMethodInCurrentEvent(name, "connect", socket);
 };
-__celld.__dispatchEntrypointSip = async (name, reqJson, peerJson) => {
+__celld.__dispatchEntrypointSip = async (name, reqJson, peerJson, bodyBytes) => {
   if (!__celld.SipRequest) __builtin_module("celld:sip");
   const reqObj = JSON.parse(reqJson);
   const peerObj = peerJson ? JSON.parse(peerJson) : null;
@@ -5641,7 +5661,7 @@ __celld.__dispatchEntrypointSip = async (name, reqJson, peerJson) => {
   const req = new __celld.SipRequest(reqObj.uri, {
     method: reqObj.method,
     headers: reqObj.headers,
-    body: new Uint8Array(reqObj.body || []),
+    body: bodyBytes instanceof Uint8Array ? bodyBytes : new Uint8Array(reqObj.body || []),
     transport: peer ? peer.transport : "udp",
     remoteAddress: peer ? peer.remoteAddress : "127.0.0.1:5060",
     txId: reqObj.tx_id,

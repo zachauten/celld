@@ -32,6 +32,7 @@ pub struct SipRequestWire {
     pub uri: String,
     pub version: String,
     pub headers: Vec<(String, String)>,
+    #[serde(default)]
     pub body: Vec<u8>,
     #[serde(default)]
     pub tx_id: u64,
@@ -43,6 +44,7 @@ pub struct SipResponseWire {
     pub status: u16,
     pub reason: String,
     pub headers: Vec<(String, String)>,
+    #[serde(default)]
     pub body: Vec<u8>,
 }
 
@@ -695,14 +697,7 @@ pub async fn start_sip_server(
                     forced_transport,
                     reply,
                 } => {
-                    let preliminary_req = match wire_to_request(&request) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            let _ = reply.send(Err(e));
-                            continue;
-                        }
-                    };
-                    let preliminary_len = serialize_request(&preliminary_req).len();
+                    let preliminary_len = estimate_wire_request_len(&request);
                     let target = sip::request_target(
                         destination.as_deref(),
                         None,
@@ -712,7 +707,7 @@ pub async fn start_sip_server(
                     );
 
                     // Ensure a valid RFC 3261 Via header with unique z9hG4bK branch is present
-                    let branch = match extract_optional_branch(&preliminary_req.headers) {
+                    let branch = match extract_wire_via_branch(&request.headers) {
                         Some(b) => b,
                         None => {
                             let mut entropy = [0u8; 16];
@@ -1236,23 +1231,59 @@ fn apply_via_fixup(headers: &mut rsip::Headers, fixup: &sip::ViaFixup) {
     }
 }
 
-fn extract_optional_branch(headers: &rsip::Headers) -> Option<String> {
-    for h in headers.iter() {
-        if let rsip::Header::Via(via) = h {
-            let s = via.to_string();
-            for param in s.split(';') {
-                if let Some((k, v)) = param.split_once('=') {
-                    if k.trim().eq_ignore_ascii_case("branch") {
-                        let b = v.trim();
-                        if !b.is_empty() {
-                            return Some(b.to_string());
-                        }
-                    }
+fn extract_branch_param(via_value: &str) -> Option<String> {
+    for param in via_value.split(';') {
+        if let Some((k, v)) = param.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("branch") {
+                let b = v.trim();
+                if !b.is_empty() {
+                    return Some(b.to_string());
                 }
             }
         }
     }
     None
+}
+
+fn extract_wire_via_branch(headers: &[(String, String)]) -> Option<String> {
+    for (name, value) in headers {
+        let trimmed = name.trim();
+        if trimmed.eq_ignore_ascii_case("via") || trimmed.eq_ignore_ascii_case("v") {
+            if let Some(b) = extract_branch_param(value) {
+                return Some(b);
+            }
+        }
+    }
+    None
+}
+
+fn decimal_digits(mut n: usize) -> usize {
+    if n == 0 {
+        return 1;
+    }
+    let mut digits = 0;
+    while n > 0 {
+        digits += 1;
+        n /= 10;
+    }
+    digits
+}
+
+fn estimate_wire_request_len(wire: &SipRequestWire) -> usize {
+    let mut len = wire.method.len() + 1 + wire.uri.len() + 1 + 7 + 2;
+    let mut has_cl = false;
+    for (name, val) in &wire.headers {
+        let trimmed = name.trim();
+        if trimmed.eq_ignore_ascii_case("content-length") || trimmed.eq_ignore_ascii_case("l") {
+            has_cl = true;
+        }
+        len += name.len() + 2 + val.len() + 2;
+    }
+    if !has_cl {
+        // "Content-Length: " (16) + digits + "\r\n" (2)
+        len += 18 + decimal_digits(wire.body.len());
+    }
+    len + 2 + wire.body.len()
 }
 
 fn extract_response_keys(headers: &rsip::Headers) -> (String, String) {
@@ -1262,13 +1293,8 @@ fn extract_response_keys(headers: &rsip::Headers) -> (String, String) {
     for h in headers.iter() {
         if let rsip::Header::Via(via) = h {
             if branch.is_empty() {
-                let s = via.to_string();
-                for param in s.split(';') {
-                    if let Some((k, v)) = param.split_once('=') {
-                        if k.trim().eq_ignore_ascii_case("branch") {
-                            branch = v.trim().to_string();
-                        }
-                    }
+                if let Some(b) = extract_branch_param(&via.to_string()) {
+                    branch = b;
                 }
             }
         } else if let rsip::Header::CSeq(cseq) = h {
@@ -1291,6 +1317,8 @@ mod tests {
     fn test_runtime() -> &'static tokio::runtime::Runtime {
         crate::asyncrt::test_runtime()
     }
+
+    static TEST_SIP_SERVER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn start_stateless_worker(src: &str) -> StatelessRuntime {
         let config = WorkerConfig::new(WorkerConfigOptions {
@@ -1351,6 +1379,7 @@ mod tests {
     #[test]
     fn test_sip_udp_ingress_worker() {
         test_runtime().block_on(async {
+            let _sip_guard = TEST_SIP_SERVER_LOCK.lock().await;
             let src = r#"
                 import { SipResponse } from "celld:sip";
                 export default {
@@ -1412,6 +1441,7 @@ mod tests {
     #[test]
     fn test_sip_tcp_ingress_worker() {
         test_runtime().block_on(async {
+            let _sip_guard = TEST_SIP_SERVER_LOCK.lock().await;
             let src = r#"
                 import { SipResponse } from "celld:sip";
                 export default {
@@ -1473,6 +1503,7 @@ mod tests {
     #[test]
     fn test_sip_outbound_send() {
         test_runtime().block_on(async {
+            let _sip_guard = TEST_SIP_SERVER_LOCK.lock().await;
             // Mock remote SIP peer listening on UDP
             let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let peer_addr = peer.local_addr().unwrap();
@@ -1634,6 +1665,7 @@ mod tests {
     #[test]
     fn test_sip_b2bua_invite_ack_bye_forwarding() {
         test_runtime().block_on(async {
+            let _sip_guard = TEST_SIP_SERVER_LOCK.lock().await;
             // Downstream B-leg UAS peer
             let b_leg = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let b_leg_addr = b_leg.local_addr().unwrap();
@@ -1751,6 +1783,255 @@ mod tests {
             .unwrap();
             let bye_resp = String::from_utf8_lossy(&buf[..n]);
             assert!(bye_resp.starts_with("SIP/2.0 200"), "unexpected BYE resp: {bye_resp}");
+        });
+    }
+
+    #[test]
+    fn test_estimate_wire_request_len_and_wire_via_branch() {
+        let with_via = SipRequestWire {
+            method: "INVITE".to_string(),
+            uri: "sip:bob@127.0.0.1:5060".to_string(),
+            version: "SIP/2.0".to_string(),
+            headers: vec![
+                ("Via".to_string(), "SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK-test-1;rport".to_string()),
+                ("From".to_string(), "<sip:alice@test>;tag=1".to_string()),
+                ("To".to_string(), "<sip:bob@test>".to_string()),
+                ("Call-ID".to_string(), "call-len-1".to_string()),
+                ("CSeq".to_string(), "1 INVITE".to_string()),
+            ],
+            body: b"v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n".to_vec(),
+            tx_id: 0,
+        };
+        assert_eq!(
+            extract_wire_via_branch(&with_via.headers).as_deref(),
+            Some("z9hG4bK-test-1")
+        );
+        let actual_len = serialize_request(&wire_to_request(&with_via).unwrap()).len();
+        assert_eq!(estimate_wire_request_len(&with_via), actual_len);
+
+        let compact_via = vec![
+            ("v".to_string(), "SIP/2.0/UDP 127.0.0.1:5060;Branch=z9hG4bK-compact".to_string()),
+        ];
+        assert_eq!(
+            extract_wire_via_branch(&compact_via).as_deref(),
+            Some("z9hG4bK-compact")
+        );
+        let missing_branch = vec![
+            ("Via".to_string(), "SIP/2.0/UDP 127.0.0.1:5060;rport".to_string()),
+        ];
+        assert_eq!(extract_wire_via_branch(&missing_branch), None);
+    }
+
+    #[test]
+    fn test_sip_binary_non_utf8_dispatch_roundtrip() {
+        test_runtime().block_on(async {
+            let src = r#"
+                import { SipResponse } from "celld:sip";
+                export default {
+                    async fetch() { return new Response("ok"); },
+                    async sip(req) {
+                        const raw = req.bytes();
+                        const echoed = new Uint8Array(raw.length);
+                        echoed.set(raw);
+                        return new SipResponse(200, {
+                            headers: { "X-Body-Len": String(raw.length) },
+                            body: echoed,
+                        });
+                    }
+                };
+            "#;
+            let runtime = start_stateless_worker(src);
+            let payload = vec![0x00, 0x01, 0xfe, 0xff, 0x42, 0x80];
+            let req = SipRequestWire {
+                method: "MESSAGE".to_string(),
+                uri: "sip:binary@celld.test".to_string(),
+                version: "SIP/2.0".to_string(),
+                headers: vec![("Call-ID".to_string(), "bin-dispatch-1".to_string())],
+                body: payload.clone(),
+                tx_id: 42,
+            };
+            let peer = SipPeerWire {
+                transport: "udp".to_string(),
+                remote_address: "10.0.0.1:5060".to_string(),
+                local_address: "10.0.0.2:5060".to_string(),
+            };
+
+            let resp = runtime.sip(None, req, peer).await.unwrap().expect("expected response");
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.body, payload);
+        });
+    }
+
+    #[test]
+    fn test_sip_binary_body_framing_roundtrip() {
+        test_runtime().block_on(async {
+            let _sip_guard = TEST_SIP_SERVER_LOCK.lock().await;
+            let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let peer_addr = peer.local_addr().unwrap();
+
+            crate::asyncrt::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                for i in 0..2 {
+                    let (n, source) = peer.recv_from(&mut buf).await.unwrap();
+                    let msg = parse_message(&buf[..n]).expect("valid outbound SIP msg");
+                    let rsip::SipMessage::Request(req) = msg else {
+                        panic!("expected request");
+                    };
+                    let via_branch = req
+                        .headers
+                        .iter()
+                        .find_map(|h| match h {
+                            rsip::Header::Via(v) => extract_branch_param(&v.to_string()),
+                            _ => None,
+                        })
+                        .expect("generated Via branch");
+                    assert!(
+                        via_branch.starts_with("z9hG4bK"),
+                        "unexpected branch: {via_branch}"
+                    );
+                    let via = req
+                        .headers
+                        .iter()
+                        .find_map(|h| match h {
+                            rsip::Header::Via(v) => Some(v.to_string()),
+                            _ => None,
+                        })
+                        .unwrap();
+                    let from = req
+                        .headers
+                        .iter()
+                        .find_map(|h| match h {
+                            rsip::Header::From(v) => Some(v.to_string()),
+                            _ => None,
+                        })
+                        .unwrap();
+                    let to = req
+                        .headers
+                        .iter()
+                        .find_map(|h| match h {
+                            rsip::Header::To(v) => Some(v.to_string()),
+                            _ => None,
+                        })
+                        .unwrap();
+                    let call_id = req
+                        .headers
+                        .iter()
+                        .find_map(|h| match h {
+                            rsip::Header::CallId(v) => Some(v.to_string()),
+                            _ => None,
+                        })
+                        .unwrap();
+                    let cseq = req
+                        .headers
+                        .iter()
+                        .find_map(|h| match h {
+                            rsip::Header::CSeq(v) => Some(v.to_string()),
+                            _ => None,
+                        })
+                        .unwrap();
+
+                    let resp_body = if i == 0 {
+                        assert_eq!(req.body, b"inbound-sdp-0\r\n");
+                        b"outbound-reply-0".to_vec()
+                    } else {
+                        assert!(req.body.is_empty());
+                        Vec::new()
+                    };
+                    let resp_wire = SipResponseWire {
+                        status: 200,
+                        reason: "OK".to_string(),
+                        headers: vec![
+                            ("Via".to_string(), via),
+                            ("From".to_string(), from),
+                            ("To".to_string(), format!("{to};tag=peer1")),
+                            ("Call-ID".to_string(), call_id),
+                            ("CSeq".to_string(), cseq),
+                        ],
+                        body: resp_body,
+                    };
+                    let resp_bytes = serialize_response(&wire_to_response(&resp_wire).unwrap());
+                    peer.send_to(&resp_bytes, source).await.unwrap();
+                }
+            })
+            .detach();
+
+            let src = format!(
+                r#"
+                import {{ SipRequest, send }} from "celld:sip";
+                export default {{
+                    async fetch() {{ return new Response("ok"); }},
+                    async sip(req) {{
+                        const outReq = new SipRequest("sip:peer@{peer_addr}", {{
+                            method: "MESSAGE",
+                            headers: {{
+                                "From": req.headers.get("From"),
+                                "To": req.headers.get("To"),
+                                "Call-ID": req.headers.get("Call-ID"),
+                                "CSeq": req.headers.get("CSeq"),
+                            }},
+                            body: req.bytes(),
+                        }});
+                        const outResp = await send(outReq);
+                        const resp = req.createResponse(outResp.status, outResp.reason, {{}}, outResp.bytes());
+                        await req.respond(resp);
+                    }}
+                }};
+                "#
+            );
+
+            let runtime = start_stateless_worker(&src);
+            let runtime_clone = runtime.clone();
+            let runtime_provider: Arc<dyn Fn() -> Option<StatelessRuntime> + Send + Sync> =
+                Arc::new(move || Some(runtime_clone.clone()));
+
+            let udp = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let listen_addr = udp.local_addr().unwrap();
+            let tcp = tokio::net::TcpListener::bind(listen_addr).await.unwrap();
+            start_sip_server(udp.clone(), tcp, listen_addr, runtime_provider)
+                .await
+                .unwrap();
+
+            let uac = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let uac_addr = uac.local_addr().unwrap();
+            let mut buf = vec![0u8; 4096];
+
+            // 1. Non-empty body: begin_sip -> send() (generated Via, binary frame) -> req.respond()
+            let body1 = "inbound-sdp-0\r\n";
+            let msg1 = format!(
+                "MESSAGE sip:srv@{listen_addr} SIP/2.0\r\nVia: SIP/2.0/UDP {uac_addr};branch=z9hG4bK-bin-1;rport\r\nFrom: <sip:uac@test>;tag=a1\r\nTo: <sip:srv@test>\r\nCall-ID: call-bin-1\r\nCSeq: 1 MESSAGE\r\nContent-Length: {}\r\n\r\n{body1}",
+                body1.len()
+            );
+            uac.send_to(msg1.as_bytes(), listen_addr).await.unwrap();
+            let (n, _) = crate::asyncrt::timeout(
+                std::time::Duration::from_secs(3),
+                uac.recv_from(&mut buf),
+            )
+            .await
+            .expect("binary roundtrip 1 timeout")
+            .unwrap();
+            let rsip::SipMessage::Response(resp1) = parse_message(&buf[..n]).unwrap() else {
+                panic!("expected response 1");
+            };
+            assert_eq!(resp1.status_code.code(), 200);
+            assert_eq!(resp1.body, b"outbound-reply-0");
+
+            // 2. Empty body through both send() and req.respond()
+            let msg2 = format!(
+                "MESSAGE sip:srv@{listen_addr} SIP/2.0\r\nVia: SIP/2.0/UDP {uac_addr};branch=z9hG4bK-bin-2;rport\r\nFrom: <sip:uac@test>;tag=a2\r\nTo: <sip:srv@test>\r\nCall-ID: call-bin-2\r\nCSeq: 2 MESSAGE\r\nContent-Length: 0\r\n\r\n"
+            );
+            uac.send_to(msg2.as_bytes(), listen_addr).await.unwrap();
+            let (n, _) = crate::asyncrt::timeout(
+                std::time::Duration::from_secs(3),
+                uac.recv_from(&mut buf),
+            )
+            .await
+            .expect("binary roundtrip 2 timeout")
+            .unwrap();
+            let rsip::SipMessage::Response(resp2) = parse_message(&buf[..n]).unwrap() else {
+                panic!("expected response 2");
+            };
+            assert_eq!(resp2.status_code.code(), 200);
+            assert!(resp2.body.is_empty());
         });
     }
 }

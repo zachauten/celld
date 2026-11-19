@@ -39,12 +39,15 @@ interface CliConfig {
   rate: number;
   calls: number;
   durationMs: number;
+  shards: number;
   flowFilter: "all" | "call" | "register" | "b2bua";
   modeFilter: "all" | "stateless" | "stateful";
   transportFilter: "udp" | "tcp" | "both";
   sipPort: number;
   httpPort: number;
   b2buaPort: number;
+  externalSip: string | null;
+  externalHttp: string | null;
   celldBin: string | null;
   outDir: string;
 }
@@ -89,12 +92,15 @@ Options:
   --rate <cps>                      Target call rate in CPS (default: 50)
   --calls <count>                   Total calls per scenario (default: 150)
   --duration <ms>                   Call hold time between ACK and BYE in ms (default: 0)
+  --shards <count>                  DO shard count (default: 16; 0 = 1 DO per Call-ID)
   --flow <all|call|register|b2bua>  Run specific flow or all 3 (default: all)
   --mode <all|stateless|stateful>   Run stateless Worker, stateful DO, or both (default: all)
   --transport <udp|tcp|both>        SIP transport to test (default: udp)
   --sip-port <port>                 SIP listener port for celld (default: 15060)
   --http-port <port>                HTTP listener port for celld (default: 19876)
   --b2bua-port <port>               Downstream B-leg UAS port (default: 15070)
+  --external-sip <host:port>        Target an already-running celld fleet SIP address (skips celld dev)
+  --external-http <host:port>       Optional HTTP base host:port for /health check on external fleet
   --celld-bin <path>                Explicit path to celld binary
   --out-dir <dir>                   Output directory for CSV/HTML stats (default: ./results)
   -h, --help                        Display this help message
@@ -106,12 +112,15 @@ function parseCli(args: string[]): CliConfig {
     rate: 50,
     calls: 150,
     durationMs: 0,
+    shards: 16,
     flowFilter: "all",
     modeFilter: "all",
     transportFilter: "udp",
     sipPort: 15060,
     httpPort: 19876,
     b2buaPort: 15070,
+    externalSip: null,
+    externalHttp: null,
     celldBin: null,
     outDir: path.join(SCRIPT_DIR, "results"),
   };
@@ -127,6 +136,8 @@ function parseCli(args: string[]): CliConfig {
       cfg.calls = Math.max(1, parseInt(args[++i], 10));
     } else if (arg === "--duration" && args[i + 1]) {
       cfg.durationMs = Math.max(0, parseInt(args[++i], 10));
+    } else if (arg === "--shards" && args[i + 1]) {
+      cfg.shards = Math.max(0, parseInt(args[++i], 10));
     } else if (arg === "--flow" && args[i + 1]) {
       const v = args[++i].toLowerCase();
       if (v === "all" || v === "call" || v === "register" || v === "b2bua") {
@@ -154,6 +165,10 @@ function parseCli(args: string[]): CliConfig {
       cfg.httpPort = parseInt(args[++i], 10);
     } else if (arg === "--b2bua-port" && args[i + 1]) {
       cfg.b2buaPort = parseInt(args[++i], 10);
+    } else if (arg === "--external-sip" && args[i + 1]) {
+      cfg.externalSip = args[++i];
+    } else if (arg === "--external-http" && args[i + 1]) {
+      cfg.externalHttp = args[++i];
     } else if (arg === "--celld-bin" && args[i + 1]) {
       cfg.celldBin = path.resolve(args[++i]);
     } else if (arg === "--out-dir" && args[i + 1]) {
@@ -353,7 +368,7 @@ async function resolveCelldBinary(explicitPath: string | null): Promise<string> 
     stdout: "inherit",
     stderr: "inherit",
   });
-  const status = await buildCmd.status;
+  const status = await buildCmd.spawn().status;
   if (!status.success) {
     throw new Error("Failed to build celld binary with cargo");
   }
@@ -523,8 +538,9 @@ async function runScenario(
     // ignore
   }
 
+  const sipTarget = cfg.externalSip ?? `127.0.0.1:${cfg.sipPort}`;
   const sippArgs = [
-    `127.0.0.1:${cfg.sipPort}`,
+    sipTarget,
     "-sf",
     xmlPath,
     "-s",
@@ -708,45 +724,63 @@ async function main() {
   const cfg = parseCli(Deno.args);
   fs.mkdirSync(cfg.outDir, { recursive: true });
 
-  const celldBin = await resolveCelldBinary(cfg.celldBin);
-  console.log(`  ● Using celld binary: ${celldBin}`);
-
   // 1. Start Downstream B-leg UAS responder for Flow 3 (B2BUA)
   console.log(`  ● Starting downstream B-leg UAS on 127.0.0.1:${cfg.b2buaPort} (UDP+TCP)...`);
   const downstreamUas = await startDownstreamUas(cfg.b2buaPort);
 
-  // 2. Write .dev.vars so the Worker/DO knows the downstream B-leg UAS address
   const devVarsPath = path.join(SCRIPT_DIR, ".dev.vars");
-  fs.writeFileSync(devVarsPath, `B2BUA_TARGET=127.0.0.1:${cfg.b2buaPort}\n`, "utf8");
+  let celldChild: Deno.ChildProcess | null = null;
+  let wroteDevVars = false;
 
-  // 3. Start `celld dev`
-  console.log(
-    `  ● Starting celld dev (HTTP 127.0.0.1:${cfg.httpPort}, SIP 127.0.0.1:${cfg.sipPort})...`
-  );
-  const celldCmd = new Deno.Command(celldBin, {
-    args: [
-      "dev",
-      SCRIPT_DIR,
-      "--host",
-      "127.0.0.1",
-      "--port",
-      String(cfg.httpPort),
-      "--clean",
-      "--no-watch",
-    ],
-    cwd: SCRIPT_DIR,
-    env: {
-      ...Deno.env.toObject(),
-      CELLD_SIP_ADDR: `127.0.0.1:${cfg.sipPort}`,
-    },
-    stdout: "null",
-    stderr: "piped",
-  });
+  if (cfg.externalSip) {
+    console.log(`  ● Targeting external fleet SIP endpoint: ${cfg.externalSip}`);
+    if (cfg.externalHttp) {
+      const baseUrl = cfg.externalHttp.startsWith("http://") || cfg.externalHttp.startsWith("https://")
+        ? cfg.externalHttp.replace(/\/+$/, "")
+        : `http://${cfg.externalHttp}`;
+      await waitForHealth(`${baseUrl}/health`);
+    }
+  } else {
+    const celldBin = await resolveCelldBinary(cfg.celldBin);
+    console.log(`  ● Using celld binary: ${celldBin}`);
 
-  const celldChild = celldCmd.spawn();
+    // 2. Write .dev.vars so the Worker/DO knows the downstream B-leg UAS address and shard count
+    fs.writeFileSync(
+      devVarsPath,
+      `B2BUA_TARGET=127.0.0.1:${cfg.b2buaPort}\nDO_SHARD_COUNT=${cfg.shards}\n`,
+      "utf8",
+    );
+    wroteDevVars = true;
+
+    // 3. Start `celld dev`
+    console.log(
+      `  ● Starting celld dev (HTTP 127.0.0.1:${cfg.httpPort}, SIP 127.0.0.1:${cfg.sipPort}, Shards ${cfg.shards})...`
+    );
+    const celldCmd = new Deno.Command(celldBin, {
+      args: [
+        "dev",
+        SCRIPT_DIR,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        String(cfg.httpPort),
+        "--clean",
+        "--no-watch",
+      ],
+      cwd: SCRIPT_DIR,
+      env: {
+        ...Deno.env.toObject(),
+        CELLD_SIP_ADDR: `127.0.0.1:${cfg.sipPort}`,
+      },
+      stdout: "null",
+      stderr: "piped",
+    });
+
+    celldChild = celldCmd.spawn();
+    await waitForHealth(`http://127.0.0.1:${cfg.httpPort}/health`);
+  }
 
   try {
-    await waitForHealth(`http://127.0.0.1:${cfg.httpPort}/health`);
     console.log(`  ● celld ready! Running SIPp performance scenarios...\n`);
 
     const transports: ("udp" | "tcp")[] = cfg.transportFilter === "both"
@@ -848,21 +882,25 @@ async function main() {
       Deno.exitCode = 1;
     }
   } finally {
-    try {
-      celldChild.kill("SIGTERM");
-    } catch {
-      // ignore
-    }
-    try {
-      await celldChild.status;
-    } catch {
-      // ignore
+    if (celldChild) {
+      try {
+        celldChild.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+      try {
+        await celldChild.status;
+      } catch {
+        // ignore
+      }
     }
     await downstreamUas.close();
-    try {
-      fs.unlinkSync(devVarsPath);
-    } catch {
-      // ignore
+    if (wroteDevVars) {
+      try {
+        fs.unlinkSync(devVarsPath);
+      } catch {
+        // ignore
+      }
     }
   }
 }

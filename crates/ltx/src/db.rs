@@ -192,6 +192,10 @@ struct LastL0Header {
     final_page: Vec<u8>,
 }
 
+/// Transaction ID and raw encoded L0 LTX bytes returned by [`Db::sync_capturing`].
+pub type CapturedL0 = (TXID, Vec<u8>);
+type VerifyAndSyncResult = (i64, i64, Option<CapturedL0>);
+
 /// Per-phase wall time of one `Db::sync` call, in microseconds.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SyncTiming {
@@ -299,6 +303,11 @@ pub struct Db {
     pub checkpoint_interval: Duration,
     /// Busy timeout for SQLite locks (db.go:33 default 1s).
     pub busy_timeout: Duration,
+    /// Whether `sync_inner` calls `file.sync_all()` on each staged L0 `.tmp`
+    /// file before renaming it into place. Standalone callers keep `true`
+    /// (Litestream parity); replicated engines where fleet quorum or bucket
+    /// upload establishes durability may set `false`.
+    pub sync_l0_fsync: bool,
 
     // ── Anti-feedback-loop bookkeeping (issues #896/#927/#997) ──────────────
     /// True once data has synced since the last checkpoint (#896, db.go:80).
@@ -492,6 +501,7 @@ impl Db {
             truncate_page_n: Self::DEFAULT_TRUNCATE_PAGE_N,
             checkpoint_interval: Self::DEFAULT_CHECKPOINT_INTERVAL,
             busy_timeout: Self::DEFAULT_BUSY_TIMEOUT,
+            sync_l0_fsync: true,
             synced_since_checkpoint: false,
             synced_to_wal_end: false,
             last_synced_wal_offset: 0,
@@ -946,7 +956,7 @@ impl Db {
         // Write the baseline file atomically (db.go:1260-1286).
         let local_path = self.ltx_path(0, min_txid, max_txid);
         let tmp_path = format!("{local_path}.tmp");
-        let _ = write_file_atomic(&self.host, &tmp_path, &local_path, data)?;
+        let _ = write_file_atomic(&self.host, &tmp_path, &local_path, data, true)?;
         self.last_l0_header = None;
         self.invalidate_pos_cache();
         Ok(())
@@ -1003,6 +1013,13 @@ impl Db {
     /// Ported from `DB.Sync` (db.go:994-1056). The public entry point of the
     /// capture loop. This function is synchronous as described in the module docs.
     pub fn sync(&mut self) -> Result<()> {
+        self.sync_capturing().map(|_| ())
+    }
+
+    /// Like [`Db::sync`], returning the newly captured `(txid, encoded_ltx)`
+    /// when WAL frames were captured so callers can upload without re-reading
+    /// the local L0 file from disk.
+    pub fn sync_capturing(&mut self) -> Result<Option<CapturedL0>> {
         self.sync_with_verify_hook(None)
     }
 
@@ -1010,7 +1027,10 @@ impl Db {
     /// capture read — the window a concurrent WAL change would land in.
     /// Test-only through `internal::sync_with_verify_hook`; production
     /// passes `None`.
-    fn sync_with_verify_hook(&mut self, hook: Option<Box<dyn FnOnce()>>) -> Result<()> {
+    fn sync_with_verify_hook(
+        &mut self,
+        hook: Option<Box<dyn FnOnce()>>,
+    ) -> Result<Option<CapturedL0>> {
         self.last_sync_timing = SyncTiming::default();
         let phase = crate::host::telemetry_us();
         // Self-heal: recreate the control tables if something swept them out
@@ -1027,10 +1047,10 @@ impl Db {
             crate::host::telemetry_us().saturating_sub(schema_done);
         self.last_sync_timing.prepare_us = crate::host::telemetry_us().saturating_sub(phase);
 
-        let (orig_wal_size, new_wal_size, synced) = self.verify_and_sync(hook)?;
+        let (orig_wal_size, new_wal_size, captured) = self.verify_and_sync(hook)?;
 
         // Track that data was synced for time-based checkpoint decisions.
-        if synced {
+        if captured.is_some() {
             self.synced_since_checkpoint = true;
         }
 
@@ -1041,15 +1061,18 @@ impl Db {
         // Recompute the cached position (kept for parity with db.go:1037-1041).
         let _ = self.pos()?;
 
-        Ok(())
+        Ok(captured)
     }
 
     /// Verifies the last sync against the current WAL, then syncs.
     ///
     /// Ported from `DB.verifyAndSync` (db.go:1058-1090). Returns
-    /// `(orig_wal_size, new_wal_size, synced)` where the sizes are the **logical**
+    /// `(orig_wal_size, new_wal_size, captured)` where the sizes are the **logical**
     /// WAL offset (`WALOffset+WALSize` of the last LTX), not file size (#997).
-    fn verify_and_sync(&mut self, between: Option<Box<dyn FnOnce()>>) -> Result<(i64, i64, bool)> {
+    fn verify_and_sync(
+        &mut self,
+        between: Option<Box<dyn FnOnce()>>,
+    ) -> Result<VerifyAndSyncResult> {
         // Use the last synced WAL offset as the logical size for checkpoint
         // decisions; on the first sync fall back to file size (db.go:1062-1069).
         let mut orig_wal_size = self.last_synced_wal_offset;
@@ -1064,13 +1087,13 @@ impl Db {
             between();
         }
         let phase = crate::host::telemetry_us();
-        let synced = self.sync_inner(info)?;
+        let captured = self.sync_inner(info)?;
         self.last_sync_timing.encode_write_us = crate::host::telemetry_us()
             .saturating_sub(phase)
             .saturating_sub(self.last_sync_timing.fsync_us);
 
         let new_wal_size = self.last_synced_wal_offset;
-        Ok((orig_wal_size, new_wal_size, synced))
+        Ok((orig_wal_size, new_wal_size, captured))
     }
 
     /// Ensures the LTX state matches where it left off from the real WAL.
@@ -1411,10 +1434,10 @@ impl Db {
 
     /// Copies pending bytes from the real WAL into a new L0 LTX file.
     ///
-    /// Ported from `DB.sync` (db.go:1517-1723). Returns `true` if an LTX file was
-    /// written (there were new pages or we were snapshotting). Atomic
-    /// tmp→fsync→rename with the pos cache + anti-feedback flags updated after.
-    fn sync_inner(&mut self, mut info: SyncInfo) -> Result<bool> {
+    /// Ported from `DB.sync` (db.go:1517-1723). Returns `Some((tx_id, bytes))`
+    /// if an LTX file was written (there were new pages or we were snapshotting).
+    /// Atomic tmp→(optional fsync)→rename with the pos cache + anti-feedback flags updated after.
+    fn sync_inner(&mut self, mut info: SyncInfo) -> Result<Option<CapturedL0>> {
         let phase = crate::host::telemetry_us();
         // A capture that starts at the WAL header reads a logical WAL with no
         // backfilled prefix: the first sync, a restart, or a boundary image.
@@ -1543,7 +1566,7 @@ impl Db {
         // Exit if there are no new WAL pages and we are not snapshotting
         // (db.go:1603-1607).
         if !info.snapshotting && sz == 0 {
-            return Ok(false);
+            return Ok(None);
         }
 
         let (rd_salt1, rd_salt2) = rd.salt();
@@ -1592,12 +1615,24 @@ impl Db {
         // that vanished under a ready flag is recreated once and the cut
         // retried, so the flag saves a `mkdir` per sync without trusting it.
         self.last_sync_timing.fsync_us =
-            match write_file_atomic(&self.host, &tmp_filename, &filename, &encoded) {
+            match write_file_atomic(
+                &self.host,
+                &tmp_filename,
+                &filename,
+                &encoded,
+                self.sync_l0_fsync,
+            ) {
                 Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                     if let Some(parent) = &parent {
                         self.host.create_dir_all(parent)?;
                     }
-                    write_file_atomic(&self.host, &tmp_filename, &filename, &encoded)?
+                    write_file_atomic(
+                        &self.host,
+                        &tmp_filename,
+                        &filename,
+                        &encoded,
+                        self.sync_l0_fsync,
+                    )?
                 }
                 other => other?,
             };
@@ -1652,7 +1687,7 @@ impl Db {
             Err(_) => false,
         };
 
-        Ok(true)
+        Ok(Some((tx_id, encoded)))
     }
 
     /// Collects the page set for an incremental sync, in ascending page-number
@@ -2305,7 +2340,7 @@ impl WalImage {
     }
 }
 
-/// Writes `data` to `tmp_path`, fsyncs, then renames to `final_path` — the
+/// Writes `data` to `tmp_path`, optionally fsyncs, then renames to `final_path` — the
 /// crash-consistent atomic-write idiom. On any failure the temp
 /// file is removed.
 fn write_file_atomic(
@@ -2313,13 +2348,18 @@ fn write_file_atomic(
     tmp_path: &str,
     final_path: &str,
     data: &[u8],
+    fsync: bool,
 ) -> Result<u64> {
     let result = (|| -> Result<u64> {
         let mut file = host.create(Path::new(tmp_path))?;
         file.write_all(data)?;
-        let fsync = crate::host::telemetry_us();
-        file.sync_all()?;
-        let fsync_us = crate::host::telemetry_us().saturating_sub(fsync);
+        let fsync_us = if fsync {
+            let fsync_started = crate::host::telemetry_us();
+            file.sync_all()?;
+            crate::host::telemetry_us().saturating_sub(fsync_started)
+        } else {
+            0
+        };
         drop(file);
         host.rename(Path::new(tmp_path), Path::new(final_path))?;
         Ok(fsync_us)
@@ -2465,7 +2505,7 @@ pub mod internal {
     /// read — the only window in which a WAL change can reach the
     /// previous-frame check without `verify` seeing it first.
     pub fn sync_with_verify_hook(db: &mut Db, hook: impl FnOnce() + 'static) -> Result<()> {
-        db.sync_with_verify_hook(Some(Box::new(hook)))
+        db.sync_with_verify_hook(Some(Box::new(hook))).map(|_| ())
     }
 
     pub fn wal_journal_mode(db: &Db) -> Result<String> {
@@ -2517,7 +2557,7 @@ pub mod internal {
     }
 
     pub fn sync_inner(db: &mut Db, info: VerifyInfo) -> Result<bool> {
-        db.sync_inner(info.inner)
+        Ok(db.sync_inner(info.inner)?.is_some())
     }
 
     pub fn read_wal_header(db: &Db) -> Result<[u8; WAL_HEADER_SIZE]> {
