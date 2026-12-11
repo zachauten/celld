@@ -81,10 +81,12 @@ pub struct Simulation {
     pub pending_actions: VecDeque<Action>,
     pub oracles: Vec<Box<dyn InvariantChecker>>,
     pub execution_trace: Vec<String>,
+    _clock_guard: crate::asyncrt::SimClockGuard,
 }
 
 impl Simulation {
     pub fn new(seed: u64) -> Self {
+        let _clock_guard = crate::asyncrt::enter_simulation();
         let _ = crate::asyncrt::test_runtime();
         crate::asyncrt::seed_simulation(seed);
         crate::asyncrt::set_sim_mono_ms(Some(0));
@@ -120,6 +122,7 @@ impl Simulation {
             pending_actions: VecDeque::new(),
             oracles: Vec::new(),
             execution_trace: Vec::new(),
+            _clock_guard,
         }
     }
 

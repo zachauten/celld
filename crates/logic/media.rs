@@ -1,0 +1,661 @@
+// Copyright 2026 Deno Land Inc. Apache-2.0 license.
+
+//! Pure sans-IO SDP parsing/negotiation and RTP port-pool state machine.
+
+use std::collections::BTreeSet;
+
+pub const SRTP_SUITE_AES_CM_128_HMAC_SHA1_80: &str = "AES_CM_128_HMAC_SHA1_80";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MediaCodec {
+    Pcmu,
+    Pcma,
+}
+
+impl MediaCodec {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pcmu => "pcmu",
+            Self::Pcma => "pcma",
+        }
+    }
+
+    pub fn sdp_name(self) -> &'static str {
+        match self {
+            Self::Pcmu => "PCMU",
+            Self::Pcma => "PCMA",
+        }
+    }
+
+    pub fn static_payload_type(self) -> u8 {
+        match self {
+            Self::Pcmu => 0,
+            Self::Pcma => 8,
+        }
+    }
+
+    pub fn clock_rate(self) -> u32 {
+        8000
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "pcmu" | "g711u" => Some(Self::Pcmu),
+            "pcma" | "g711a" => Some(Self::Pcma),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaDirection {
+    SendRecv,
+    SendOnly,
+    RecvOnly,
+    Inactive,
+}
+
+impl MediaDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SendRecv => "sendrecv",
+            Self::SendOnly => "sendonly",
+            Self::RecvOnly => "recvonly",
+            Self::Inactive => "inactive",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "sendrecv" => Some(Self::SendRecv),
+            "sendonly" => Some(Self::SendOnly),
+            "recvonly" => Some(Self::RecvOnly),
+            "inactive" => Some(Self::Inactive),
+            _ => None,
+        }
+    }
+
+    /// The corresponding local direction given the peer's advertised direction.
+    pub fn peer_perspective(self) -> Self {
+        match self {
+            Self::SendRecv => Self::SendRecv,
+            Self::SendOnly => Self::RecvOnly,
+            Self::RecvOnly => Self::SendOnly,
+            Self::Inactive => Self::Inactive,
+        }
+    }
+
+    pub fn can_send(self) -> bool {
+        matches!(self, Self::SendRecv | Self::SendOnly)
+    }
+
+    pub fn can_recv(self) -> bool {
+        matches!(self, Self::SendRecv | Self::RecvOnly)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SrtpMode {
+    Disabled,
+    Optional,
+    Required,
+}
+
+impl SrtpMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "disabled" | "off" | "none" => Some(Self::Disabled),
+            "optional" => Some(Self::Optional),
+            "required" | "on" => Some(Self::Required),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SrtpCryptoAttr {
+    pub tag: u32,
+    pub suite: String,
+    pub key_b64: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RtpMap {
+    pub pt: u8,
+    pub name: String,
+    pub clock_rate: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedSdp {
+    pub origin: Option<String>,
+    pub session_name: Option<String>,
+    pub connection: Option<String>,
+    pub audio_port: u16,
+    pub proto: String,
+    pub payload_types: Vec<u8>,
+    pub rtpmaps: Vec<RtpMap>,
+    pub fmtps: Vec<(u8, String)>,
+    pub cryptos: Vec<SrtpCryptoAttr>,
+    pub ptime_ms: Option<u32>,
+    pub rtcp_mux: bool,
+    pub rtcp_port: Option<u16>,
+    pub direction: MediaDirection,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NegotiatedSdp {
+    pub remote_addr: Option<String>,
+    pub remote_rtcp_addr: Option<String>,
+    pub codec: MediaCodec,
+    pub payload_type: u8,
+    pub dtmf_payload_type: Option<u8>,
+    pub srtp_active: bool,
+    pub remote_crypto: Option<SrtpCryptoAttr>,
+    pub rtcp_mux: bool,
+    pub direction: MediaDirection,
+    pub ptime_ms: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SdpBuildParams<'a> {
+    pub origin_user: &'a str,
+    pub session_id: u64,
+    pub session_version: u64,
+    pub session_name: &'a str,
+    pub local_ip: &'a str,
+    pub local_port: u16,
+    pub rtcp_port: u16,
+    pub rtcp_mux: bool,
+    pub codecs: &'a [(MediaCodec, u8)],
+    pub dtmf_pt: Option<u8>,
+    pub ptime_ms: u32,
+    pub direction: MediaDirection,
+    pub srtp_crypto: Option<(u32, &'a str)>,
+}
+
+fn parse_connection_line(val: &str) -> Result<String, String> {
+    // c=<nettype> <addrtype> <connection-address>[/<ttl>[/<num>]]
+    let mut parts = val.split_whitespace();
+    let nettype = parts.next().ok_or("invalid c= line: missing nettype")?;
+    let addrtype = parts.next().ok_or("invalid c= line: missing addrtype")?;
+    let addr = parts.next().ok_or("invalid c= line: missing address")?;
+    if !nettype.eq_ignore_ascii_case("IN")
+        || (!addrtype.eq_ignore_ascii_case("IP4") && !addrtype.eq_ignore_ascii_case("IP6"))
+    {
+        return Err(format!("unsupported c= address type: {nettype} {addrtype}"));
+    }
+    let bare = addr.split('/').next().unwrap_or(addr).trim();
+    if bare.is_empty() {
+        return Err("invalid c= line: empty address".to_string());
+    }
+    Ok(bare.to_string())
+}
+
+fn parse_rtpmap_line(val: &str) -> Option<RtpMap> {
+    // a=rtpmap:<payload type> <encoding name>/<clock rate>[/<encoding parameters>]
+    let (pt_str, rest) = val.trim().split_once(char::is_whitespace)?;
+    let pt: u8 = pt_str.trim().parse().ok()?;
+    let mut parts = rest.trim().split('/');
+    let name = parts.next()?.trim().to_string();
+    let clock_rate: u32 = parts.next()?.trim().parse().ok()?;
+    Some(RtpMap {
+        pt,
+        name,
+        clock_rate,
+    })
+}
+
+fn parse_crypto_line(val: &str) -> Option<SrtpCryptoAttr> {
+    // a=crypto:<tag> <crypto-suite> inline:<key-params>[|<lifetime>|<mki>] ...
+    let mut parts = val.split_whitespace();
+    let tag: u32 = parts.next()?.parse().ok()?;
+    let suite = parts.next()?.to_string();
+    let key_params = parts.next()?;
+    let inline = key_params
+        .strip_prefix("inline:")
+        .or_else(|| key_params.strip_prefix("INLINE:"))?;
+    let key_b64 = inline.split('|').next()?.trim().to_string();
+    if key_b64.is_empty() {
+        return None;
+    }
+    Some(SrtpCryptoAttr {
+        tag,
+        suite,
+        key_b64,
+    })
+}
+
+pub fn format_host_port(ip: &str, port: u16) -> String {
+    if ip.contains(':') && !ip.starts_with('[') {
+        format!("[{ip}]:{port}")
+    } else {
+        format!("{ip}:{port}")
+    }
+}
+
+pub fn parse_sdp(sdp: &str) -> Result<ParsedSdp, String> {
+    let mut origin: Option<String> = None;
+    let mut session_name: Option<String> = None;
+    let mut session_connection: Option<String> = None;
+    let mut session_direction = MediaDirection::SendRecv;
+
+    let mut in_audio = false;
+    let mut saw_audio = false;
+    let mut audio_port: u16 = 0;
+    let mut proto = String::new();
+    let mut payload_types: Vec<u8> = Vec::new();
+    let mut media_connection: Option<String> = None;
+    let mut rtpmaps: Vec<RtpMap> = Vec::new();
+    let mut fmtps: Vec<(u8, String)> = Vec::new();
+    let mut cryptos: Vec<SrtpCryptoAttr> = Vec::new();
+    let mut ptime_ms: Option<u32> = None;
+    let mut rtcp_mux = false;
+    let mut rtcp_port: Option<u16> = None;
+    let mut media_direction: Option<MediaDirection> = None;
+
+    for raw_line in sdp.lines() {
+        let line = raw_line.trim_end_matches('\r').trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((tag, val)) = line.split_once('=') else {
+            continue;
+        };
+        match tag {
+            "o" if !saw_audio => {
+                origin = Some(val.trim().to_string());
+            }
+            "s" if !saw_audio => {
+                session_name = Some(val.trim().to_string());
+            }
+            "m" => {
+                let mut parts = val.split_whitespace();
+                let media_type = parts.next().unwrap_or("");
+                if media_type.eq_ignore_ascii_case("audio") && !saw_audio {
+                    saw_audio = true;
+                    in_audio = true;
+                    let port_str = parts.next().ok_or("SDP m=audio missing port")?;
+                    let base_port = port_str.split('/').next().unwrap_or(port_str);
+                    audio_port = base_port
+                        .parse::<u16>()
+                        .map_err(|_| format!("invalid SDP audio port: {port_str}"))?;
+                    proto = parts.next().ok_or("SDP m=audio missing proto")?.to_string();
+                    for fmt in parts {
+                        if let Ok(pt) = fmt.parse::<u8>() {
+                            payload_types.push(pt);
+                        }
+                    }
+                } else {
+                    in_audio = false;
+                }
+            }
+            "c" => {
+                let addr = parse_connection_line(val)?;
+                if in_audio {
+                    media_connection = Some(addr);
+                } else if !saw_audio {
+                    session_connection = Some(addr);
+                }
+            }
+            "a" => {
+                let attr = val.trim();
+                if let Some(dir) = MediaDirection::parse(attr) {
+                    if in_audio {
+                        media_direction = Some(dir);
+                    } else if !saw_audio {
+                        session_direction = dir;
+                    }
+                    continue;
+                }
+                if !in_audio {
+                    continue;
+                }
+                if attr.eq_ignore_ascii_case("rtcp-mux") {
+                    rtcp_mux = true;
+                } else if let Some(rest) = attr.strip_prefix("rtpmap:") {
+                    if let Some(rm) = parse_rtpmap_line(rest) {
+                        rtpmaps.push(rm);
+                    }
+                } else if let Some(rest) = attr.strip_prefix("fmtp:") {
+                    if let Some((pt_s, params)) = rest.trim().split_once(char::is_whitespace) {
+                        if let Ok(pt) = pt_s.parse::<u8>() {
+                            fmtps.push((pt, params.trim().to_string()));
+                        }
+                    }
+                } else if let Some(rest) = attr.strip_prefix("crypto:") {
+                    if let Some(c) = parse_crypto_line(rest) {
+                        cryptos.push(c);
+                    }
+                } else if let Some(rest) = attr.strip_prefix("ptime:") {
+                    if let Ok(ms) = rest.trim().parse::<u32>() {
+                        if ms > 0 {
+                            ptime_ms = Some(ms);
+                        }
+                    }
+                } else if let Some(rest) = attr.strip_prefix("rtcp:") {
+                    if let Some(port_s) = rest.split_whitespace().next() {
+                        if let Ok(p) = port_s.parse::<u16>() {
+                            rtcp_port = Some(p);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !saw_audio {
+        return Err("SDP contains no m=audio section".to_string());
+    }
+
+    Ok(ParsedSdp {
+        origin,
+        session_name,
+        connection: media_connection.or(session_connection),
+        audio_port,
+        proto,
+        payload_types,
+        rtpmaps,
+        fmtps,
+        cryptos,
+        ptime_ms,
+        rtcp_mux,
+        rtcp_port,
+        direction: media_direction.unwrap_or(session_direction),
+    })
+}
+
+fn find_codec_pt(remote: &ParsedSdp, codec: MediaCodec) -> Option<u8> {
+    for &pt in &remote.payload_types {
+        if let Some(rm) = remote.rtpmaps.iter().find(|r| r.pt == pt) {
+            if MediaCodec::parse(&rm.name) == Some(codec) && rm.clock_rate == codec.clock_rate() {
+                return Some(pt);
+            }
+        } else if pt == codec.static_payload_type() {
+            return Some(pt);
+        }
+    }
+    None
+}
+
+fn find_dtmf_pt(remote: &ParsedSdp) -> Option<u8> {
+    for &pt in &remote.payload_types {
+        if let Some(rm) = remote.rtpmaps.iter().find(|r| r.pt == pt) {
+            if rm.name.eq_ignore_ascii_case("telephone-event") && rm.clock_rate == 8000 {
+                return Some(pt);
+            }
+        }
+    }
+    None
+}
+
+fn is_savp_proto(proto: &str) -> bool {
+    let upper = proto.to_ascii_uppercase();
+    upper.contains("SAVP")
+}
+
+fn select_srtp(
+    remote: &ParsedSdp,
+    local_srtp: SrtpMode,
+) -> Result<(bool, Option<SrtpCryptoAttr>), String> {
+    let compatible = remote
+        .cryptos
+        .iter()
+        .find(|c| c.suite.eq_ignore_ascii_case(SRTP_SUITE_AES_CM_128_HMAC_SHA1_80))
+        .cloned();
+    let remote_savp = is_savp_proto(&remote.proto);
+
+    match local_srtp {
+        SrtpMode::Disabled => {
+            if remote_savp {
+                return Err(format!(
+                    "remote SDP requires SRTP ({}) but local SRTP is disabled",
+                    remote.proto
+                ));
+            }
+            Ok((false, None))
+        }
+        SrtpMode::Optional => {
+            if let Some(crypto) = compatible {
+                Ok((true, Some(crypto)))
+            } else if remote_savp {
+                Err(format!(
+                    "remote SDP uses {} without a supported a=crypto ({SRTP_SUITE_AES_CM_128_HMAC_SHA1_80})",
+                    remote.proto
+                ))
+            } else {
+                Ok((false, None))
+            }
+        }
+        SrtpMode::Required => {
+            if let Some(crypto) = compatible {
+                Ok((true, Some(crypto)))
+            } else {
+                Err(format!(
+                    "SRTP required, but remote SDP has no supported {SRTP_SUITE_AES_CM_128_HMAC_SHA1_80} a=crypto attribute"
+                ))
+            }
+        }
+    }
+}
+
+fn negotiate_common(
+    remote: &ParsedSdp,
+    local_codecs: &[MediaCodec],
+    local_srtp: SrtpMode,
+    local_dtmf_pt: Option<u8>,
+    local_rtcp_mux: bool,
+) -> Result<NegotiatedSdp, String> {
+    if remote.audio_port == 0 {
+        return Err("remote SDP rejected audio stream (port 0)".to_string());
+    }
+
+    let mut chosen: Option<(MediaCodec, u8)> = None;
+    for &codec in local_codecs {
+        if let Some(pt) = find_codec_pt(remote, codec) {
+            chosen = Some((codec, pt));
+            break;
+        }
+    }
+    let (codec, payload_type) = chosen.ok_or_else(|| {
+        "no mutually supported audio codec in SDP (supported: PCMU, PCMA)".to_string()
+    })?;
+
+    let dtmf_payload_type = local_dtmf_pt.and_then(|_| find_dtmf_pt(remote));
+    let (srtp_active, remote_crypto) = select_srtp(remote, local_srtp)?;
+    let rtcp_mux = local_rtcp_mux && remote.rtcp_mux;
+
+    let remote_addr = remote
+        .connection
+        .as_deref()
+        .map(|ip| format_host_port(ip, remote.audio_port));
+    let remote_rtcp_addr = if rtcp_mux {
+        remote_addr.clone()
+    } else {
+        let rtcp_p = remote
+            .rtcp_port
+            .unwrap_or_else(|| remote.audio_port.saturating_add(1));
+        remote
+            .connection
+            .as_deref()
+            .map(|ip| format_host_port(ip, rtcp_p))
+    };
+
+    Ok(NegotiatedSdp {
+        remote_addr,
+        remote_rtcp_addr,
+        codec,
+        payload_type,
+        dtmf_payload_type,
+        srtp_active,
+        remote_crypto,
+        rtcp_mux,
+        direction: remote.direction.peer_perspective(),
+        ptime_ms: remote.ptime_ms,
+    })
+}
+
+pub fn negotiate_offer(
+    remote_offer: &ParsedSdp,
+    local_codecs: &[MediaCodec],
+    local_srtp: SrtpMode,
+    local_dtmf_pt: Option<u8>,
+    local_rtcp_mux: bool,
+) -> Result<NegotiatedSdp, String> {
+    negotiate_common(
+        remote_offer,
+        local_codecs,
+        local_srtp,
+        local_dtmf_pt,
+        local_rtcp_mux,
+    )
+}
+
+pub fn negotiate_answer(
+    remote_answer: &ParsedSdp,
+    offered_codecs: &[MediaCodec],
+    local_srtp: SrtpMode,
+    local_dtmf_pt: Option<u8>,
+    local_rtcp_mux: bool,
+) -> Result<NegotiatedSdp, String> {
+    negotiate_common(
+        remote_answer,
+        offered_codecs,
+        local_srtp,
+        local_dtmf_pt,
+        local_rtcp_mux,
+    )
+}
+
+pub fn build_sdp(params: &SdpBuildParams<'_>) -> String {
+    let ip_type = if params.local_ip.contains(':') {
+        "IP6"
+    } else {
+        "IP4"
+    };
+    let proto = if params.srtp_crypto.is_some() {
+        "RTP/SAVP"
+    } else {
+        "RTP/AVP"
+    };
+
+    let mut fmts = Vec::with_capacity(params.codecs.len() + 1);
+    for &(_, pt) in params.codecs {
+        fmts.push(pt.to_string());
+    }
+    if let Some(dtmf_pt) = params.dtmf_pt {
+        fmts.push(dtmf_pt.to_string());
+    }
+
+    let mut lines = vec![
+        "v=0".to_string(),
+        format!(
+            "o={} {} {} IN {} {}",
+            params.origin_user,
+            params.session_id,
+            params.session_version,
+            ip_type,
+            params.local_ip
+        ),
+        format!("s={}", params.session_name),
+        format!("c=IN {} {}", ip_type, params.local_ip),
+        "t=0 0".to_string(),
+        format!("m=audio {} {} {}", params.local_port, proto, fmts.join(" ")),
+    ];
+
+    for &(codec, pt) in params.codecs {
+        lines.push(format!(
+            "a=rtpmap:{} {}/{}",
+            pt,
+            codec.sdp_name(),
+            codec.clock_rate()
+        ));
+    }
+    if let Some(dtmf_pt) = params.dtmf_pt {
+        lines.push(format!("a=rtpmap:{dtmf_pt} telephone-event/8000"));
+        lines.push(format!("a=fmtp:{dtmf_pt} 0-16"));
+    }
+    if let Some((tag, key_b64)) = params.srtp_crypto {
+        lines.push(format!(
+            "a=crypto:{tag} {SRTP_SUITE_AES_CM_128_HMAC_SHA1_80} inline:{key_b64}"
+        ));
+    }
+    lines.push(format!("a=ptime:{}", params.ptime_ms));
+    if params.rtcp_mux {
+        lines.push("a=rtcp-mux".to_string());
+    } else {
+        lines.push(format!("a=rtcp:{}", params.rtcp_port));
+    }
+    lines.push(format!("a={}", params.direction.as_str()));
+
+    let mut out = lines.join("\r\n");
+    out.push_str("\r\n");
+    out
+}
+
+/// Deterministic RTP/RTCP port allocator for a configured inclusive port range.
+#[derive(Clone, Debug)]
+pub struct PortPoolState {
+    start: u16,
+    end: u16,
+    cursor: u16,
+    in_use: BTreeSet<u16>,
+}
+
+impl PortPoolState {
+    pub fn new(start: u16, end: u16) -> Result<Self, String> {
+        if start == 0 || start > end {
+            return Err(format!("invalid media port range {start}-{end}"));
+        }
+        Ok(Self {
+            start,
+            end,
+            cursor: start,
+            in_use: BTreeSet::new(),
+        })
+    }
+
+    pub fn in_use_count(&self) -> usize {
+        self.in_use.len()
+    }
+
+    pub fn allocate(&mut self, even_pair: bool) -> Option<(u16, Option<u16>)> {
+        let span = u32::from(self.end - self.start) + 1;
+        for offset in 0..span {
+            let candidate = self.start + ((u32::from(self.cursor - self.start) + offset) % span) as u16;
+            if even_pair {
+                if !candidate.is_multiple_of(2) || candidate >= self.end {
+                    continue;
+                }
+                let rtcp = candidate + 1;
+                if !self.in_use.contains(&candidate) && !self.in_use.contains(&rtcp) {
+                    self.in_use.insert(candidate);
+                    self.in_use.insert(rtcp);
+                    self.cursor = if rtcp < self.end {
+                        rtcp + 1
+                    } else {
+                        self.start
+                    };
+                    return Some((candidate, Some(rtcp)));
+                }
+            } else if !self.in_use.contains(&candidate) {
+                self.in_use.insert(candidate);
+                self.cursor = if candidate < self.end {
+                    candidate + 1
+                } else {
+                    self.start
+                };
+                return Some((candidate, None));
+            }
+        }
+        None
+    }
+
+    pub fn release(&mut self, rtp_port: u16, rtcp_port: Option<u16>) {
+        self.in_use.remove(&rtp_port);
+        if let Some(rtcp) = rtcp_port {
+            self.in_use.remove(&rtcp);
+        }
+    }
+}

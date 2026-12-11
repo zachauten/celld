@@ -44,6 +44,7 @@ supports, one service or API at a time:
   `sip(request, env, ctx)` handler, and Durable Object `stub.sip(request)`
 - `sip-server/` — a simple SIP UAS server that handles calls (`INVITE` -> `200 OK` -> `ACK` -> `BYE`), tested with SIPp
 - `sip-call-state/` — a stateful SIP call session and CDR server backed by Durable Objects and `celld:sip`
+- `sip-media-echo/` — a stateful SIP + RTP/SRTP media echo and DTMF barge-in Durable Object using `celld:sip` and `celld:media`
 - `sip-load-test/` — a self-contained SIPp performance benchmark suite covering 3 core call flows (Call Setup/Teardown, Registration, and B2BUA Outbound Call) across Stateless Worker and Stateful Durable Object modes
 
 Deploy an example from its directory to the same bucket the nodes use:

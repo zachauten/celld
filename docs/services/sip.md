@@ -166,3 +166,7 @@ For long-running or asynchronous operations (e.g., ringing, database lookups, or
 | --- | --- | --- |
 | `--sip-listen IP:PORT` | `CELLD_SIP_ADDR` | SIP listener address for TCP and UDP (default: `0.0.0.0:5060`) |
 | `--no-sip` | `CELLD_NO_SIP=1` | Disable SIP listener |
+
+## Real-Time Media (RTP / SRTP)
+
+For audio media streams (`ArrayBuffer` Web Streams), SDP offer/answer negotiation, SRTP, DTMF, and B2BUA fast-path bridging alongside `celld:sip`, see [Real-Time Media (`celld:media`)](media.md).

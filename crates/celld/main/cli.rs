@@ -19,6 +19,9 @@ pub(crate) struct Settings {
     pub(crate) sip_listen_configured: bool,
     pub(crate) sip_udp_listen: Vec<String>,
     pub(crate) sip_tcp_listen: Option<String>,
+    pub(crate) media_listen: Option<std::net::IpAddr>,
+    pub(crate) media_advertise: Option<std::net::IpAddr>,
+    pub(crate) media_port_range: Option<(u16, u16)>,
     pub(crate) advertise: Option<String>,
     pub(crate) unsafe_public_advertise: bool,
     /// Whether forwarded scheme and host headers can set `request.url`.
@@ -202,6 +205,9 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
         } else {
             configured_sip_tcp_listen
         },
+        media_listen: celld::env_vars::media_listen_addr()?,
+        media_advertise: celld::env_vars::media_advertise_addr()?,
+        media_port_range: celld::env_vars::media_port_range()?,
         advertise: configured_advertise,
         unsafe_public_advertise: celld::env_vars::flag("CELLD_UNSAFE_PUBLIC_ADVERTISE", false)?,
         trust_forwarded_headers: celld::env_vars::flag("CELLD_TRUST_FORWARDED_HEADERS", false)?,
@@ -290,6 +296,31 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
                 settings.sip_udp_listen.clear();
                 settings.sip_tcp_listen = None;
                 settings.sip_listen_configured = false;
+            }
+            "--media-listen" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--media-listen requires an IP address"))?;
+                let ip: std::net::IpAddr = raw
+                    .parse()
+                    .map_err(|err| anyhow::anyhow!("invalid --media-listen IP {raw:?}: {err}"))?;
+                settings.media_listen = Some(ip);
+            }
+            "--media-advertise" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--media-advertise requires an IP address"))?;
+                let ip: std::net::IpAddr = raw.parse().map_err(|err| {
+                    anyhow::anyhow!("invalid --media-advertise IP {raw:?}: {err}")
+                })?;
+                settings.media_advertise = Some(ip);
+            }
+            "--media-port-range" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--media-port-range requires START-END"))?;
+                settings.media_port_range =
+                    Some(celld::env_vars::parse_media_port_range("--media-port-range", &raw)?);
             }
             "--advertise" => {
                 settings.advertise = Some(
@@ -435,6 +466,9 @@ ENVIRONMENT:
   CELLD_SIP_UDP_ADDR              Comma-separated SIP UDP listeners; same as --sip-udp-listen
   CELLD_SIP_TCP_ADDR              SIP TCP listener override; same as --sip-tcp-listen
   CELLD_NO_SIP                    `1` disables the SIP listener; same as --no-sip
+  CELLD_MEDIA_LISTEN_ADDR         RTP/RTCP bind IP; same as --media-listen
+  CELLD_MEDIA_ADVERTISE_ADDR      Advertised SDP IP; same as --media-advertise
+  CELLD_MEDIA_PORT_RANGE          RTP port range START-END; same as --media-port-range
   CELLD_INTERNAL_ADDR             Peer and operator listener; same as --internal-listen
   CELLD_ADVERTISE                 Peer-reachable address; same as --advertise
   CELLD_UNSAFE_PUBLIC_ADVERTISE   `1` permits a literal public IP in

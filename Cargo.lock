@@ -354,6 +354,7 @@ dependencies = [
  "reqwest",
  "rsa",
  "rsip",
+ "rtp-engine",
  "rusqlite",
  "rustls",
  "rustls-webpki",
@@ -2743,6 +2744,23 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 1.0.109",
+]
+
+[[package]]
+name = "rtp-engine"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec2e96fca9e660b36479ceb16a2e6fa56a08af52b7602212dea1ea024c9da0ba"
+dependencies = [
+ "aes",
+ "base64 0.22.1",
+ "ctr",
+ "hmac",
+ "log",
+ "rand 0.10.2",
+ "sha1",
+ "thiserror 2.0.19",
+ "tokio",
 ]
 
 [[package]]
