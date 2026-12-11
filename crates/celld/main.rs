@@ -3387,6 +3387,9 @@ fn shutdown_accept_failure_test_action() -> Action {
         sip_listen_configured: false,
         sip_udp_listen: Vec::new(),
         sip_tcp_listen: None,
+        media_listen: None,
+        media_advertise: None,
+        media_port_range: None,
         dev_store: None,
     })
 }
@@ -4426,6 +4429,39 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     celld::js::set_asset_call_tx(asset_call_tx);
     let (outbound_ws_tx, mut outbound_ws_rx) = mpsc::unbounded_channel();
     celld::js::set_outbound_ws_tx(outbound_ws_tx);
+    let max_media_sessions_per_node =
+        celld::env_vars::positive_or("CELLD_MAX_MEDIA_SESSIONS_PER_NODE", 1024)?;
+    celld::media::configure(celld::media::MediaConfig {
+        listen_addr: settings
+            .media_listen
+            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+        advertise_addr: settings.media_advertise,
+        port_range: settings.media_port_range,
+        max_sessions_per_node: max_media_sessions_per_node,
+    })
+    .map_err(|err| anyhow::anyhow!("media configuration failed: {err}"))?;
+    let (media_pin_tx, mut media_pin_rx) = mpsc::unbounded_channel();
+    celld::host_channels::set_media_pin_tx(media_pin_tx);
+    {
+        let app = app.clone();
+        tokio::spawn(async move {
+            while let Some(req) = media_pin_rx.recv().await {
+                match req {
+                    celld::host_channels::MediaPinReq::Open {
+                        cell,
+                        session,
+                        reply,
+                    } => {
+                        let res = app.media_session_opened(cell, session).await;
+                        let _ = reply.send(res);
+                    }
+                    celld::host_channels::MediaPinReq::Close { cell, session } => {
+                        app.media_session_closed(cell, session);
+                    }
+                }
+            }
+        });
+    }
     // KV large values live in the fleet bucket. The cloneable handle follows
     // the R2 binding's startup pattern, so independent cells issue bucket I/O
     // independently instead of queueing behind one task. Blob I/O takes no

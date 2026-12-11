@@ -1412,12 +1412,28 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
             let v = bytes_value(tc, b);
             r.resolve(tc, v);
         }
+        Ok(asyncrt::OpOut::ArrayBuffer(b)) => {
+            let v = array_buffer_value(tc, b);
+            r.resolve(tc, v);
+        }
         Err(e) => {
             let s = v8::String::new(tc, &e).unwrap();
             let ex = v8::Exception::error(tc, s);
             r.reject(tc, ex);
         }
     }
+}
+
+/// Move `bytes` into an `ArrayBuffer` without copying.
+fn array_buffer_value<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    bytes: Vec<u8>,
+) -> v8::Local<'s, v8::Value> {
+    if bytes.is_empty() {
+        return v8::ArrayBuffer::new(scope, 0).into();
+    }
+    let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+    v8::ArrayBuffer::with_backing_store(scope, &store).into()
 }
 
 /// Move `bytes` into a `Uint8Array` without copying.
@@ -7142,6 +7158,24 @@ ops! { OP_NAMES, install_op_functions,
         "__zlib_stream_drop" => zlib::op_zlib_stream_drop,
         "__sip_send" => op_sip_send,
         "__sip_respond" => op_sip_respond,
+        "__media_create" => media::op_media_create,
+        "__media_create_offer" => media::op_media_create_offer,
+        "__media_accept_offer" => media::op_media_accept_offer,
+        "__media_apply_answer" => media::op_media_apply_answer,
+        "__media_update" => media::op_media_update,
+        "__media_parse_sdp" => media::op_media_parse_sdp,
+        "__media_read" => media::op_media_read,
+        "__media_write" => media::op_media_write,
+        "__media_clear_output" => media::op_media_clear_output,
+        "__media_set_muted" => media::op_media_set_muted,
+        "__media_set_direction" => media::op_media_set_direction,
+        "__media_send_dtmf" => media::op_media_send_dtmf,
+        "__media_stats" => media::op_media_stats,
+        "__media_next_event" => media::op_media_next_event,
+        "__media_close" => media::op_media_close,
+        "__media_bridge_create" => media::op_media_bridge_create,
+        "__media_bridge_stats" => media::op_media_bridge_stats,
+        "__media_bridge_close" => media::op_media_bridge_close,
 }
 
 #[cfg(celld_internal_tests)]
@@ -10303,6 +10337,21 @@ fn view_bytes(value: v8::Local<v8::Value>) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+fn buffer_source_bytes(value: v8::Local<v8::Value>) -> Option<Vec<u8>> {
+    if let Some(bytes) = view_bytes(value) {
+        return Some(bytes);
+    }
+    let ab = v8::Local::<v8::ArrayBuffer>::try_from(value).ok()?;
+    let len = ab.byte_length();
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    let store = ab.get_backing_store();
+    let data = store.data()?;
+    let src = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, len) };
+    Some(src.to_vec())
+}
+
 fn webcrypto_return_bytes(
     scope: &mut v8::PinScope,
     mut rv: v8::ReturnValue<v8::Value>,
@@ -10323,6 +10372,7 @@ fn webcrypto_return_bytes(
 mod container;
 mod crypto;
 mod html_rewriter;
+pub(crate) mod media;
 mod tcp;
 #[cfg(celld_internal_tests)]
 pub use tcp::test_extra_tls_root;
@@ -11324,6 +11374,8 @@ pub struct IoContext {
     tcp_sockets: Mutex<Vec<u64>>,
     /// Outbound and inbound UDP sockets this event owns.
     udp_sockets: Mutex<Vec<u64>>,
+    /// Worker-scoped RTP/SRTP media sessions this request owns.
+    media_sessions: Mutex<Vec<u64>>,
     /// Input-gate holds and pending acquisitions for this event.
     ///
     /// The event owns the cell and host id together, and retirement wakes a
@@ -11557,6 +11609,7 @@ impl IoContext {
             rewriters: Mutex::new(Vec::new()),
             tcp_sockets: Mutex::new(Vec::new()),
             udp_sockets: Mutex::new(Vec::new()),
+            media_sessions: Mutex::new(Vec::new()),
             input_gates: Mutex::new(InputGateClaims::default()),
             cross_entry_gates: CrossEntryGateClaims::default(),
             body_streams: Mutex::new(HashMap::new()),
@@ -11590,6 +11643,7 @@ impl IoContext {
             rewriters: Mutex::new(Vec::new()),
             tcp_sockets: Mutex::new(Vec::new()),
             udp_sockets: Mutex::new(Vec::new()),
+            media_sessions: Mutex::new(Vec::new()),
             input_gates: Mutex::new(InputGateClaims::default()),
             cross_entry_gates: CrossEntryGateClaims::default(),
             body_streams: Mutex::new(HashMap::new()),
@@ -11854,6 +11908,10 @@ impl IoContext {
         let udp: Vec<u64> = self.udp_sockets.lock().unwrap().drain(..).collect();
         for id in udp {
             udp::free(id);
+        }
+        let media_ids: Vec<u64> = self.media_sessions.lock().unwrap().drain(..).collect();
+        for id in media_ids {
+            crate::media::close_session(id, "request_ended");
         }
     }
 

@@ -36,6 +36,30 @@ pub struct GateReq {
 }
 pub(crate) static GATE_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<GateReq>> = OnceLock::new();
 
+/// Pin/unpin requests from Durable Object media sessions to the cell actor.
+pub enum MediaPinReq {
+    Open {
+        cell: String,
+        session: u64,
+        reply: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+    },
+    Close {
+        cell: String,
+        session: u64,
+    },
+}
+
+pub(crate) static MEDIA_PIN_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<MediaPinReq>> =
+    OnceLock::new();
+
+pub fn set_media_pin_tx(tx: tokio::sync::mpsc::UnboundedSender<MediaPinReq>) {
+    let _ = MEDIA_PIN_TX.set(tx);
+}
+
+pub fn media_pin_tx() -> Option<&'static tokio::sync::mpsc::UnboundedSender<MediaPinReq>> {
+    MEDIA_PIN_TX.get()
+}
+
 /// A facet's stream, asked for by the isolate that runs the facet: a facet
 /// is a database and a replication stream of its own
 /// (`crate::facet_streams`), which only the runtime can activate, delete, or

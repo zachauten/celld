@@ -140,6 +140,7 @@ the Cloudflare service.
 - [Dynamic Workers](services/dynamic-workers.md)
 - [Containers](services/containers.md)
 - [SIP](services/sip.md)
+- [Real-Time Media](services/media.md)
 
 ## Install
 

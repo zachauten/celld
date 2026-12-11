@@ -40,6 +40,7 @@ static_source!(BYTE_STREAMS_SOURCE, "byte_streams.js");
 static_source!(SET_IMMEDIATE_SOURCE, "set_immediate.js");
 static_source!(URL_PATTERN_SOURCE, "url_pattern.js");
 static_source!(SIP_SOURCE, "sip.js");
+static_source!(MEDIA_SOURCE, "media.js");
 
 #[cfg(all(test, celld_internal_tests))]
 static INTERNAL_MODULE_SOURCES: &[(&str, &v8::OneByteConst)] = &[
@@ -68,6 +69,7 @@ static INTERNAL_MODULE_SOURCES: &[(&str, &v8::OneByteConst)] = &[
     ("set_immediate.js", &SET_IMMEDIATE_SOURCE),
     ("url_pattern.js", &URL_PATTERN_SOURCE),
     ("sip.js", &SIP_SOURCE),
+    ("media.js", &MEDIA_SOURCE),
 ];
 
 #[cfg(all(test, celld_internal_tests))]
@@ -464,6 +466,11 @@ const LAZY_MODULES: &[LazyModule] = &[
         specs: &["celld:sip"],
         global: "__sipModule",
         source: &SIP_SOURCE,
+    },
+    LazyModule {
+        specs: &["celld:media"],
+        global: "__mediaModule",
+        source: &MEDIA_SOURCE,
     },
 ];
 

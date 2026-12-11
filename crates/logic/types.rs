@@ -14,6 +14,7 @@ pub type CellId = String;
 pub type NodeId = String;
 pub type RequestId = u64;
 pub type WebSocketId = u64;
+pub type MediaSessionId = u64;
 pub type OpId = u64;
 pub type Epoch = u64;
 
@@ -101,6 +102,8 @@ pub struct Config {
     /// nothing about how many a single cell may open. This bounds what one
     /// application can consume on its own behalf.
     pub max_outbound_websockets: usize,
+    /// Concurrent RTP/SRTP media sessions one cell may hold.
+    pub max_media_sessions: usize,
     /// What an evicted cell's ownership record should say.
     ///
     /// Releasing it lets any node take the cell next, which is what makes a
@@ -169,6 +172,7 @@ impl Default for Config {
             max_evictions: 4,
             max_releases: 4,
             max_outbound_websockets: 16,
+            max_media_sessions: 8,
             ownership_on_evict: OwnershipOnEvict::Release,
             require_node_lease: false,
             peer_protocol: 1,
@@ -462,6 +466,8 @@ pub enum Channel {
     Udp,
     /// An outbound SIP request or transaction response.
     Sip,
+    /// An open, write, DTMF send, or signaling update on a media session.
+    Media,
     /// A leased Queue batch leaving its broker for a consumer Worker.
     Queue,
     /// The promise `storage.sync()` returns to the handler. Nothing leaves
@@ -488,6 +494,7 @@ impl Channel {
             Channel::Tcp => "tcp",
             Channel::Udp => "udp",
             Channel::Sip => "sip",
+            Channel::Media => "media",
             Channel::Queue => "queue",
             Channel::Sync => "sync",
         }
@@ -739,6 +746,14 @@ pub enum Event {
     WebSocketClosed {
         cell: CellId,
         websocket: WebSocketId,
+    },
+    MediaSessionOpened {
+        cell: CellId,
+        session: MediaSessionId,
+    },
+    MediaSessionClosed {
+        cell: CellId,
+        session: MediaSessionId,
     },
     AlarmObserved {
         cell: CellId,
@@ -1150,6 +1165,7 @@ pub enum Effect {
         cell: CellId,
         requests: Vec<RequestId>,
         websockets: Vec<WebSocketId>,
+        media_sessions: Vec<MediaSessionId>,
         /// A firing alarm is a handler without a routed request id. Its exact
         /// operation identifies the shell task to cancel, so a late cancel
         /// cannot affect the next alarm firing for this cell.
@@ -1284,6 +1300,11 @@ pub enum Effect {
     CloseWebSocket {
         cell: CellId,
         websocket: WebSocketId,
+    },
+    /// Refuse or evict a media session the node cannot afford to hold.
+    CloseMediaSession {
+        cell: CellId,
+        session: MediaSessionId,
     },
     Halt {
         code: i32,

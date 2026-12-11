@@ -14,8 +14,9 @@ use std::fmt;
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static PROCESS_DOMAIN: OnceLock<ProductionDomain> = OnceLock::new();
@@ -37,6 +38,97 @@ struct VirtualTimerEntry {
 static VIRTUAL_TIMERS: Mutex<Vec<VirtualTimerEntry>> = Mutex::new(Vec::new());
 
 #[derive(Clone, Debug)]
+struct SimOwner {
+    thread: ThreadId,
+    runtime: Option<tokio::runtime::Id>,
+    depth: usize,
+}
+
+static SIM_OWNER: OnceLock<(Mutex<Option<SimOwner>>, Condvar)> = OnceLock::new();
+
+fn sim_owner_lock() -> &'static (Mutex<Option<SimOwner>>, Condvar) {
+    SIM_OWNER.get_or_init(|| (Mutex::new(None), Condvar::new()))
+}
+
+fn current_runtime_id() -> Option<tokio::runtime::Id> {
+    tokio::runtime::Handle::try_current().ok().map(|h| h.id())
+}
+
+fn in_simulation_context() -> bool {
+    let (lock, _) = sim_owner_lock();
+    let owner = match lock.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let Some(owner) = owner.as_ref() else {
+        return false;
+    };
+    let cur_thread = std::thread::current().id();
+    if owner.thread == cur_thread {
+        return true;
+    }
+    let cur_rt = current_runtime_id();
+    owner.runtime.is_some() && owner.runtime == cur_rt
+}
+
+pub struct SimClockGuard {
+    _private: (),
+}
+
+impl Drop for SimClockGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = sim_owner_lock();
+        let mut guard = match lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(owner) = guard.as_mut() {
+            owner.depth = owner.depth.saturating_sub(1);
+            if owner.depth == 0 {
+                *guard = None;
+                set_sim_mono_ms(None);
+                set_sim_wall_ms(None);
+                clear_simulation_seed();
+                cvar.notify_all();
+            }
+        }
+    }
+}
+
+pub fn enter_simulation() -> SimClockGuard {
+    let (lock, cvar) = sim_owner_lock();
+    let cur_thread = std::thread::current().id();
+    let cur_rt = current_runtime_id();
+    let mut guard = match lock.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    loop {
+        match guard.as_mut() {
+            None => {
+                *guard = Some(SimOwner {
+                    thread: cur_thread,
+                    runtime: cur_rt,
+                    depth: 1,
+                });
+                break;
+            }
+            Some(owner) if owner.thread == cur_thread && owner.runtime == cur_rt => {
+                owner.depth += 1;
+                break;
+            }
+            Some(_) => {
+                guard = match cvar.wait(guard) {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+            }
+        }
+    }
+    SimClockGuard { _private: () }
+}
+
+#[derive(Clone, Debug)]
 pub struct SpawnRecord {
     pub file: &'static str,
     pub line: u32,
@@ -46,6 +138,16 @@ static SPAWN_RECORDS: Mutex<Vec<SpawnRecord>> = Mutex::new(Vec::new());
 
 pub fn recorded_spawn_callers() -> Vec<SpawnRecord> {
     SPAWN_RECORDS.lock().unwrap().clone()
+}
+
+fn wake_all_virtual_timers() {
+    let entries: Vec<VirtualTimerEntry> = {
+        let mut timers = VIRTUAL_TIMERS.lock().unwrap();
+        std::mem::take(&mut *timers)
+    };
+    for entry in entries {
+        entry.waker.wake();
+    }
 }
 
 fn wake_due_virtual_timers(now_mono: u64) {
@@ -156,9 +258,11 @@ impl DomainToken {
     }
 
     pub(crate) fn mono_ms(&self) -> Result<u64, DomainClosed> {
-        let sim_mono = VIRTUAL_MONO_MS.load(Ordering::Relaxed);
-        if sim_mono >= 0 {
-            return Ok(sim_mono as u64);
+        if in_simulation_context() {
+            let sim_mono = VIRTUAL_MONO_MS.load(Ordering::Relaxed);
+            if sim_mono >= 0 {
+                return Ok(sim_mono as u64);
+            }
         }
         Ok(self.owner()?.started_at.elapsed().as_millis() as u64)
     }
@@ -259,8 +363,14 @@ where
     T: Send + 'static,
     F: Future<Output = T> + Send + 'static,
 {
+    let handle = if in_simulation_context() {
+        tokio::runtime::Handle::try_current()
+            .unwrap_or_else(|_| current_domain().owner.handle.clone())
+    } else {
+        current_domain().owner.handle.clone()
+    };
     TaskHandle {
-        inner: current_domain().owner.handle.spawn(future),
+        inner: handle.spawn(future),
     }
 }
 
@@ -292,9 +402,11 @@ pub fn filesystem_name_max(path: &std::path::Path) -> std::io::Result<Option<i64
 }
 
 pub fn wall_ms() -> i64 {
-    let sim_wall = VIRTUAL_WALL_MS.load(Ordering::Relaxed);
-    if sim_wall >= 0 {
-        return sim_wall;
+    if in_simulation_context() {
+        let sim_wall = VIRTUAL_WALL_MS.load(Ordering::Relaxed);
+        if sim_wall >= 0 {
+            return sim_wall;
+        }
     }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -303,17 +415,21 @@ pub fn wall_ms() -> i64 {
 }
 
 pub fn mono_ms() -> u64 {
-    let sim_mono = VIRTUAL_MONO_MS.load(Ordering::Relaxed);
-    if sim_mono >= 0 {
-        return sim_mono as u64;
+    if in_simulation_context() {
+        let sim_mono = VIRTUAL_MONO_MS.load(Ordering::Relaxed);
+        if sim_mono >= 0 {
+            return sim_mono as u64;
+        }
     }
     current_domain().owner.started_at.elapsed().as_millis() as u64
 }
 
 pub fn mono_us() -> u64 {
-    let sim_mono = VIRTUAL_MONO_MS.load(Ordering::Relaxed);
-    if sim_mono >= 0 {
-        return (sim_mono as u64) * 1000;
+    if in_simulation_context() {
+        let sim_mono = VIRTUAL_MONO_MS.load(Ordering::Relaxed);
+        if sim_mono >= 0 {
+            return (sim_mono as u64) * 1000;
+        }
     }
     current_domain().owner.started_at.elapsed().as_micros() as u64
 }
@@ -327,6 +443,8 @@ pub fn set_sim_mono_ms(ms: Option<u64>) {
     VIRTUAL_MONO_MS.store(ms.map(|m| m as i64).unwrap_or(-1), Ordering::SeqCst);
     if let Some(now) = ms {
         wake_due_virtual_timers(now);
+    } else {
+        wake_all_virtual_timers();
     }
 }
 
@@ -344,11 +462,22 @@ pub fn seed_simulation(seed: u64) {
     if let Some(streams) = RNG_STREAMS.get() {
         streams.lock().unwrap().clear();
     }
-    VIRTUAL_TIMERS.lock().unwrap().clear();
+    wake_all_virtual_timers();
+}
+
+pub fn clear_simulation_seed() {
+    SIMULATION_SEED.store(0, Ordering::Relaxed);
+    if let Some(streams) = RNG_STREAMS.get() {
+        streams.lock().unwrap().clear();
+    }
 }
 
 pub fn rng(consumer: &'static str) -> rng::Stream {
-    let seed = SIMULATION_SEED.load(Ordering::Relaxed);
+    let seed = if in_simulation_context() {
+        SIMULATION_SEED.load(Ordering::Relaxed)
+    } else {
+        0
+    };
     if seed != 0 {
         let seq = {
             let mut streams = RNG_STREAMS
@@ -445,9 +574,21 @@ pub(crate) fn runtime_services() -> Arc<HostServices> {
 pub type Sleep = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 pub fn sleep_until(deadline_ms: u64) -> Sleep {
-    let sim_mono = VIRTUAL_MONO_MS.load(Ordering::Relaxed);
-    if sim_mono >= 0 {
+    if in_simulation_context() && VIRTUAL_MONO_MS.load(Ordering::Relaxed) >= 0 {
+        let mut real_fallback: Option<Sleep> = None;
         Box::pin(poll_fn(move |cx| {
+            if let Some(real) = real_fallback.as_mut() {
+                return real.as_mut().poll(cx);
+            }
+            if !in_simulation_context() || VIRTUAL_MONO_MS.load(Ordering::Relaxed) < 0 {
+                let wait = Duration::from_millis(deadline_ms.saturating_sub(mono_ms()));
+                let mut real = Box::pin(tokio::time::sleep(wait)) as Sleep;
+                let poll = real.as_mut().poll(cx);
+                if poll.is_pending() {
+                    real_fallback = Some(real);
+                }
+                return poll;
+            }
             let now = mono_ms();
             if now >= deadline_ms {
                 Poll::Ready(())
@@ -573,6 +714,7 @@ pub fn interval_at(start_ms: u64, period: Duration) -> Interval {
 pub enum OpOut {
     Str(String),
     Bytes(Vec<u8>),
+    ArrayBuffer(Vec<u8>),
 }
 
 impl From<String> for OpOut {

@@ -75,6 +75,7 @@ pub(crate) mod local_store;
 pub mod ltx_repl;
 pub mod ltx_replication;
 pub mod machine;
+pub mod media;
 pub mod memory;
 pub mod node_log;
 pub(crate) mod operator_cell;

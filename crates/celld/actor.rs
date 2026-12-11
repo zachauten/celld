@@ -578,6 +578,15 @@ pub enum Message {
         cell: String,
         websocket: u64,
     },
+    MediaSessionOpened {
+        cell: String,
+        session: u64,
+        reply: oneshot::Sender<bool>,
+    },
+    MediaSessionClosed {
+        cell: String,
+        session: u64,
+    },
     AlarmObserved {
         cell: String,
         alarm: celld_logic::wake::AlarmSnapshot,
@@ -878,6 +887,7 @@ struct DrainPinView {
     cancellation_state: &'static str,
     regular_websocket_count: usize,
     outbound_websocket_count: usize,
+    media_session_count: usize,
 }
 
 impl DrainPinRegistry {
@@ -1001,6 +1011,7 @@ impl DrainPinRegistry {
                     cancellation_state: trace.map_or("unknown", |trace| trace.cancellation_state),
                     regular_websocket_count: pin.regular_websocket_count,
                     outbound_websocket_count: pin.outbound_websocket_count,
+                    media_session_count: pin.media_session_count,
                 }
             })
             .collect()
@@ -1746,6 +1757,29 @@ impl AppHandle {
 
     pub fn websocket_closed(&self, cell: String, websocket: u64) {
         let _ = self.tx.send(Message::WebSocketClosed { cell, websocket });
+    }
+
+    pub async fn media_session_opened(&self, cell: String, session: u64) -> anyhow::Result<()> {
+        let (reply, receive) = oneshot::channel();
+        self.tx
+            .send(Message::MediaSessionOpened {
+                cell,
+                session,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("core stopped before MediaSession opened"))?;
+        let held = receive
+            .await
+            .context("core stopped while opening MediaSession")?;
+        anyhow::ensure!(
+            held,
+            "media session refused: the cell is leaving this node, or its media/pin budget is spent"
+        );
+        Ok(())
+    }
+
+    pub fn media_session_closed(&self, cell: String, session: u64) {
+        let _ = self.tx.send(Message::MediaSessionClosed { cell, session });
     }
 
     /// Try eviction now, or join the eviction already running on this node.
@@ -2587,6 +2621,10 @@ impl Actor {
                         "CELLD_MAX_OUTBOUND_WEBSOCKETS",
                         DEFAULT_MAX_OUTBOUND_WEBSOCKETS,
                     )?,
+                    max_media_sessions: crate::env_vars::positive_or(
+                        "CELLD_MAX_MEDIA_SESSIONS_PER_CELL",
+                        8,
+                    )?,
                     ownership_on_evict: match &ownership {
                         // Releasing a cell says "any node may take this
                         // one", which is only true if some other node could
@@ -3019,6 +3057,24 @@ impl Actor {
             }
             Message::WebSocketClosed { cell, websocket } => {
                 self.drive(Event::WebSocketClosed { cell, websocket }, out);
+            }
+            Message::MediaSessionOpened {
+                cell,
+                session,
+                reply,
+            } => {
+                self.drive(
+                    Event::MediaSessionOpened {
+                        cell: cell.clone(),
+                        session,
+                    },
+                    out,
+                );
+                let held = self.state.holds_media_session(&cell, session);
+                let _ = reply.send(held);
+            }
+            Message::MediaSessionClosed { cell, session } => {
+                self.drive(Event::MediaSessionClosed { cell, session }, out);
             }
             Message::AlarmObserved {
                 cell,
@@ -3604,6 +3660,7 @@ impl Actor {
                 cell,
                 requests,
                 websockets,
+                media_sessions,
                 alarm,
                 keep_hibernatable,
             } => {
@@ -3647,6 +3704,13 @@ impl Actor {
                             websocket,
                         });
                     }
+                }
+                for session in media_sessions {
+                    crate::media::close_session(session, "cell_evicted");
+                    immediate.push_back(Event::MediaSessionClosed {
+                        cell: cell.clone(),
+                        session,
+                    });
                 }
                 // The arm gate can finish after the core's earlier alarm
                 // observation. Refresh once when the cell enters the handoff
@@ -3991,6 +4055,7 @@ impl Actor {
                     | Channel::Tcp
                     | Channel::Udp
                     | Channel::Sip
+                    | Channel::Media
                     | Channel::Queue
                     | Channel::Sync => {
                         if let Some(reply) = self.gated_responses.remove(&held) {
@@ -4038,6 +4103,12 @@ impl Actor {
                         immediate.push_back(Event::RuntimeStopped { op });
                     }
                 } else {
+                    for session in crate::media::close_scope(&cell, "cell_evicted") {
+                        immediate.push_back(Event::MediaSessionClosed {
+                            cell: cell.clone(),
+                            session,
+                        });
+                    }
                     let evicting = matches!(cause, StopCause::Evict { .. });
                     if matches!(cause, StopCause::Fence) {
                         // A fenced cell's wake entry belongs to whoever takes the
@@ -4218,6 +4289,10 @@ impl Actor {
                 );
                 crate::js::ws_unregister(websocket);
                 immediate.push_back(Event::WebSocketClosed { cell, websocket });
+            }
+            Effect::CloseMediaSession { cell, session } => {
+                crate::media::close_session(session, "cell_evicted");
+                immediate.push_back(Event::MediaSessionClosed { cell, session });
             }
             Effect::Halt { code, reason } => {
                 // Say why before going. Self-fencing is the most drastic thing

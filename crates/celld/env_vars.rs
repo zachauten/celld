@@ -252,6 +252,8 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_LTX_DURABILITY_TIMEOUT_SECS",
         "CELLD_MAX_CELL_REQUESTS",
         "CELLD_MAX_ASSET_FILE_BYTES",
+        "CELLD_MAX_MEDIA_SESSIONS_PER_CELL",
+        "CELLD_MAX_MEDIA_SESSIONS_PER_NODE",
         "CELLD_MAX_OUTBOUND_WEBSOCKETS",
         "CELLD_MAX_REQUEST_BODY_BYTES",
         "CELLD_MAX_REQUESTS",
@@ -317,7 +319,48 @@ pub fn validate() -> anyhow::Result<()> {
     if let Some(node) = value("CELLD_NODE")? {
         crate::machine::validate_node_name(&node).map_err(|error| anyhow!("CELLD_NODE {error}"))?;
     }
+    media_port_range()?;
+    media_listen_addr()?;
+    media_advertise_addr()?;
     Ok(())
+}
+
+/// Parse `CELLD_MEDIA_PORT_RANGE` as `"START-END"` where `1024 <= start <= end <= 65535`.
+pub fn media_port_range() -> anyhow::Result<Option<(u16, u16)>> {
+    let Some(raw) = value("CELLD_MEDIA_PORT_RANGE")? else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("CELLD_MEDIA_PORT_RANGE cannot be empty; expected START-END");
+    }
+    parse_media_port_range("CELLD_MEDIA_PORT_RANGE", trimmed).map(Some)
+}
+
+pub fn parse_media_port_range(name: &str, raw: &str) -> anyhow::Result<(u16, u16)> {
+    let Some((start_s, end_s)) = raw.trim().split_once('-') else {
+        bail!("{name} must be formatted as START-END, not {raw:?}");
+    };
+    let start: u16 = start_s
+        .trim()
+        .parse()
+        .map_err(|e| anyhow!("{name} start port invalid in {raw:?}: {e}"))?;
+    let end: u16 = end_s
+        .trim()
+        .parse()
+        .map_err(|e| anyhow!("{name} end port invalid in {raw:?}: {e}"))?;
+    if start < 1024 || start > end {
+        bail!("{name} requires 1024 <= start <= end <= 65535, got {start}-{end}");
+    }
+    Ok((start, end))
+}
+
+pub fn media_listen_addr() -> anyhow::Result<Option<std::net::IpAddr>> {
+    optional::<std::net::IpAddr>("CELLD_MEDIA_LISTEN_ADDR")
+}
+
+pub fn media_advertise_addr() -> anyhow::Result<Option<std::net::IpAddr>> {
+    optional::<std::net::IpAddr>("CELLD_MEDIA_ADVERTISE_ADDR")
 }
 
 /// Resolve all shutdown timing from the operator's complete process bound.

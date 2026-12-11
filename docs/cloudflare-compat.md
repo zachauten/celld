@@ -34,6 +34,7 @@ An unsupported feature that does not cause an error is a defect.
 | Email Workers | **No** |
 | [Python Workers](services/workers.md#python-workers) | **Partial** — `fetch` handlers on the Pyodide 0.28 runtime line |
 | [SIP](services/sip.md) | **celld extension** |
+| [Real-Time Media](services/media.md) | **celld extension** |
 
 ## Runtime APIs
 
@@ -57,6 +58,7 @@ An unsupported feature that does not cause an error is a defect.
 | HTMLRewriter | **Yes** |
 | [TCP and UDP sockets](#tcp-and-udp-sockets) | **Yes** |
 | [SIP](#sip) | **celld extension** |
+| [Real-Time Media](#real-time-media) | **celld extension** |
 | EventSource | **Yes** |
 | MessageChannel | **Yes** |
 | BroadcastChannel | **No** |
@@ -219,6 +221,23 @@ the `celld:sip` module:
   timers and retransmissions over UDP, resolving to the final `SipResponse`.
 - Deferred responses: `request.respond(response)` or `request.reply(status, reason, headers, body)`
   allows sending a SIP response asynchronously after the `sip` handler promise settles.
+
+### Real-Time Media
+
+celld provides built-in, 100% pure-Rust real-time audio media (RTP/SRTP) for
+Workers and Durable Objects via `celld:media` (see
+[Real-Time Media](services/media.md)):
+
+- `import { createMediaSession, bridge, parseSdp, MediaSession, MediaBridge } from "celld:media"`
+- Exposes `session.readable` (`ReadableStream<ArrayBuffer>`, frame-exact) and
+  `session.writable` (`WritableStream<ArrayBuffer | ArrayBufferView>`).
+- Supports G.711 PCMU/PCMA, transparent Rust PCM resampling (`8000`–`96000` Hz),
+  SDES SRTP (`AES_CM_128_HMAC_SHA1_80`), RFC 4733 DTMF TX/RX, `clearOutput()`
+  barge-in, built-in SDP offer/answer negotiation, and zero-JS fast-path
+  `bridge(a, b)` (`passthrough` and `transcode`).
+- Durable Object sessions persist across requests (`INVITE` → `ACK` → `BYE`)
+  and pin the cell from idle eviction while open; stateless Worker sessions
+  are scoped to the request `IoContext`.
 
 ### BroadcastChannel
 

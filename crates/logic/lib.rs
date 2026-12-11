@@ -23,6 +23,7 @@ pub mod isolate;
 pub mod kv;
 pub mod log_evict;
 pub mod log_tier;
+pub mod media;
 mod output_gate;
 pub mod peer;
 pub mod pressure;
@@ -421,6 +422,7 @@ pub struct DrainPin {
     pub output_gate_count: usize,
     pub regular_websocket_count: usize,
     pub outbound_websocket_count: usize,
+    pub media_session_count: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -443,6 +445,7 @@ struct Cell {
     quiescing: bool,
     requests: BTreeSet<RequestId>,
     websockets: BTreeMap<WebSocketId, WebSocketKind>,
+    media_sessions: BTreeSet<MediaSessionId>,
     waiting_for: Option<Activation>,
     waiting_activation: Option<ColdStart>,
     /// The in-flight release of this cell's ownership record, if any.
@@ -615,6 +618,7 @@ impl Default for Cell {
             quiescing: false,
             requests: BTreeSet::new(),
             websockets: BTreeMap::new(),
+            media_sessions: BTreeSet::new(),
             waiting_for: None,
             waiting_activation: None,
             releasing: None,
@@ -1062,6 +1066,19 @@ impl State {
             .is_some_and(|cell| cell.websockets.contains_key(&websocket))
     }
 
+    /// Does this cell still hold that media session?
+    pub fn holds_media_session(&self, id: &str, session: MediaSessionId) -> bool {
+        self.cells
+            .get(id)
+            .is_some_and(|cell| cell.media_sessions.contains(&session))
+    }
+
+    pub fn media_session_count(&self, id: &str) -> usize {
+        self.cells
+            .get(id)
+            .map_or(0, |cell| cell.media_sessions.len())
+    }
+
     pub fn occupied(&self) -> usize {
         self.occupied
     }
@@ -1137,6 +1154,7 @@ impl State {
                 .values()
                 .filter(|kind| matches!(kind, WebSocketKind::Outbound))
                 .count();
+            let media_session_count = state.media_sessions.len();
             if active.is_empty() {
                 pins.push(DrainPin {
                     cell: cell.clone(),
@@ -1145,6 +1163,7 @@ impl State {
                     output_gate_count: 0,
                     regular_websocket_count,
                     outbound_websocket_count,
+                    media_session_count,
                 });
                 continue;
             }
@@ -1164,6 +1183,7 @@ impl State {
                         .count(),
                     regular_websocket_count,
                     outbound_websocket_count,
+                    media_session_count,
                 });
             }
         }
@@ -1756,10 +1776,11 @@ impl State {
             {
                 return Err(format!("cell {id:?} is firing an alarm while not resident"));
             }
-            if cell
+            if (cell
                 .websockets
                 .values()
                 .any(|kind| matches!(kind, WebSocketKind::Regular | WebSocketKind::Outbound))
+                || !cell.media_sessions.is_empty())
                 && !matches!(
                     cell.phase,
                     Phase::Resident { .. } | Phase::EnsuringDurability { .. }
@@ -1817,6 +1838,7 @@ impl State {
                 cell.websockets
                     .values()
                     .any(|kind| matches!(kind, WebSocketKind::Regular | WebSocketKind::Outbound))
+                    || !cell.media_sessions.is_empty()
             })
     }
 
@@ -5180,6 +5202,7 @@ impl State {
                 cell.alarm = None;
                 cell.alarm_wake = false;
                 cell.websockets.clear();
+                cell.media_sessions.clear();
                 self.finish_requests(
                     &id,
                     &mut cell,
@@ -5344,6 +5367,7 @@ impl State {
                 .websockets
                 .values()
                 .any(|kind| matches!(kind, WebSocketKind::Regular | WebSocketKind::Outbound))
+            && cell.media_sessions.is_empty()
             && !matches!(cell.alarm, Some(AlarmState::Firing { .. }))
             && !self.barriers.values().any(|barrier| barrier.cell == id)
     }
@@ -5432,10 +5456,12 @@ impl State {
                     .filter(|(_, kind)| !matches!(kind, WebSocketKind::Hibernatable))
                     .map(|(websocket, _)| *websocket)
                     .collect();
+                let media_sessions = cell.media_sessions.iter().copied().collect();
                 effects.push(Effect::CancelCellActivity {
                     cell: id,
                     requests,
                     websockets,
+                    media_sessions,
                     alarm,
                     keep_hibernatable: true,
                 });
@@ -5812,11 +5838,13 @@ impl State {
             cell.quiescing = true;
             self.quiescing_cells.insert(id.clone());
             let websockets = cell.websockets.keys().copied().collect();
+            let media_sessions = cell.media_sessions.iter().copied().collect();
             self.cancel_cell_outputs(&id, effects);
             effects.push(Effect::CancelCellActivity {
                 cell: id.clone(),
                 requests,
                 websockets,
+                media_sessions,
                 alarm,
                 keep_hibernatable: false,
             });
@@ -5862,12 +5890,14 @@ impl State {
         // close the process exit tears them down as an abnormal
         // 1006, while a resident cell's clients get the clean 1012
         // above.
-        if !cell.websockets.is_empty() {
+        if !cell.websockets.is_empty() || !cell.media_sessions.is_empty() {
             let websockets = cell.websockets.keys().copied().collect();
+            let media_sessions = cell.media_sessions.iter().copied().collect();
             effects.push(Effect::CancelCellActivity {
                 cell: id.to_string(),
                 requests: Vec::new(),
                 websockets,
+                media_sessions,
                 alarm: None,
                 keep_hibernatable: false,
             });
@@ -6561,6 +6591,7 @@ impl State {
                 cell.websockets
                     .values()
                     .any(|kind| *kind == WebSocketKind::Outbound)
+                    || !cell.media_sessions.is_empty()
             })
             .count()
     }
@@ -6599,6 +6630,7 @@ impl State {
             cell.websockets
                 .values()
                 .any(|kind| *kind == WebSocketKind::Outbound)
+                || !cell.media_sessions.is_empty()
         });
         let cell_outbound = self.cells.get(id).map_or(0, |cell| {
             cell.websockets
@@ -6629,6 +6661,69 @@ impl State {
     fn websocket_closed(&mut self, id: &str, websocket: WebSocketId, effects: &mut Vec<Effect>) {
         if let Some(cell) = self.cells.get_mut(id) {
             cell.websockets.remove(&websocket);
+        }
+        self.shed_one(effects);
+    }
+
+    fn media_session_opened(
+        &mut self,
+        id: &str,
+        session: MediaSessionId,
+        effects: &mut Vec<Effect>,
+    ) {
+        if self.fenced {
+            return;
+        }
+        let leaving = self.cells.get(id).is_some_and(|cell| cell.quiescing);
+        let resident = self.cells.get(id).is_some_and(|cell| {
+            matches!(
+                cell.phase,
+                Phase::Resident { .. } | Phase::EnsuringDurability { .. }
+            )
+        });
+        if leaving || !resident {
+            effects.push(Effect::CloseMediaSession {
+                cell: id.to_string(),
+                session,
+            });
+            return;
+        }
+        let already_pinned = self.cells.get(id).is_some_and(|cell| {
+            cell.websockets
+                .values()
+                .any(|kind| *kind == WebSocketKind::Outbound)
+                || !cell.media_sessions.is_empty()
+        });
+        let cell_media = self
+            .cells
+            .get(id)
+            .map_or(0, |cell| cell.media_sessions.len());
+        if cell_media >= self.config.max_media_sessions
+            || (!already_pinned
+                && !pressure::may_pin_outbound(
+                    self.outbound_pinned(),
+                    Some(self.config.max_resident),
+                ))
+        {
+            effects.push(Effect::CloseMediaSession {
+                cell: id.to_string(),
+                session,
+            });
+            return;
+        }
+        if let Some(cell) = self.cells.get_mut(id) {
+            cell.media_sessions.insert(session);
+        }
+    }
+
+    fn media_session_closed(
+        &mut self,
+        id: &str,
+        session: MediaSessionId,
+        effects: &mut Vec<Effect>,
+    ) {
+        if let Some(cell) = self.cells.get_mut(id) {
+            cell.media_sessions.remove(&session);
         }
         self.shed_one(effects);
     }
@@ -6754,6 +6849,7 @@ impl State {
             cell.alarm = None;
             cell.alarm_wake = false;
             cell.websockets.clear();
+            cell.media_sessions.clear();
             self.cells.insert(id, cell);
         }
     }
@@ -6935,6 +7031,12 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         } => state.websocket_opened(&cell, websocket, kind, &mut effects),
         Event::WebSocketClosed { cell, websocket } => {
             state.websocket_closed(&cell, websocket, &mut effects)
+        }
+        Event::MediaSessionOpened { cell, session } => {
+            state.media_session_opened(&cell, session, &mut effects)
+        }
+        Event::MediaSessionClosed { cell, session } => {
+            state.media_session_closed(&cell, session, &mut effects)
         }
         Event::AlarmObserved {
             cell,
