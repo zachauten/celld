@@ -1,0 +1,23 @@
+{
+  "name": "sip-call-forward",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "vars": {
+    "FORWARD_TARGET": "127.0.0.1:5060",
+    "FORWARD_TRANSPORT": "",
+    "FORWARD_USER": "",
+    "FORWARD_PASSWORD": ""
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "CALL_FORWARDER", "class_name": "CallForwarder" },
+      { "name": "CALL_LOG", "class_name": "CallLog" }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["CallForwarder", "CallLog"]
+    }
+  ]
+}
