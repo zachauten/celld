@@ -1,0 +1,15 @@
+{
+  "name": "sip-gemini-live",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "vars": {
+    "GEMINI_MODEL": "gemini-2.5-flash-native-audio-preview-12-2025",
+    "GEMINI_VOICE": "Aoede",
+    "GEMINI_SYSTEM_INSTRUCTION": "You are a helpful, concise voice assistant answering a phone call. Keep replies short and conversational.",
+    "GEMINI_GREETING": "Greet the caller briefly and ask how you can help."
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "CALLS", "class_name": "GeminiVoiceCall" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["GeminiVoiceCall"] }]
+}

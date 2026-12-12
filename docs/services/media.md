@@ -8,7 +8,7 @@ Media streams are exposed directly as standard Web Streams over `ArrayBuffer`:
 
 ## Example
 
-See [sip-media-echo](../../examples/sip-media-echo) for a complete SIP + Durable Object media echo and DTMF barge-in server.
+See [sip-media-echo](../../examples/sip-media-echo) for a complete SIP + Durable Object media echo and DTMF barge-in server, or [sip-gemini-live](../../examples/sip-gemini-live) for a bidirectional SIP voice agent streaming audio to and from the Gemini Live API over `WebSocket`.
 
 ```js
 import { DurableObject } from "cloudflare:workers";
