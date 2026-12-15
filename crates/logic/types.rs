@@ -1312,6 +1312,25 @@ pub enum Effect {
     },
 }
 
+/// Core-published fast-path eligibility entry for an active resident cell whose
+/// read-only outputs need no durability barrier on this node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadOnlyGateCell {
+    pub epoch: Epoch,
+    pub proven_position: Option<u64>,
+}
+
+/// Incremental update to the shell's read-only output-gate snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadOnlyGateDelta {
+    Upsert {
+        cell: CellId,
+        entry: ReadOnlyGateCell,
+    },
+    Remove(CellId),
+    Clear,
+}
+
 /// One database encoded by the local cell path.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LocalCell {

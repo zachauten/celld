@@ -4407,6 +4407,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     celld::js::set_do_call_tx(do_call_tx);
     let (gate_tx, mut gate_rx) = mpsc::unbounded_channel();
     celld::js::set_gate_tx(gate_tx);
+    celld::host_channels::set_readonly_gate_snapshot(actor.readonly_gate_snapshot());
     let (facet_tx, mut facet_rx) = mpsc::unbounded_channel();
     celld::js::set_facet_tx(facet_tx);
     {
@@ -4452,8 +4453,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                         session,
                         reply,
                     } => {
-                        let res = app.media_session_opened(cell, session).await;
-                        let _ = reply.send(res);
+                        app.send_media_session_opened(cell, session, reply);
                     }
                     celld::host_channels::MediaPinReq::Close { cell, session } => {
                         app.media_session_closed(cell, session);

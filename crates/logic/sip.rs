@@ -480,7 +480,11 @@ pub enum ServerTxResponseOutcome {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServerTxEffect {
-    SendResponse { target: ResponseTarget, response: Vec<u8> },
+    SendResponse {
+        tx_id: u64,
+        target: ResponseTarget,
+        response: Vec<u8>,
+    },
     SendAuto100Trying { tx_id: u64, target: ResponseTarget },
     SendTimeoutResponse { tx_id: u64, target: ResponseTarget },
     Terminated { tx_id: u64 },
@@ -574,6 +578,7 @@ impl ServerTransactions {
                     }
                     ServerTxState::Accepted => {
                         // 2xx response ACK: RFC 6026 Accepted state absorbs retransmits
+                        tx.next_timer_g_ms = None;
                         return ServerTxRequestOutcome::AckToCore;
                     }
                     _ => return ServerTxRequestOutcome::AckAbsorbed,
@@ -676,7 +681,10 @@ impl ServerTransactions {
             return ServerTxResponseOutcome::Drop;
         };
 
-        if tx.state == ServerTxState::Terminated {
+        if matches!(
+            tx.state,
+            ServerTxState::Completed | ServerTxState::Accepted | ServerTxState::Terminated
+        ) {
             return ServerTxResponseOutcome::Drop;
         }
 
@@ -690,10 +698,17 @@ impl ServerTransactions {
                     tx.state = ServerTxState::Proceeding;
                     tx.auto_100_deadline_ms = None;
                 } else if (200..300).contains(&status_code) {
-                    // RFC 6026: 2xx transitions to Accepted state to absorb retransmits
+                    // RFC 6026 + RFC 3261 §13.3.1.4: Accepted absorbs INVITE retransmits
+                    // for Timer L, while unreliable transports (UDP) keep Timer G
+                    // retransmitting the 2xx response until ACK arrives.
                     tx.state = ServerTxState::Accepted;
                     tx.auto_100_deadline_ms = None;
-                    tx.next_timer_g_ms = None;
+                    if tx.transport.is_reliable() {
+                        tx.next_timer_g_ms = None;
+                    } else {
+                        tx.timer_g_interval_ms = DEFAULT_T1_MS;
+                        tx.next_timer_g_ms = Some(now_ms + DEFAULT_T1_MS);
+                    }
                     tx.timer_deadline_ms = now_ms + DEFAULT_TIMER_L_MS;
                 } else {
                     // 3xx - 6xx final response
@@ -729,6 +744,20 @@ impl ServerTransactions {
         }
     }
 
+    /// Stop Timer G retransmissions for an accepted 2xx INVITE transaction
+    /// once its end-to-end ACK has arrived. Keeps `Accepted` state until Timer L
+    /// expires so late retransmitted INVITEs still replay the cached response.
+    pub fn stop_retransmit(&mut self, tx_id: u64) {
+        let Some(key) = self.by_id.get(&tx_id) else {
+            return;
+        };
+        if let Some(tx) = self.table.get_mut(key) {
+            if tx.state == ServerTxState::Accepted {
+                tx.next_timer_g_ms = None;
+            }
+        }
+    }
+
     /// Advance time, running retransmissions, auto-100 Trying, and timeouts.
     pub fn on_tick(&mut self, now_ms: u64) -> Vec<ServerTxEffect> {
         let mut effects = Vec::new();
@@ -746,9 +775,10 @@ impl ServerTransactions {
                 }
             }
 
-            // Timer G retransmission for Completed non-2xx INVITE on UDP
+            // Timer G retransmission for Completed (non-2xx) or Accepted (2xx pre-ACK)
+            // INVITE on unreliable transports.
             if tx.kind == ServerTxKind::Invite
-                && tx.state == ServerTxState::Completed
+                && matches!(tx.state, ServerTxState::Completed | ServerTxState::Accepted)
                 && !tx.transport.is_reliable()
                 && now_ms < tx.timer_deadline_ms
             {
@@ -756,6 +786,7 @@ impl ServerTransactions {
                     if now_ms >= next_g {
                         if let Some((_, resp_bytes)) = &tx.last_response {
                             effects.push(ServerTxEffect::SendResponse {
+                                tx_id: tx.id,
                                 target: tx.target.clone(),
                                 response: resp_bytes.clone(),
                             });

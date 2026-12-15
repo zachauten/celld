@@ -1761,13 +1761,7 @@ impl AppHandle {
 
     pub async fn media_session_opened(&self, cell: String, session: u64) -> anyhow::Result<()> {
         let (reply, receive) = oneshot::channel();
-        self.tx
-            .send(Message::MediaSessionOpened {
-                cell,
-                session,
-                reply,
-            })
-            .map_err(|_| anyhow::anyhow!("core stopped before MediaSession opened"))?;
+        self.send_media_session_opened(cell, session, reply);
         let held = receive
             .await
             .context("core stopped while opening MediaSession")?;
@@ -1776,6 +1770,19 @@ impl AppHandle {
             "media session refused: the cell is leaving this node, or its media/pin budget is spent"
         );
         Ok(())
+    }
+
+    pub fn send_media_session_opened(
+        &self,
+        cell: String,
+        session: u64,
+        reply: oneshot::Sender<bool>,
+    ) {
+        let _ = self.tx.send(Message::MediaSessionOpened {
+            cell,
+            session,
+            reply,
+        });
     }
 
     pub fn media_session_closed(&self, cell: String, session: u64) {
@@ -2089,6 +2096,7 @@ pub struct Actor {
     timer_slots: TimerSlots<()>,
     started: bool,
     preserving: bool,
+    readonly_gate_snapshot: Arc<crate::host_channels::ReadOnlyGateSnapshot>,
 }
 
 /// One handoff pipeline step whose dispatch-to-completion time is measured.
@@ -2668,7 +2676,12 @@ impl Actor {
             timer_slots: TimerSlots::default(),
             started: false,
             preserving: false,
+            readonly_gate_snapshot: Arc::new(crate::host_channels::ReadOnlyGateSnapshot::new()),
         })
+    }
+
+    pub fn readonly_gate_snapshot(&self) -> Arc<crate::host_channels::ReadOnlyGateSnapshot> {
+        Arc::clone(&self.readonly_gate_snapshot)
     }
 
     /// Stores a host sample for `/state` and the node lease.
@@ -3289,6 +3302,11 @@ impl Actor {
                 self.eviction_abandons.remove(op);
             }
             let effects = apply_core_event(&mut self.state, event);
+            let readonly_deltas = self.state.take_readonly_gate_deltas();
+            self.readonly_gate_snapshot.apply(
+                readonly_deltas,
+                self.state.readonly_gate_valid_until_mono_ms(),
+            );
             for effect in effects {
                 self.execute(effect, &mut events, out);
             }

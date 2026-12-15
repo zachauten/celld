@@ -906,6 +906,9 @@ fn egress_gate_request(context: &IoContext, channel: celld_logic::Channel) -> Eg
         None if GATE_TX.get().is_none() => EgressGate::NoCell,
         None => {
             let observed = storage::observed_position(&cell, sample);
+            if crate::host_channels::try_admit_readonly_gate(&cell, epoch, observed) {
+                return EgressGate::NoCell;
+            }
             EgressGate::ReadOnly(cell, channel, observed, epoch)
         }
     }
@@ -984,6 +987,9 @@ async fn egress_gate_verdict(gate: EgressGate) -> std::result::Result<(), GateRe
             (cell, channel, Some(position), None, epoch)
         }
         EgressGate::ReadOnly(cell, channel, observed, epoch) => {
+            if crate::host_channels::try_admit_readonly_gate(&cell, epoch, observed) {
+                return Ok(());
+            }
             (cell, channel, None, observed, epoch)
         }
     };

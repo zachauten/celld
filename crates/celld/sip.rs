@@ -827,6 +827,8 @@ pub async fn start_sip_server_multi(
     // 4. Main transaction host actor task
     let mut server_txs = ServerTransactions::new(65_536, 32_000);
     let mut server_reqs: HashMap<u64, SipRequestWire> = HashMap::new();
+    let mut accepted_invite_by_dialog: HashMap<(String, u32), u64> = HashMap::new();
+    let mut accepted_dialog_by_tx: HashMap<u64, (String, u32)> = HashMap::new();
     let mut tx_udp_sock: HashMap<u64, usize> = HashMap::new();
     let mut peer_udp_sock: HashMap<SocketAddr, usize> = HashMap::new();
     let mut client_txs = ClientTransactions::new(65_536);
@@ -902,6 +904,8 @@ pub async fn start_sip_server_multi(
                                 now_ms,
                                 &mut server_txs,
                                 &mut server_reqs,
+                                &mut accepted_invite_by_dialog,
+                                &mut accepted_dialog_by_tx,
                                 &cmd_tx_loop,
                                 &udp_sock,
                                 cancel_invite_udp.as_ref().unwrap_or(&udp_sock),
@@ -990,6 +994,8 @@ pub async fn start_sip_server_multi(
                             now_ms,
                             &mut server_txs,
                             &mut server_reqs,
+                            &mut accepted_invite_by_dialog,
+                            &mut accepted_dialog_by_tx,
                             &cmd_tx_loop,
                             &fallback_udp,
                             &fallback_udp,
@@ -1043,10 +1049,23 @@ pub async fn start_sip_server_multi(
                             continue;
                         }
                     };
-                    let outcome =
-                        server_txs.on_response(tx_id, response.status, resp_bytes, now_ms);
+                    let status = response.status;
+                    let outcome = server_txs.on_response(tx_id, status, resp_bytes, now_ms);
                     match outcome {
                         ServerTxResponseOutcome::Send { target, response } => {
+                            if (200..300).contains(&status) {
+                                if let Some(inv_req) = server_reqs.get(&tx_id) {
+                                    if inv_req.method.eq_ignore_ascii_case("INVITE") {
+                                        if let Some(dialog_key) =
+                                            extract_wire_call_id_and_cseq_num(&inv_req.headers)
+                                        {
+                                            accepted_invite_by_dialog
+                                                .insert(dialog_key.clone(), tx_id);
+                                            accepted_dialog_by_tx.insert(tx_id, dialog_key);
+                                        }
+                                    }
+                                }
+                            }
                             let udp = resolve_tx_udp_socket(
                                 &udp_pool,
                                 Some(tx_id),
@@ -1174,29 +1193,37 @@ pub async fn start_sip_server_multi(
                     let s_effects = server_txs.on_tick(now_ms);
                     for effect in s_effects {
                         match effect {
-                            ServerTxEffect::SendAuto100Trying { tx_id, target } => {
+                            ServerTxEffect::SendAuto100Trying { tx_id, target: _ } => {
                                 if let Some(req) = server_reqs.get(&tx_id) {
                                     let trying = build_wire_synthetic_response(req, 100, false, &[]);
-                                    let udp = resolve_tx_udp_socket(
-                                        &udp_pool,
-                                        Some(tx_id),
-                                        &target,
-                                        &tx_udp_sock,
-                                        &peer_udp_sock,
-                                    );
-                                    spawn_send_response_target(
-                                        target,
-                                        trying,
-                                        udp,
-                                        tcp_writers.clone(),
-                                    );
+                                    if let ServerTxResponseOutcome::Send { target, response } =
+                                        server_txs.on_response(tx_id, 100, trying, now_ms)
+                                    {
+                                        let udp = resolve_tx_udp_socket(
+                                            &udp_pool,
+                                            Some(tx_id),
+                                            &target,
+                                            &tx_udp_sock,
+                                            &peer_udp_sock,
+                                        );
+                                        spawn_send_response_target(
+                                            target,
+                                            response,
+                                            udp,
+                                            tcp_writers.clone(),
+                                        );
+                                    }
                                 }
                             }
-                            ServerTxEffect::SendResponse { target, response } => {
+                            ServerTxEffect::SendResponse {
+                                tx_id,
+                                target,
+                                response,
+                            } => {
                                 if !response.is_empty() {
                                     let udp = resolve_tx_udp_socket(
                                         &udp_pool,
-                                        None,
+                                        Some(tx_id),
                                         &target,
                                         &tx_udp_sock,
                                         &peer_udp_sock,
@@ -1233,6 +1260,11 @@ pub async fn start_sip_server_multi(
                             ServerTxEffect::Terminated { tx_id } => {
                                 server_reqs.remove(&tx_id);
                                 tx_udp_sock.remove(&tx_id);
+                                if let Some(dialog_key) = accepted_dialog_by_tx.remove(&tx_id) {
+                                    if accepted_invite_by_dialog.get(&dialog_key) == Some(&tx_id) {
+                                        accepted_invite_by_dialog.remove(&dialog_key);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1373,6 +1405,8 @@ fn handle_server_request_outcome(
     now_ms: u64,
     server_txs: &mut ServerTransactions,
     server_reqs: &mut HashMap<u64, SipRequestWire>,
+    accepted_invite_by_dialog: &mut HashMap<(String, u32), u64>,
+    accepted_dialog_by_tx: &mut HashMap<u64, (String, u32)>,
     cmd_tx: &mpsc::UnboundedSender<SipCommand>,
     udp: &Arc<UdpSocket>,
     cancel_invite_udp: &Arc<UdpSocket>,
@@ -1380,11 +1414,30 @@ fn handle_server_request_outcome(
     runtime_provider: &Arc<dyn Fn() -> Option<crate::runtime::StatelessRuntime> + Send + Sync>,
 ) {
     match outcome {
-        ServerTxRequestOutcome::New { tx_id, .. } => {
+        ServerTxRequestOutcome::New { tx_id, kind } => {
             server_reqs.insert(tx_id, req.clone());
             let Some(runtime) = runtime_provider() else {
                 return;
             };
+            if kind == celld_logic::sip::ServerTxKind::Invite {
+                // RFC 3261 §17.2.1: emit 100 Trying immediately on INVITE and cache it in the
+                // server transaction so retransmissions in Proceeding replay 100 Trying instead of
+                // triggering spurious upstream timeouts.
+                let trying = build_wire_synthetic_response(req, 100, false, &[]);
+                if let ServerTxResponseOutcome::Send {
+                    target: trying_target,
+                    response,
+                } = server_txs.on_response(tx_id, 100, trying, now_ms)
+                {
+                    spawn_send_response_target(
+                        trying_target,
+                        response,
+                        udp.clone(),
+                        writers.clone(),
+                    );
+                }
+            }
+            let req_fallback = req.clone();
             let mut req_wire = req.clone();
             req_wire.tx_id = tx_id;
             let peer_wire = SipPeerWire {
@@ -1395,13 +1448,37 @@ fn handle_server_request_outcome(
 
             let cmd_tx_reply = cmd_tx.clone();
             crate::asyncrt::spawn(async move {
-                if let Ok(Some(resp_wire)) = runtime.sip(None, req_wire, peer_wire).await {
-                    let (reply_tx, _reply_rx) = oneshot::channel();
-                    let _ = cmd_tx_reply.send(SipCommand::Respond {
-                        tx_id,
-                        response: resp_wire,
-                        reply: reply_tx,
-                    });
+                match runtime.sip(None, req_wire, peer_wire).await {
+                    Ok(Some(resp_wire)) => {
+                        let (reply_tx, _reply_rx) = oneshot::channel();
+                        let _ = cmd_tx_reply.send(SipCommand::Respond {
+                            tx_id,
+                            response: resp_wire,
+                            reply: reply_tx,
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            tx_id,
+                            method = %req_fallback.method,
+                            %err,
+                            "SIP handler dispatch failed; returning 500"
+                        );
+                        let resp_500 = build_wire_synthetic_response_wire(
+                            &req_fallback,
+                            500,
+                            "Server Internal Error",
+                            true,
+                            &[],
+                        );
+                        let (reply_tx, _reply_rx) = oneshot::channel();
+                        let _ = cmd_tx_reply.send(SipCommand::Respond {
+                            tx_id,
+                            response: resp_500,
+                            reply: reply_tx,
+                        });
+                    }
                 }
             })
             .detach();
@@ -1411,6 +1488,14 @@ fn handle_server_request_outcome(
         }
         ServerTxRequestOutcome::AckAbsorbed => {}
         ServerTxRequestOutcome::AckToCore => {
+            if req.method.eq_ignore_ascii_case("ACK") {
+                if let Some(dialog_key) = extract_wire_call_id_and_cseq_num(&req.headers) {
+                    if let Some(invite_tx_id) = accepted_invite_by_dialog.remove(&dialog_key) {
+                        accepted_dialog_by_tx.remove(&invite_tx_id);
+                        server_txs.stop_retransmit(invite_tx_id);
+                    }
+                }
+            }
             if let Some(runtime) = runtime_provider() {
                 let mut req_wire = req.clone();
                 req_wire.tx_id = 0;
@@ -1467,12 +1552,13 @@ fn build_synthetic_response(
     build_wire_synthetic_response(&request_to_wire(req, 0), status, add_to_tag, extra_headers)
 }
 
-fn build_wire_synthetic_response(
+fn build_wire_synthetic_response_wire(
     req: &SipRequestWire,
     status: u16,
+    reason: &str,
     add_to_tag: bool,
     extra_headers: &[(&str, &str)],
-) -> Vec<u8> {
+) -> SipResponseWire {
     let mut headers = Vec::new();
     for (name, val) in &req.headers {
         let name_trim = name.trim();
@@ -1499,12 +1585,21 @@ fn build_wire_synthetic_response(
     for (k, v) in extra_headers {
         headers.push(((*k).to_string(), (*v).to_string()));
     }
-    let wire = SipResponseWire {
+    SipResponseWire {
         status,
-        reason: String::new(),
+        reason: reason.to_string(),
         headers,
         body: Vec::new(),
-    };
+    }
+}
+
+fn build_wire_synthetic_response(
+    req: &SipRequestWire,
+    status: u16,
+    add_to_tag: bool,
+    extra_headers: &[(&str, &str)],
+) -> Vec<u8> {
+    let wire = build_wire_synthetic_response_wire(req, status, "", add_to_tag, extra_headers);
     serialize_wire_response(&wire)
         .unwrap_or_else(|_| format!("SIP/2.0 {status}\r\nContent-Length: 0\r\n\r\n").into_bytes())
 }
@@ -1725,6 +1820,24 @@ fn extract_wire_response_keys(headers: &[(String, String)]) -> (String, String) 
     (branch, cseq_method)
 }
 
+fn extract_wire_call_id_and_cseq_num(headers: &[(String, String)]) -> Option<(String, u32)> {
+    let mut call_id: Option<String> = None;
+    let mut cseq_num: Option<u32> = None;
+    for (name, val) in headers {
+        let trimmed = name.trim();
+        if trimmed.eq_ignore_ascii_case("call-id") || trimmed.eq_ignore_ascii_case("i") {
+            if call_id.is_none() {
+                call_id = Some(val.trim().to_string());
+            }
+        } else if trimmed.eq_ignore_ascii_case("cseq") && cseq_num.is_none() {
+            if let Some(num_str) = val.split_whitespace().next() {
+                cseq_num = num_str.parse::<u32>().ok();
+            }
+        }
+    }
+    Some((call_id?, cseq_num?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1902,16 +2015,8 @@ mod tests {
 
             stream.write_all(sip_msg.as_bytes()).await.unwrap();
 
-            let mut buf = vec![0u8; 4096];
-            let n = crate::asyncrt::timeout(
-                std::time::Duration::from_secs(3),
-                stream.read(&mut buf),
-            )
-            .await
-            .expect("timed out waiting for SIP TCP response")
-            .unwrap();
-
-            let response_str = String::from_utf8_lossy(&buf[..n]);
+            let response_str =
+                recv_tcp_final_sip_response(&mut stream, std::time::Duration::from_secs(3)).await;
             assert!(response_str.starts_with("SIP/2.0 200"), "response: {response_str}");
             assert!(response_str.contains("tcp-pong"), "response: {response_str}");
         });
@@ -2165,14 +2270,8 @@ mod tests {
                 "INVITE sip:b2bua@{listen_addr} SIP/2.0\r\nVia: SIP/2.0/UDP {uac_addr};branch=z9hG4bK-b2b-inv;rport\r\nFrom: <sip:caller@test>;tag=uac1\r\nTo: <sip:b2bua@test>\r\nCall-ID: call-b2b-1\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n"
             );
             uac.send_to(invite.as_bytes(), listen_addr).await.unwrap();
-            let (n, _) = crate::asyncrt::timeout(
-                std::time::Duration::from_secs(3),
-                uac.recv_from(&mut buf),
-            )
-            .await
-            .expect("INVITE 200 OK timeout")
-            .unwrap();
-            let inv_resp = String::from_utf8_lossy(&buf[..n]);
+            let inv_resp =
+                recv_udp_final_sip_response(&uac, std::time::Duration::from_secs(3)).await;
             assert!(inv_resp.starts_with("SIP/2.0 200"), "unexpected INVITE resp: {inv_resp}");
 
             // 2. Send ACK (forwarded via send() to B-leg without hanging)
@@ -2629,16 +2728,11 @@ mod tests {
                 "INVITE sip:b2b@{listen_addr} SIP/2.0\r\nVia: SIP/2.0/UDP {uac_addr};branch=z9hG4bK-v6-1;rport\r\nFrom: <sip:uac@{uac_addr}>;tag=u1\r\nTo: <sip:b2b@{listen_addr}>\r\nCall-ID: call-v6-1\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n"
             );
             uac.send_to(invite.as_bytes(), listen_addr).await.unwrap();
-            let mut buf = vec![0u8; 4096];
-            let (n, _) = crate::asyncrt::timeout(
-                std::time::Duration::from_secs(3),
-                uac.recv_from(&mut buf),
-            )
-            .await
-            .expect("IPv6 UDP B2BUA response timeout")
-            .unwrap();
-            let resp_txt = String::from_utf8_lossy(&buf[..n]);
+            let resp_txt =
+                recv_udp_final_sip_response(&uac, std::time::Duration::from_secs(3)).await;
             assert!(resp_txt.starts_with("SIP/2.0 200"), "resp: {resp_txt}");
+
+            let mut buf = vec![0u8; 4096];
 
             // IPv6 TCP REGISTER -> 200 OK
             use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -2657,6 +2751,224 @@ mod tests {
             .unwrap();
             let tcp_txt = String::from_utf8_lossy(&buf[..n]);
             assert!(tcp_txt.starts_with("SIP/2.0 200"), "tcp resp: {tcp_txt}");
+        });
+    }
+
+    async fn recv_udp_final_sip_response(
+        sock: &tokio::net::UdpSocket,
+        timeout: std::time::Duration,
+    ) -> String {
+        let mut buf = vec![0u8; 4096];
+        let deadline = crate::asyncrt::mono_ms() + timeout.as_millis() as u64;
+        loop {
+            let rem_ms = deadline.saturating_sub(crate::asyncrt::mono_ms()).max(1);
+            let (n, _) = crate::asyncrt::timeout(
+                std::time::Duration::from_millis(rem_ms),
+                sock.recv_from(&mut buf),
+            )
+            .await
+            .expect("SIP UDP final response timeout")
+            .unwrap();
+            let txt = String::from_utf8_lossy(&buf[..n]).into_owned();
+            if txt.starts_with("SIP/2.0 1") {
+                continue;
+            }
+            return txt;
+        }
+    }
+
+    async fn recv_tcp_final_sip_response(
+        stream: &mut tokio::net::TcpStream,
+        timeout: std::time::Duration,
+    ) -> String {
+        use tokio::io::AsyncReadExt as _;
+        let mut acc = Vec::new();
+        let mut buf = [0u8; 4096];
+        let deadline = crate::asyncrt::mono_ms() + timeout.as_millis() as u64;
+        loop {
+            // Drain any complete provisional (1xx) frames buffered at the front of `acc`.
+            while let Some(hdr_end) = acc.windows(4).position(|w| w == b"\r\n\r\n") {
+                let hdr_bytes = &acc[..hdr_end + 4];
+                let hdr_str = String::from_utf8_lossy(hdr_bytes);
+                let cl: usize = hdr_str
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            v.trim().parse().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                let total_len = hdr_end + 4 + cl;
+                if acc.len() < total_len {
+                    break;
+                }
+                if hdr_str.starts_with("SIP/2.0 1") {
+                    acc.drain(..total_len);
+                    continue;
+                }
+                let frame = String::from_utf8_lossy(&acc[..total_len]).into_owned();
+                return frame;
+            }
+            let rem_ms = deadline.saturating_sub(crate::asyncrt::mono_ms()).max(1);
+            let n = crate::asyncrt::timeout(
+                std::time::Duration::from_millis(rem_ms),
+                stream.read(&mut buf),
+            )
+            .await
+            .expect("SIP TCP final response timeout")
+            .unwrap();
+            assert!(n > 0, "SIP TCP connection closed before final response");
+            acc.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    #[test]
+    fn test_sip_invite_immediate_100_trying_retransmit_replay_and_handler_error_500() {
+        test_runtime().block_on(async {
+            let _sip_guard = TEST_SIP_SERVER_LOCK.lock().await;
+            let src = r#"
+                import { SipResponse } from "celld:sip";
+                export default {
+                    async fetch() { return new Response("ok"); },
+                    async sip(req) {
+                        const action = req.headers.get("X-Test-Action") || "ok";
+                        if (action === "throw") {
+                            throw new Error("boom in sip handler");
+                        }
+                        await new Promise(resolve => setTimeout(resolve, 120));
+                        return new SipResponse(200, "OK", {}, "done");
+                    }
+                };
+            "#;
+            let runtime = start_stateless_worker(src);
+            let runtime_clone = runtime.clone();
+            let runtime_provider: Arc<dyn Fn() -> Option<StatelessRuntime> + Send + Sync> =
+                Arc::new(move || Some(runtime_clone.clone()));
+
+            let udp = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let listen_addr = udp.local_addr().unwrap();
+            let tcp = tokio::net::TcpListener::bind(listen_addr).await.unwrap();
+            start_sip_server(udp, tcp, listen_addr, runtime_provider)
+                .await
+                .unwrap();
+
+            let uac = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let uac_addr = uac.local_addr().unwrap();
+            let mut buf = vec![0u8; 4096];
+
+            // 1. Slow INVITE: 100 Trying must arrive immediately (< 80ms, well before 120ms handler).
+            let invite_ok = format!(
+                "INVITE sip:slow@{listen_addr} SIP/2.0\r\nVia: SIP/2.0/UDP {uac_addr};branch=z9hG4bK-100-1;rport\r\nFrom: <sip:uac@test>;tag=u1\r\nTo: <sip:slow@test>\r\nCall-ID: call-100-1\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n"
+            );
+            uac.send_to(invite_ok.as_bytes(), listen_addr).await.unwrap();
+            let (n, _) = crate::asyncrt::timeout(
+                std::time::Duration::from_millis(80),
+                uac.recv_from(&mut buf),
+            )
+            .await
+            .expect("expected immediate 100 Trying on INVITE")
+            .unwrap();
+            let first = String::from_utf8_lossy(&buf[..n]);
+            assert!(first.starts_with("SIP/2.0 100"), "expected 100 Trying, got: {first}");
+
+            // Retransmitted INVITE while Proceeding must replay cached 100 Trying before 200 OK.
+            uac.send_to(invite_ok.as_bytes(), listen_addr).await.unwrap();
+            let (n, _) = crate::asyncrt::timeout(
+                std::time::Duration::from_secs(2),
+                uac.recv_from(&mut buf),
+            )
+            .await
+            .expect("expected replayed 100 Trying on INVITE retransmit")
+            .unwrap();
+            let replayed = String::from_utf8_lossy(&buf[..n]);
+            assert!(replayed.starts_with("SIP/2.0 100"), "expected replayed 100 Trying, got: {replayed}");
+
+            let final_ok = recv_udp_final_sip_response(&uac, std::time::Duration::from_secs(3)).await;
+            assert!(final_ok.starts_with("SIP/2.0 200"), "expected 200 OK, got: {final_ok}");
+
+            // 2. Throwing handler must return 500 Server Internal Error after 100 Trying.
+            let invite_err = format!(
+                "INVITE sip:err@{listen_addr} SIP/2.0\r\nVia: SIP/2.0/UDP {uac_addr};branch=z9hG4bK-err-1;rport\r\nFrom: <sip:uac@test>;tag=u2\r\nTo: <sip:err@test>\r\nCall-ID: call-err-1\r\nCSeq: 1 INVITE\r\nX-Test-Action: throw\r\nContent-Length: 0\r\n\r\n"
+            );
+            uac.send_to(invite_err.as_bytes(), listen_addr).await.unwrap();
+            let err_resp = recv_udp_final_sip_response(&uac, std::time::Duration::from_secs(3)).await;
+            assert!(err_resp.starts_with("SIP/2.0 500"), "expected 500 on handler error, got: {err_resp}");
+        });
+    }
+
+    #[test]
+    fn test_sip_udp_200_ok_retransmits_until_ack_with_different_branch() {
+        test_runtime().block_on(async {
+            let _sip_guard = TEST_SIP_SERVER_LOCK.lock().await;
+            let src = r#"
+                import { SipResponse } from "celld:sip";
+                export default {
+                    async fetch() { return new Response("ok"); },
+                    async sip(req) {
+                        if (req.method === "ACK") {
+                            return;
+                        }
+                        return new SipResponse(200, "OK", {}, "ok");
+                    }
+                };
+            "#;
+            let runtime = start_stateless_worker(src);
+            let runtime_clone = runtime.clone();
+            let runtime_provider: Arc<dyn Fn() -> Option<StatelessRuntime> + Send + Sync> =
+                Arc::new(move || Some(runtime_clone.clone()));
+
+            let udp = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let listen_addr = udp.local_addr().unwrap();
+            let tcp = tokio::net::TcpListener::bind(listen_addr).await.unwrap();
+            start_sip_server(udp, tcp, listen_addr, runtime_provider)
+                .await
+                .unwrap();
+
+            let uac = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let uac_addr = uac.local_addr().unwrap();
+            let invite = format!(
+                "INVITE sip:uas@{listen_addr} SIP/2.0\r\nVia: SIP/2.0/UDP {uac_addr};branch=z9hG4bK-retx-inv;rport\r\nFrom: <sip:uac@test>;tag=uac1\r\nTo: <sip:uas@test>\r\nCall-ID: call-retx-200\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n"
+            );
+            uac.send_to(invite.as_bytes(), listen_addr).await.unwrap();
+
+            // Receive initial 200 OK (after 100 Trying).
+            let ok1 = recv_udp_final_sip_response(&uac, std::time::Duration::from_secs(3)).await;
+            assert!(ok1.starts_with("SIP/2.0 200"), "expected 200 OK, got: {ok1}");
+
+            // Do not send ACK yet -> UAS must retransmit 200 OK at T1 (~500ms).
+            let mut buf = vec![0u8; 4096];
+            let (n, _) = crate::asyncrt::timeout(
+                std::time::Duration::from_millis(1200),
+                uac.recv_from(&mut buf),
+            )
+            .await
+            .expect("expected 200 OK retransmission when ACK withheld")
+            .unwrap();
+            let ok2 = String::from_utf8_lossy(&buf[..n]);
+            assert!(ok2.starts_with("SIP/2.0 200"), "expected retransmitted 200 OK, got: {ok2}");
+
+            // Send end-to-end 2xx ACK with a NEW Via branch (RFC 3261 §13.2.2.4).
+            let ack = format!(
+                "ACK sip:uas@{listen_addr} SIP/2.0\r\nVia: SIP/2.0/UDP {uac_addr};branch=z9hG4bK-retx-ack;rport\r\nFrom: <sip:uac@test>;tag=uac1\r\nTo: <sip:uas@test>;tag=uas1\r\nCall-ID: call-retx-200\r\nCSeq: 1 ACK\r\nContent-Length: 0\r\n\r\n"
+            );
+            uac.send_to(ack.as_bytes(), listen_addr).await.unwrap();
+
+            // Give the actor loop a moment to consume the ACK and stop Timer G,
+            // draining any retransmit already in flight, then verify silence.
+            crate::asyncrt::sleep(std::time::Duration::from_millis(100)).await;
+            while uac.try_recv_from(&mut buf).is_ok() {}
+            let after_ack = crate::asyncrt::timeout(
+                std::time::Duration::from_millis(1200),
+                uac.recv_from(&mut buf),
+            )
+            .await;
+            assert!(
+                after_ack.is_err(),
+                "expected no 200 OK retransmissions after ACK"
+            );
         });
     }
 }

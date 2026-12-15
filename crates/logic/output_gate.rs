@@ -196,6 +196,7 @@ impl State {
             Some((proven_at, proven)) if proven_at == epoch => (epoch, proven.max(position)),
             _ => (epoch, position),
         });
+        self.sync_readonly_gate_cell(cell);
     }
 
     /// Open the output gate for a local write: hold its output until the
@@ -224,6 +225,7 @@ impl State {
                 followers: Vec::new(),
             },
         );
+        self.sync_readonly_gate_cell(&cell);
         effects.push(Effect::AwaitDurable {
             op,
             cell,
@@ -424,8 +426,11 @@ impl State {
         let Some(gate) = self.barriers.remove(&op) else {
             return;
         };
-        let result = if proven {
+        if proven {
             self.note_proven(&gate.cell, gate.epoch, gate.position);
+        }
+        self.sync_readonly_gate_cell(&gate.cell);
+        let result = if proven {
             Ok(())
         } else {
             Err(RequestError::DurabilityUnproven)

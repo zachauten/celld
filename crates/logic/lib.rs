@@ -724,6 +724,10 @@ pub struct State {
     /// indexed both by `(cell, epoch)` and by verification `OpId`.
     ownership_verifications: BTreeMap<(CellId, Epoch), OwnershipVerifyGroup>,
     ownership_verify_ops: BTreeMap<OpId, (CellId, Epoch)>,
+    /// Resident cells eligible for zero-barrier read-only output admission,
+    /// mirrored incrementally to the shell via [`ReadOnlyGateDelta`].
+    readonly_gate_cells: BTreeMap<CellId, ReadOnlyGateCell>,
+    readonly_gate_deltas: Vec<ReadOnlyGateDelta>,
     /// Requests whose activity ended while a write of theirs was still on the
     /// output gate. The pin outlives the activity: it keeps the cell from being
     /// evicted under the gate, and keeps a later write of the same request able
@@ -896,6 +900,8 @@ impl State {
             barriers: BTreeMap::new(),
             ownership_verifications: BTreeMap::new(),
             ownership_verify_ops: BTreeMap::new(),
+            readonly_gate_cells: BTreeMap::new(),
+            readonly_gate_deltas: Vec::new(),
             gate_pinned: BTreeSet::new(),
             worker_cursor: None,
             activity: ActivitySnapshot::default(),
@@ -957,6 +963,93 @@ impl State {
                 pending.prior.as_ref().is_some_and(fresh)
             }
             _ => false,
+        }
+    }
+
+    /// Exclusive monotonic deadline until which the shell's read-only gate
+    /// snapshot may admit clean reads without an actor round-trip. Returns `0`
+    /// when not authoritative, draining, or fenced, and `u64::MAX` when node
+    /// leases are disabled.
+    pub fn readonly_gate_valid_until_mono_ms(&self) -> u64 {
+        if self.fenced || self.draining {
+            return 0;
+        }
+        if !self.config.require_node_lease {
+            return u64::MAX;
+        }
+        let valid_until = |held: &HeldNodeLease| {
+            if self.now_mono_ms.saturating_sub(held.last_ok_mono_ms) < held.spec.ttl_ms {
+                held.last_ok_mono_ms.saturating_add(held.spec.ttl_ms)
+            } else {
+                0
+            }
+        };
+        match &self.node_authority {
+            NodeAuthority::Held(held) => valid_until(held),
+            NodeAuthority::Reading { pending, .. } | NodeAuthority::Writing { pending, .. } => {
+                pending.prior.as_ref().map_or(0, valid_until)
+            }
+            _ => 0,
+        }
+    }
+
+    pub fn take_readonly_gate_deltas(&mut self) -> Vec<ReadOnlyGateDelta> {
+        std::mem::take(&mut self.readonly_gate_deltas)
+    }
+
+    pub fn readonly_gate_cells(&self) -> &BTreeMap<CellId, ReadOnlyGateCell> {
+        &self.readonly_gate_cells
+    }
+
+    pub(crate) fn compute_readonly_gate_cell(
+        cell: &Cell,
+        has_open_barrier: bool,
+    ) -> Option<ReadOnlyGateCell> {
+        let Phase::Resident { epoch } = cell.phase else {
+            return None;
+        };
+        if cell.quiescing || cell.swap_cancelled || has_open_barrier {
+            return None;
+        }
+        let proven_position = cell
+            .proven_position
+            .filter(|(proven_at, _)| *proven_at == epoch)
+            .map(|(_, position)| position);
+        Some(ReadOnlyGateCell {
+            epoch,
+            proven_position,
+        })
+    }
+
+    pub(crate) fn sync_readonly_gate_cell(&mut self, id: &str) {
+        let desired = self.cells.get(id).and_then(|cell| {
+            let has_open_barrier = self.barriers.values().any(|barrier| barrier.cell == id);
+            Self::compute_readonly_gate_cell(cell, has_open_barrier)
+        });
+        let current = self.readonly_gate_cells.get(id).copied();
+        if desired == current {
+            return;
+        }
+        match desired {
+            Some(entry) => {
+                self.readonly_gate_cells.insert(id.to_string(), entry);
+                self.readonly_gate_deltas.push(ReadOnlyGateDelta::Upsert {
+                    cell: id.to_string(),
+                    entry,
+                });
+            }
+            None => {
+                self.readonly_gate_cells.remove(id);
+                self.readonly_gate_deltas
+                    .push(ReadOnlyGateDelta::Remove(id.to_string()));
+            }
+        }
+    }
+
+    fn clear_readonly_gate_cells(&mut self) {
+        if !self.readonly_gate_cells.is_empty() {
+            self.readonly_gate_cells.clear();
+            self.readonly_gate_deltas.push(ReadOnlyGateDelta::Clear);
         }
     }
 
@@ -1791,6 +1884,19 @@ impl State {
                 ));
             }
         }
+        let mut expected_readonly = BTreeMap::new();
+        for (id, cell) in &self.cells {
+            let has_open_barrier = self.barriers.values().any(|barrier| barrier.cell == *id);
+            if let Some(entry) = Self::compute_readonly_gate_cell(cell, has_open_barrier) {
+                expected_readonly.insert(id.clone(), entry);
+            }
+        }
+        if expected_readonly != self.readonly_gate_cells {
+            return Err(format!(
+                "readonly_gate_cells {:?} disagrees with expected {:?}",
+                self.readonly_gate_cells, expected_readonly
+            ));
+        }
         Ok(())
     }
 
@@ -2051,6 +2157,7 @@ impl State {
                 }
                 Self::record_local_request(&mut cell, request, self.now_mono_ms);
                 self.cells.insert(route.cell.clone(), cell);
+                self.sync_readonly_gate_cell(&route.cell);
             }
         }
         effects.push(Effect::CompleteWorker { request, route });
@@ -3361,6 +3468,7 @@ impl State {
             cell.alarm_source = source;
         }
         self.cells.insert(id.to_string(), cell);
+        self.sync_readonly_gate_cell(id);
     }
 
     fn cell_alarm_timer(
@@ -3487,6 +3595,7 @@ impl State {
         });
         cell.alarm_wake = false;
         self.cells.insert(id.to_string(), cell);
+        self.sync_readonly_gate_cell(id);
         effects.push(Effect::FireAlarm {
             op,
             cell: id.to_string(),
@@ -3540,6 +3649,7 @@ impl State {
                         followers: Vec::new(),
                     },
                 );
+                self.sync_readonly_gate_cell(&fired);
                 effects.push(Effect::AwaitDurable {
                     op: gate,
                     cell: fired,
@@ -3835,7 +3945,8 @@ impl State {
                 }
             }
         }
-        self.cells.insert(id, cell);
+        self.cells.insert(id.clone(), cell);
+        self.sync_readonly_gate_cell(&id);
     }
 
     fn wake_hint(
@@ -3884,7 +3995,8 @@ impl State {
             }
             _ => {}
         }
-        self.cells.insert(id, cell);
+        self.cells.insert(id.clone(), cell);
+        self.sync_readonly_gate_cell(&id);
     }
 
     fn cancel(&mut self, request: RequestId, effects: &mut Vec<Effect>) {
@@ -4351,7 +4463,8 @@ impl State {
             }
         }
         self.apply_node_lease_result(&id, &mut cell, record, issued_ms, result, effects);
-        self.cells.insert(id, cell);
+        self.cells.insert(id.clone(), cell);
+        self.sync_readonly_gate_cell(&id);
     }
 
     fn capacity_peers_read(
@@ -4492,7 +4605,8 @@ impl State {
                 effects,
             );
         }
-        self.cells.insert(id, cell);
+        self.cells.insert(id.clone(), cell);
+        self.sync_readonly_gate_cell(&id);
     }
 
     fn apply_node_lease_result(
@@ -4977,7 +5091,8 @@ impl State {
         }
         self.timed_out_runtime_starts.insert(op);
         self.finish_requests(&id, &mut cell, Err(RequestError::RuntimeFailed), effects);
-        self.cells.insert(id, cell);
+        self.cells.insert(id.clone(), cell);
+        self.sync_readonly_gate_cell(&id);
     }
 
     fn published(&mut self, op: OpId, result: Result<(), Failure>, effects: &mut Vec<Effect>) {
@@ -5023,6 +5138,7 @@ impl State {
             }
         }
         self.cells.insert(id.clone(), cell);
+        self.sync_readonly_gate_cell(&id);
         if completing_resume {
             self.settle_local_resume(&id);
         }
@@ -5090,7 +5206,8 @@ impl State {
                 self.admit_or_queue_activation(&id, &mut cell, ColdStart::ReadOwner, effects);
             }
         }
-        self.cells.insert(id, cell);
+        self.cells.insert(id.clone(), cell);
+        self.sync_readonly_gate_cell(&id);
     }
 
     /// Finish one shutdown handoff after a successor acquired the cell. The
@@ -5161,7 +5278,8 @@ impl State {
                 self.finish_requests(&id, &mut cell, Err(RequestError::NodeUnavailable), effects);
             }
         }
-        self.cells.insert(id, cell);
+        self.cells.insert(id.clone(), cell);
+        self.sync_readonly_gate_cell(&id);
     }
 
     fn runtime_stopped(&mut self, op: OpId, effects: &mut Vec<Effect>) {
@@ -5319,7 +5437,8 @@ impl State {
             cell: id.clone(),
             epoch,
         });
-        self.cells.insert(id, cell);
+        self.cells.insert(id.clone(), cell);
+        self.sync_readonly_gate_cell(&id);
     }
 
     /// Announce the generation the node now serves.
@@ -5419,7 +5538,8 @@ impl State {
             let cell = self.cells.get_mut(&id).expect("stale cell listed above");
             cell.swapping = true;
             cell.quiescing = true;
-            self.quiescing_cells.insert(id);
+            self.quiescing_cells.insert(id.clone());
+            self.sync_readonly_gate_cell(&id);
         }
         let nominated: Vec<CellId> = self
             .cells
@@ -5457,6 +5577,7 @@ impl State {
                     .map(|(websocket, _)| *websocket)
                     .collect();
                 let media_sessions = cell.media_sessions.iter().copied().collect();
+                self.sync_readonly_gate_cell(&id);
                 effects.push(Effect::CancelCellActivity {
                     cell: id,
                     requests,
@@ -5485,6 +5606,7 @@ impl State {
                 },
             );
             self.quiescing_cells.remove(&id);
+            self.sync_readonly_gate_cell(&id);
             effects.push(Effect::StopRuntime {
                 op,
                 cell: id,
@@ -5546,6 +5668,7 @@ impl State {
                         cause: StopCause::Evict { rebalance },
                     },
                 );
+                let id_for_sync = id.clone();
                 effects.push(Effect::StopRuntime {
                     op: stop,
                     cell: id,
@@ -5553,11 +5676,13 @@ impl State {
                     cause: StopCause::Evict { rebalance },
                     bounded: !self.draining,
                 });
+                self.sync_readonly_gate_cell(&id_for_sync);
             }
             Err(reason) => {
                 set_phase(&mut self.occupied, cell, Phase::Resident { epoch });
                 cell.eviction_refused_mono_ms = Some(now);
                 self.eviction_permits.remove(&id);
+                self.sync_readonly_gate_cell(&id);
                 self.finish_eviction(op, Err(EvictError::Failed(reason)), effects);
             }
         }
@@ -5718,6 +5843,7 @@ impl State {
                 }
             }
         }
+        self.sync_readonly_gate_cell(id);
     }
 
     /// The drain pump, run after every event once draining: keep
@@ -5839,6 +5965,7 @@ impl State {
             self.quiescing_cells.insert(id.clone());
             let websockets = cell.websockets.keys().copied().collect();
             let media_sessions = cell.media_sessions.iter().copied().collect();
+            self.sync_readonly_gate_cell(&id);
             self.cancel_cell_outputs(&id, effects);
             effects.push(Effect::CancelCellActivity {
                 cell: id.clone(),
@@ -6029,6 +6156,7 @@ impl State {
         // cleanup double-counts a handoff and breaks the phase index.
         self.quiescing_cells.remove(id);
         self.eviction_permits.insert(id.to_string());
+        self.sync_readonly_gate_cell(id);
         effects.push(Effect::EnsureDurable {
             op,
             cell: id.to_string(),
@@ -6566,13 +6694,14 @@ impl State {
             set_phase(
                 &mut self.occupied,
                 cell,
-                Phase::Cleaning {
+                    Phase::Cleaning {
                     op,
                     epoch,
                     cause: StopCause::Reset,
                 },
             );
         }
+        self.sync_readonly_gate_cell(id);
         effects.push(Effect::StopRuntime {
             op,
             cell: id.to_string(),
@@ -6778,6 +6907,7 @@ impl State {
         self.gate_pinned.clear();
         self.ownership_verifications.clear();
         self.ownership_verify_ops.clear();
+        self.clear_readonly_gate_cells();
         for (_, gate) in std::mem::take(&mut self.barriers) {
             // An alarm has no output to fail, and unlike `reset_cell` it is not
             // replayed either. The per-cell teardown below retires its firing

@@ -439,3 +439,209 @@ fn failure_deadline_and_teardowns_maintain_invariants() {
     state.validate().unwrap();
     assert_eq!(released_err(&fenced), vec![(60, RequestError::NodeFenced)]);
 }
+
+#[test]
+fn readonly_gate_cells_and_deltas_track_barriers_proofs_eviction_and_fencing() {
+    use celld_logic::{
+        LeaseCasOutcome, NodeLeaseSpec, ReadOnlyGateCell, ReadOnlyGateDelta, WakeHintScope,
+    };
+
+    // 1. Newly resident cell publishes an Upsert delta with proven_position = None.
+    let mut state = make_resident_cell("cell:ro");
+    state.validate().unwrap();
+    assert_eq!(
+        state.readonly_gate_cells().get("cell:ro"),
+        Some(&ReadOnlyGateCell {
+            epoch: 1,
+            proven_position: None,
+        })
+    );
+    assert_eq!(
+        state.take_readonly_gate_deltas(),
+        vec![ReadOnlyGateDelta::Upsert {
+            cell: "cell:ro".to_string(),
+            entry: ReadOnlyGateCell {
+                epoch: 1,
+                proven_position: None,
+            },
+        }]
+    );
+    assert!(state.take_readonly_gate_deltas().is_empty());
+
+    // 2. Opening a write barrier removes the cell from the fast path; proving it
+    // restores the entry with the updated proven_position.
+    let gate_op = open_write_barrier(&mut state, "cell:ro", 2, 7);
+    state.validate().unwrap();
+    assert!(!state.readonly_gate_cells().contains_key("cell:ro"));
+    assert_eq!(
+        state.take_readonly_gate_deltas(),
+        vec![ReadOnlyGateDelta::Remove("cell:ro".to_string())]
+    );
+
+    let _ = on_event(
+        &mut state,
+        Event::DurableReached {
+            op: gate_op,
+            result: Ok(7),
+            source: ProofSource::Fleet,
+        },
+    );
+    state.validate().unwrap();
+    assert_eq!(
+        state.readonly_gate_cells().get("cell:ro"),
+        Some(&ReadOnlyGateCell {
+            epoch: 1,
+            proven_position: Some(7),
+        })
+    );
+    assert_eq!(
+        state.take_readonly_gate_deltas(),
+        vec![ReadOnlyGateDelta::Upsert {
+            cell: "cell:ro".to_string(),
+            entry: ReadOnlyGateCell {
+                epoch: 1,
+                proven_position: Some(7),
+            },
+        }]
+    );
+    let _ = on_event(&mut state, Event::ActivityFinished { request: 2 });
+    state.validate().unwrap();
+
+    // 3. Voluntary eviction removes the cell while EnsuringDurability, and
+    // failed durability check returns it cleanly to Resident.
+    let effects = on_event(
+        &mut state,
+        Event::Evict {
+            cell: "cell:ro".to_string(),
+        },
+    );
+    state.validate().unwrap();
+    assert!(!state.readonly_gate_cells().contains_key("cell:ro"));
+    assert_eq!(
+        state.take_readonly_gate_deltas(),
+        vec![ReadOnlyGateDelta::Remove("cell:ro".to_string())]
+    );
+    let evict_op = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::EnsureDurable { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("EnsureDurable");
+    let _ = on_event(
+        &mut state,
+        Event::DurabilityChecked {
+            op: evict_op,
+            result: Err(Failure::Definite),
+        },
+    );
+    state.validate().unwrap();
+    // Returning to Resident clears proven_position ("proves once more"),
+    // so the synced ReadOnlyGateCell carries proven_position: None.
+    assert_eq!(
+        state.readonly_gate_cells().get("cell:ro"),
+        Some(&ReadOnlyGateCell {
+            epoch: 1,
+            proven_position: None,
+        })
+    );
+
+    // 4. Generation swap quiesces the cell, removing it from fast-path eligibility.
+    let _ = state.take_readonly_gate_deltas();
+    let _ = on_event(
+        &mut state,
+        Event::GenerationChanged {
+            generation: 2,
+            max_age_ms: 100,
+            eager_classes: Vec::new(),
+            now_mono_ms: 500,
+        },
+    );
+    state.validate().unwrap();
+    assert!(!state.readonly_gate_cells().contains_key("cell:ro"));
+    assert_eq!(
+        state.take_readonly_gate_deltas(),
+        vec![ReadOnlyGateDelta::Remove("cell:ro".to_string())]
+    );
+
+    // 5. Lease valid_until tracks monotonic TTL and drops to 0 on expiry, drain, or fence.
+    let cfg = Config {
+        require_node_lease: true,
+        ..Default::default()
+    };
+    let mut leased = State::new("node-leased", cfg);
+    assert_eq!(leased.readonly_gate_valid_until_mono_ms(), 0);
+    let lease_effects = on_event(
+        &mut leased,
+        Event::StartNodeLease {
+            now_ms: 1_000,
+            now_mono_ms: 100,
+            spec: NodeLeaseSpec {
+                addr: "127.0.0.1:8081".into(),
+                peer_protocol: 1,
+                generation: "gen-1".into(),
+                resume_generation: None,
+                ttl_ms: 5_000,
+            },
+        },
+    );
+    let read_op = lease_effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::ReadSelfNodeLease { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("ReadSelfNodeLease");
+    let cas_effects = on_event(
+        &mut leased,
+        Event::SelfNodeLeaseRead {
+            op: read_op,
+            now_ms: 1_050,
+            now_mono_ms: 150,
+            result: Ok(None),
+        },
+    );
+    let cas_op = cas_effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::CasNodeLease { op, .. } => Some(*op),
+            _ => None,
+        })
+        .expect("CasNodeLease");
+    let _ = on_event(
+        &mut leased,
+        Event::NodeLeaseCasCompleted {
+            op: cas_op,
+            now_mono_ms: 200,
+            result: Ok(LeaseCasOutcome::Applied {
+                etag: "etag-1".into(),
+            }),
+            stamped_log_state: None,
+        },
+    );
+    leased.validate().unwrap();
+    assert_eq!(leased.readonly_gate_valid_until_mono_ms(), 5_100);
+
+    // Advancing monotonic time to 5_100 drops valid_until to 0.
+    let _ = on_event(
+        &mut leased,
+        Event::WakeHintAt {
+            cell: "other".into(),
+            entry_ms: 10_000,
+            scope: WakeHintScope::Owned,
+            now_mono_ms: 5_100,
+        },
+    );
+    assert_eq!(leased.readonly_gate_valid_until_mono_ms(), 0);
+
+    // ReleaseAll / NodeFenced clear valid_until and cells.
+    let mut fenced_state = make_resident_cell("cell:f");
+    assert_eq!(fenced_state.readonly_gate_valid_until_mono_ms(), u64::MAX);
+    let _ = fenced_state.take_readonly_gate_deltas();
+    let _ = on_event(&mut fenced_state, Event::ReleaseAll);
+    assert_eq!(fenced_state.readonly_gate_valid_until_mono_ms(), 0);
+    let _ = on_event(&mut fenced_state, Event::NodeFenced);
+    fenced_state.validate().unwrap();
+    assert!(fenced_state.readonly_gate_cells().is_empty());
+    assert_eq!(fenced_state.readonly_gate_valid_until_mono_ms(), 0);
+}

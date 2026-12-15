@@ -13,7 +13,9 @@ use crate::ws_registry::OutboundWsReq;
 use anyhow::Result;
 #[cfg(celld_internal_tests)]
 use std::cell::RefCell;
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// A ticket asking the actor whether an outbound effect may leave the process.
 ///
@@ -41,12 +43,106 @@ pub enum MediaPinReq {
     Open {
         cell: String,
         session: u64,
-        reply: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+        reply: tokio::sync::oneshot::Sender<bool>,
     },
     Close {
         cell: String,
         session: u64,
     },
+}
+
+/// Core-published read-only gate mirror for lock-free monotonic checks on the
+/// isolate fast path. Only updated by `Actor::drive` from `celld_logic::State`.
+pub struct ReadOnlyGateSnapshot {
+    valid_until_mono_ms: AtomicU64,
+    cells: RwLock<HashMap<String, celld_logic::ReadOnlyGateCell>>,
+}
+
+impl Default for ReadOnlyGateSnapshot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReadOnlyGateSnapshot {
+    pub fn new() -> Self {
+        Self {
+            valid_until_mono_ms: AtomicU64::new(0),
+            cells: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn apply(&self, deltas: Vec<celld_logic::ReadOnlyGateDelta>, valid_until_mono_ms: u64) {
+        if valid_until_mono_ms == 0 {
+            self.valid_until_mono_ms.store(0, Ordering::Release);
+        }
+        if !deltas.is_empty() {
+            let mut cells = self.cells.write().unwrap();
+            for delta in deltas {
+                match delta {
+                    celld_logic::ReadOnlyGateDelta::Upsert { cell, entry } => {
+                        cells.insert(cell, entry);
+                    }
+                    celld_logic::ReadOnlyGateDelta::Remove(cell) => {
+                        cells.remove(&cell);
+                    }
+                    celld_logic::ReadOnlyGateDelta::Clear => {
+                        cells.clear();
+                    }
+                }
+            }
+        }
+        self.valid_until_mono_ms
+            .store(valid_until_mono_ms, Ordering::Release);
+    }
+
+    pub fn try_admit(
+        &self,
+        cell: &str,
+        sampled_epoch: Option<u64>,
+        observed: Option<u64>,
+        now_mono_ms: u64,
+    ) -> bool {
+        let Some(sampled_epoch) = sampled_epoch else {
+            return false;
+        };
+        let valid_until = self.valid_until_mono_ms.load(Ordering::Acquire);
+        if valid_until == 0 || now_mono_ms >= valid_until {
+            return false;
+        }
+        let cells = self.cells.read().unwrap();
+        let Some(entry) = cells.get(cell) else {
+            return false;
+        };
+        if entry.epoch != sampled_epoch {
+            return false;
+        }
+        if let Some(observed) = observed {
+            if entry
+                .proven_position
+                .is_none_or(|proven| proven < observed)
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+static READONLY_GATE_SNAPSHOT: OnceLock<Arc<ReadOnlyGateSnapshot>> = OnceLock::new();
+
+pub fn set_readonly_gate_snapshot(snapshot: Arc<ReadOnlyGateSnapshot>) {
+    let _ = READONLY_GATE_SNAPSHOT.set(snapshot);
+}
+
+pub(crate) fn try_admit_readonly_gate(
+    cell: &str,
+    sampled_epoch: Option<u64>,
+    observed: Option<u64>,
+) -> bool {
+    READONLY_GATE_SNAPSHOT.get().is_some_and(|snapshot| {
+        snapshot.try_admit(cell, sampled_epoch, observed, crate::asyncrt::mono_ms())
+    })
 }
 
 pub(crate) static MEDIA_PIN_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<MediaPinReq>> =
@@ -379,5 +475,63 @@ pub(crate) async fn send_after_gate<'a, T: 'a>(
     match channel() {
         Some(tx) if tx.send(request).is_ok() => Ok(()),
         _ => Err(missing.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ReadOnlyGateSnapshot;
+    use celld_logic::{ReadOnlyGateCell, ReadOnlyGateDelta};
+
+    #[test]
+    fn readonly_gate_snapshot_fails_closed_unless_authoritative_clean_and_proven() {
+        let snap = ReadOnlyGateSnapshot::new();
+        assert!(!snap.try_admit("cell:1", Some(1), None, 100));
+
+        snap.apply(
+            vec![ReadOnlyGateDelta::Upsert {
+                cell: "cell:1".into(),
+                entry: ReadOnlyGateCell {
+                    epoch: 3,
+                    proven_position: Some(10),
+                },
+            }],
+            5_000,
+        );
+
+        // Authoritative clean read with matching epoch and proven observed pos passes.
+        assert!(snap.try_admit("cell:1", Some(3), None, 4_999));
+        assert!(snap.try_admit("cell:1", Some(3), Some(10), 4_999));
+
+        // Exclusive lease boundary: at now_mono_ms >= valid_until, fail closed.
+        assert!(!snap.try_admit("cell:1", Some(3), None, 5_000));
+        // Missing sampled epoch fails closed.
+        assert!(!snap.try_admit("cell:1", None, None, 4_999));
+        // Epoch mismatch fails closed.
+        assert!(!snap.try_admit("cell:1", Some(2), None, 4_999));
+        // Observed position ahead of proven_position fails closed.
+        assert!(!snap.try_admit("cell:1", Some(3), Some(11), 4_999));
+
+        // Open barrier or quiesce removes cell.
+        snap.apply(vec![ReadOnlyGateDelta::Remove("cell:1".into())], 5_000);
+        assert!(!snap.try_admit("cell:1", Some(3), None, 4_999));
+
+        // Re-upsert without proof admits None observed, refuses any Some(1).
+        snap.apply(
+            vec![ReadOnlyGateDelta::Upsert {
+                cell: "cell:1".into(),
+                entry: ReadOnlyGateCell {
+                    epoch: 3,
+                    proven_position: None,
+                },
+            }],
+            5_000,
+        );
+        assert!(snap.try_admit("cell:1", Some(3), None, 4_999));
+        assert!(!snap.try_admit("cell:1", Some(3), Some(1), 4_999));
+
+        // Drain / fence sets valid_until == 0 and clears.
+        snap.apply(vec![ReadOnlyGateDelta::Clear], 0);
+        assert!(!snap.try_admit("cell:1", Some(3), None, 100));
     }
 }

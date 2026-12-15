@@ -72,10 +72,13 @@ pub(super) fn op_media_create(
                     return Err("actor stopped while opening MediaSession".to_string());
                 }
                 match rx.await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => {
+                    Ok(true) => {}
+                    Ok(false) => {
                         crate::media::close_session(meta.id, "refused");
-                        return Err(err.to_string());
+                        return Err(
+                            "media session refused: the cell is leaving this node, or its media/pin budget is spent"
+                                .to_string(),
+                        );
                     }
                     Err(_) => {
                         crate::media::close_session(meta.id, "refused");
