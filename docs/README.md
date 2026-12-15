@@ -104,6 +104,7 @@ the waker role, and it wakes only the cells whose owner node has stopped.
 - [Develop an application locally](#develop-an-application-locally)
 - [Operate D1, KV, and R2](#operate-d1-kv-and-r2)
 - [Start a node](#start-a-node)
+- [Deploy on Fly.io with OpenTofu](fly.md)
 - [Add nodes](#add-nodes)
 - [Feed an autoscaler](#feed-an-autoscaler)
 - [Shut down and roll out a node](#shut-down-and-roll-out-a-node)

@@ -1,0 +1,24 @@
+# Required: Fly.io organization slug (find with `fly orgs list`)
+fly_org_slug = "personal"
+
+# App & bucket names
+celld_app_name = "celld-node"
+lgtm_app_name  = "celld-lgtm"
+r2_bucket_name = "celld-storage"
+
+# Closest Fly & R2 locations to North Carolina
+fly_region  = "iad"
+r2_location = "enam"
+
+# Required: Cloudflare Account ID
+cloudflare_account_id = "0123456789abcdef0123456789abcdef"
+
+# Build & push from this repo for celld:sip + celld:media examples
+celld_image      = "registry.fly.io/celld-node:latest"
+celld_public_udp = true
+
+# Testing convenience: allow `tofu destroy` to remove objects from the R2 bucket
+# r2_force_destroy = true
+
+# Optional: switch to true after running `celld deploy` so Fly Proxy gates on /.well-known/celld/health
+# celld_http_health_check = true
