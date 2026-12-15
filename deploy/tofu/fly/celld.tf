@@ -57,6 +57,10 @@ resource "fly_volume" "celld_data" {
     cpus      = var.celld_cpus
     memory_mb = var.celld_memory_mb
   }
+
+  lifecycle {
+    ignore_changes = [compute]
+  }
 }
 
 resource "fly_machine" "celld" {
@@ -126,6 +130,9 @@ resource "fly_machine" "celld" {
       } : {},
       var.celld_media_6pn ? {
         CELLD_MAX_MEDIA_SESSIONS_PER_NODE = "2048"
+      } : {},
+      var.celld_idle_evict_s > 0 ? {
+        CELLD_IDLE_EVICT_S = tostring(var.celld_idle_evict_s)
       } : {},
     )
 

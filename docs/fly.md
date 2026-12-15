@@ -111,14 +111,14 @@ Open `http://localhost:3000` in your browser, sign in as `admin`, and go to **Ex
 
 ## Media Load Testing (6PN)
 
-Public Fly Proxy UDP requires one service entry per port, so `celld_media_ports_per_node` defaults to `4` ports per node (`12` concurrent public calls across 3 nodes). To test high-concurrency RTP media without releasing the dedicated `public_v4` IP, toggle `celld_media_6pn = true` so `celld` binds RTP sockets directly on private 6PN IPv6 (`$FLY_PRIVATE_IP`) across `20000-29999` and raises `CELLD_MAX_MEDIA_SESSIONS_PER_NODE` to `2048`:
+Public Fly Proxy UDP requires one service entry per port, so `celld_media_ports_per_node` defaults to `4` ports per node (`12` concurrent public calls across 3 nodes). To test high-concurrency RTP media without releasing the dedicated `public_v4` IP, toggle `celld_media_6pn = true` so `celld` binds RTP sockets directly on private 6PN IPv6 (`$FLY_PRIVATE_IP`) across `20000-29999` and raises `CELLD_MAX_MEDIA_SESSIONS_PER_NODE` to `2048`. For sustained high-concurrency media workloads, also set `celld_cpu_kind = "performance"` (`performance-4x` dedicated CPUs); `celld_idle_evict_s` defaults to `30` (`CELLD_IDLE_EVICT_S=30`) so completed call DOs are reclaimed 30 s after `BYE` while active media sessions remain pinned:
 
 ```sh
 set -a && . deploy/tofu/fly/.env && set +a
 export FLY_API_TOKEN="$(fly auth token)"
 export TF_VAR_cloudflare_account_id="$CLOUDFLARE_ACCOUNT_ID"
 
-tofu -chdir=deploy/tofu/fly apply -auto-approve -input=false -var="celld_media_6pn=true"
+tofu -chdir=deploy/tofu/fly apply -auto-approve -input=false -var="celld_media_6pn=true" -var="celld_cpu_kind=performance"
 ```
 
 ### Driving 1,000 Concurrent Calls with SIPp from a 6PN Runner

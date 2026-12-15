@@ -157,6 +157,17 @@ variable "celld_media_6pn" {
   description = "When true, bind RTP media sockets on private 6PN IPv6 with a wide port range (20000-29999) and raised per-node session cap instead of public Fly Proxy UDP ports."
 }
 
+variable "celld_idle_evict_s" {
+  type        = number
+  default     = 30
+  description = "Idle Durable Object eviction delay in seconds (CELLD_IDLE_EVICT_S; set to 0 to disable). Active media sessions remain pinned until closed."
+
+  validation {
+    condition     = var.celld_idle_evict_s >= 0 && floor(var.celld_idle_evict_s) == var.celld_idle_evict_s
+    error_message = "celld_idle_evict_s must be a non-negative integer."
+  }
+}
+
 variable "lgtm_image" {
   type        = string
   default     = "grafana/otel-lgtm:0.42.0"

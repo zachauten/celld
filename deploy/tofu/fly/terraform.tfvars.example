@@ -25,3 +25,7 @@ celld_public_udp = true
 
 # Optional: bind RTP media on private 6PN IPv6 (ports 20000-29999, 2048 sessions/node) for high-concurrency media load tests
 # celld_media_6pn = true
+
+# Optional: use dedicated performance-4x CPUs (higher hourly cost than shared) and tune idle DO eviction (seconds, 0 disables)
+# celld_cpu_kind     = "performance"
+# celld_idle_evict_s = 30
