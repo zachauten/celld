@@ -62,13 +62,13 @@ variable "celld_cpu_kind" {
 
 variable "celld_cpus" {
   type        = number
-  default     = 4
+  default     = 2
   description = "vCPU count per celld Fly Machine."
 }
 
 variable "celld_memory_mb" {
   type        = number
-  default     = 8192
+  default     = 512
   description = "RAM in MiB per celld Fly Machine."
 }
 
