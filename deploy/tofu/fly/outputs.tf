@@ -19,8 +19,8 @@ output "celld_sip_uri" {
 }
 
 output "celld_media_port_ranges" {
-  description = "Per-node disjoint RTP/RTCP UDP port ranges."
-  value       = local.media_port_ranges
+  description = "Per-node RTP/RTCP UDP port ranges."
+  value       = var.celld_media_6pn ? [for _ in range(var.celld_node_count) : "20000-29999"] : local.media_port_ranges
 }
 
 output "celld_machine_ids" {

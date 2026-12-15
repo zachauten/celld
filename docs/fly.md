@@ -109,6 +109,74 @@ Open `http://localhost:3000` in your browser, sign in as `admin`, and go to **Ex
 - **Tempo**: inspect `celld` request, Durable Object, and outbound `fetch()` spans.
 - **Loki**: inspect `console.log` entries correlated with `trace_id` and `span_id`.
 
+## Media Load Testing (6PN)
+
+Public Fly Proxy UDP requires one service entry per port, so `celld_media_ports_per_node` defaults to `4` ports per node (`12` concurrent public calls across 3 nodes). To test high-concurrency RTP media without releasing the dedicated `public_v4` IP, toggle `celld_media_6pn = true` so `celld` binds RTP sockets directly on private 6PN IPv6 (`$FLY_PRIVATE_IP`) across `20000-29999` and raises `CELLD_MAX_MEDIA_SESSIONS_PER_NODE` to `2048`:
+
+```sh
+set -a && . deploy/tofu/fly/.env && set +a
+export FLY_API_TOKEN="$(fly auth token)"
+export TF_VAR_cloudflare_account_id="$CLOUDFLARE_ACCOUNT_ID"
+
+tofu -chdir=deploy/tofu/fly apply -auto-approve -input=false -var="celld_media_6pn=true"
+```
+
+### Driving 1,000 Concurrent Calls with SIPp from a 6PN Runner
+
+1. Launch a temporary 4-vCPU `performance-4x` runner VM in `iad` (no public IPs, avoids local WAN/WireGuard bottlenecks) and install `sip-tester` + `ffmpeg`:
+
+```sh
+fly apps create celld-media-runner --org personal
+fly machine run debian:bookworm-slim \
+  --app celld-media-runner --region iad \
+  --vm-cpu-kind performance --vm-cpus 4 --vm-memory 8192 \
+  --entrypoint /bin/sh -- -c "sleep infinity"
+
+fly ssh console -a celld-media-runner -C "bash -lc '
+  apt-get update && apt-get install -y --no-install-recommends sip-tester ffmpeg procps iproute2 curl ca-certificates
+  ffmpeg -y -f lavfi -i sine=frequency=1000:sample_rate=8000:duration=10 -ac 1 -ar 8000 -f mulaw /tmp/tone.ulaw
+  sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216
+'"
+```
+
+2. Write a SIPp UAC scenario (`/tmp/uac_media.xml`) using `[rtpstream_audio_port]` and `<exec rtp_stream="/tmp/tone.ulaw,-1,0,PCMU/8000" />`, then run 3 parallel shards (one per `celld-node` 6PN IP from `tofu -chdir=deploy/tofu/fly output -json celld_private_ips`) at `-r 10 -rp 3000` per shard (10 CPS total) with `-d 130000` (130 s call hold) and `ulimit -n 65536`:
+
+```sh
+# Example per shard (shard 0..2 with ports 16100..16102 and -mp 30000 / 34000 / 38000)
+ulimit -n 65536
+sipp "[<node_private_ip>]:5060" \
+  -sf /tmp/uac_media.xml -s echo \
+  -i "$FLY_PRIVATE_IP" -mi "$FLY_PRIVATE_IP" \
+  -p 16100 -mp 30000 -t u1 \
+  -r 10 -rp 3000 -m 334 -l 334 -d 130000 \
+  -rtp_threadtasks 50 -rtp_buffsize 4194304 \
+  -recv_timeout 10000 -send_timeout 10000 -nd \
+  -trace_stat -fd 2 -stf /tmp/shard_0.csv -trace_err -error_file /tmp/shard_0.err
+```
+
+3. Inspect live call RTP stats and per-node health during the plateau, then destroy the temporary runner and revert `celld-node` back to public UDP when finished:
+
+```sh
+# Inside runner (for a specific Call-ID) or via fly ssh console on celld-node (/proc/1/status, /proc/net/snmp6):
+curl -sS "http://[<node_private_ip>]:8080/?callId=<Call-ID>"
+
+# Clean up temporary runner VM and restore public UDP media binding:
+fly apps destroy celld-media-runner --yes
+tofu -chdir=deploy/tofu/fly apply -auto-approve -input=false
+```
+
+### Baseline Results (3× `shared-cpu-4x`, 8 GB RAM, `examples/sip-media-echo`)
+
+Ramping 0 → 1,000 concurrent calls at 10 CPS total (130 s hold, 16 kHz JS PCM echo, 1 DO per `Call-ID`):
+
+| Metric | Observed |
+| :--- | :--- |
+| Completed / Failed calls | **990 / 1,000** (`10` `INVITE` 10 s timeouts starting at ~880–992 calls; `0` failures through ~780 calls) |
+| Periodic `INVITE` RTT | **268–325 ms** (≤780 calls) → **580–616 ms** (880–980 calls) |
+| Peak plateau (~990 active) | **~41.9k RX / ~42.5k TX** UDP6 pkt/s aggregate (~85% of 49.5k theoretical), **0** `Udp6InErrors` / `Udp6RcvbufErrors` |
+| Per-node peak resources | **273–278 MB** RSS (of 8 GB), **3,323–3,373** open FDs, **2.46–3.08** 1m load avg (`shared-cpu-4x`) |
+| Runner headroom (`performance-4x`) | **23.5%** total CPU across 3 SIPp shards |
+
 ## Save cost between test runs
 
 Fly.io bills compute per second while machines are running. To pause compute charges without destroying the fleet or volumes:

@@ -22,3 +22,6 @@ celld_public_udp = true
 
 # Optional: switch to true after running `celld deploy` so Fly Proxy gates on /.well-known/celld/health
 # celld_http_health_check = true
+
+# Optional: bind RTP media on private 6PN IPv6 (ports 20000-29999, 2048 sessions/node) for high-concurrency media load tests
+# celld_media_6pn = true

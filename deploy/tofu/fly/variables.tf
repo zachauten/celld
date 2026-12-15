@@ -151,6 +151,12 @@ variable "celld_media_ports_per_node" {
   }
 }
 
+variable "celld_media_6pn" {
+  type        = bool
+  default     = false
+  description = "When true, bind RTP media sockets on private 6PN IPv6 with a wide port range (20000-29999) and raised per-node session cap instead of public Fly Proxy UDP ports."
+}
+
 variable "lgtm_image" {
   type        = string
   default     = "grafana/otel-lgtm:0.42.0"

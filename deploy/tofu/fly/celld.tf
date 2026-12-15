@@ -91,7 +91,7 @@ resource "fly_machine" "celld" {
         "FLY_GLOBAL_IP=\"$1\";",
         "if [ \"${var.celld_public_udp ? "1" : "0"}\" = \"1\" ] && [ -n \"$FLY_GLOBAL_IP\" ]; then",
         "export CELLD_SIP_UDP_ADDR=\"$FLY_GLOBAL_IP:5060,[$FLY_PRIVATE_IP]:5060\";",
-        "export CELLD_MEDIA_LISTEN_ADDR=\"$FLY_GLOBAL_IP\";",
+        "export CELLD_MEDIA_LISTEN_ADDR=\"${var.celld_media_6pn ? "$FLY_PRIVATE_IP" : "$FLY_GLOBAL_IP"}\";",
         "else",
         "export CELLD_SIP_UDP_ADDR=\"[$FLY_PRIVATE_IP]:5060\";",
         "export CELLD_MEDIA_LISTEN_ADDR=\"$FLY_PRIVATE_IP\";",
@@ -111,7 +111,7 @@ resource "fly_machine" "celld" {
         AWS_REGION                    = "auto"
         CELLD_ADDR                    = "[::]:8080"
         CELLD_SIP_TCP_ADDR            = "[::]:5060"
-        CELLD_MEDIA_PORT_RANGE        = local.media_port_ranges[count.index]
+        CELLD_MEDIA_PORT_RANGE        = var.celld_media_6pn ? "20000-29999" : local.media_port_ranges[count.index]
         CELLD_WATCH                   = "/var/lib/celld/state"
         CELLD_ASSET_CACHE_DIR         = "/var/lib/celld/assets"
         CELLD_DURABILITY              = "fleet"
@@ -121,8 +121,11 @@ resource "fly_machine" "celld" {
         CELLD_OTEL_FLUSH_MS           = tostring(var.celld_otel_flush_ms)
         OTEL_SERVICE_NAME             = "celld"
       },
-      var.celld_public_udp ? {
+      var.celld_public_udp && !var.celld_media_6pn ? {
         CELLD_MEDIA_ADVERTISE_ADDR = fly_ip.celld_v4.address
+      } : {},
+      var.celld_media_6pn ? {
+        CELLD_MAX_MEDIA_SESSIONS_PER_NODE = "2048"
       } : {},
     )
 
