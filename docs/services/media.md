@@ -78,6 +78,7 @@ Options:
 - `format`: `"pcm_s16le"` (default), `"pcm_f32le"`, or `"encoded"`.
 - `sampleRate`: PCM sample rate in Hz (`8000`–`96000`, default `8000`). When different from the wire codec rate (`8000` Hz), Rust resamples transparently.
 - `ptimeMs`: packetization interval in ms (`10`, `20`, `30`, `40`, or `60`; default `20`).
+- `readFrameMs`: PCM read batching interval in ms (must be a multiple of `ptimeMs` between `ptimeMs` and `1000`; default `ptimeMs`). Accumulates decoded PCM in Rust before resampling and waking `session.readable` (and flushes trailing samples on silence gaps or `close()`). Only supported for PCM formats (`pcm_s16le`, `pcm_f32le`).
 - `direction`: `"sendrecv"` (default), `"sendonly"`, `"recvonly"`, or `"inactive"`.
 - `srtp`: `"disabled"` (default), `"optional"`, `"required"`, or `{ mode, suite, localKey, remoteKey }`. Supports `AES_CM_128_HMAC_SHA1_80` (RFC 3711 / RFC 4568 SDES).
 - `symmetricRtp`: boolean (default `true`). Learns the peer's source `ip:port` from the first valid RTP packet.
@@ -95,7 +96,7 @@ Inbound jitter buffering drains up to 8 packets per pacer tick to assemble `ptim
 
 Properties:
 - `id`, `localAddress`, `localIp`, `localPort`, `rtcpPort`, `remoteAddress`
-- `codec`, `format`, `sampleRate`, `ptimeMs`, `direction`, `srtpActive`, `rtcpMux`, `dtmfPayloadType`
+- `codec`, `format`, `sampleRate`, `ptimeMs`, `readFrameMs`, `direction`, `srtpActive`, `rtcpMux`, `dtmfPayloadType`
 - `closed`: `Promise<void>`
 - `readable`: `ReadableStream<ArrayBuffer>`
 - `writable`: `WritableStream<ArrayBuffer | ArrayBufferView>`

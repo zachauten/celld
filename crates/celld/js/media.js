@@ -85,6 +85,15 @@
     return out;
   }
 
+  function validateBufferSource(chunk) {
+    if (chunk instanceof ArrayBuffer || ArrayBuffer.isView(chunk)) {
+      return;
+    }
+    throw new TypeError(
+      "MediaSession writable stream only accepts ArrayBuffer or ArrayBufferView chunks.",
+    );
+  }
+
   function snapshotBufferSource(chunk) {
     if (chunk instanceof ArrayBuffer) {
       const copy = new Uint8Array(chunk.byteLength);
@@ -136,9 +145,10 @@
       );
 
       const snapshots = [];
+      let inFlight = false;
       this._writable = new WritableStream(
         {
-          async write(_chunk) {
+          write(_chunk) {
             const bytes = snapshots.shift();
             if (!bytes) {
               throw new TypeError("MediaSession writable stream was aborted.");
@@ -146,19 +156,42 @@
             if (session._isClosed) {
               throw new TypeError("MediaSession is closed.");
             }
-            await __media_write(session._id, bytes);
+            inFlight = true;
+            const res = __media_write(session._id, bytes);
+            if (res && typeof res.then === "function") {
+              return res.then(
+                () => {
+                  inFlight = false;
+                },
+                (err) => {
+                  inFlight = false;
+                  throw err;
+                },
+              );
+            }
+            queueMicrotask(() => {
+              inFlight = false;
+            });
+            return undefined;
           },
-          async close() {
+          close() {
             snapshots.length = 0;
+            inFlight = false;
           },
           abort() {
             snapshots.length = 0;
+            inFlight = false;
           },
         },
         {
           highWaterMark: 1,
           size(chunk) {
-            snapshots.push(snapshotBufferSource(chunk));
+            if (!inFlight && snapshots.length === 0) {
+              validateBufferSource(chunk);
+              snapshots.push(chunk);
+            } else {
+              snapshots.push(snapshotBufferSource(chunk));
+            }
             return 1;
           },
         },
@@ -177,6 +210,7 @@
       this._format = meta.format;
       this._sampleRate = meta.sampleRate;
       this._ptimeMs = meta.ptimeMs;
+      this._readFrameMs = meta.readFrameMs ?? meta.ptimeMs;
       this._direction = meta.direction;
       this._srtpActive = !!meta.srtpActive;
       this._rtcpMux = !!meta.rtcpMux;
@@ -227,6 +261,7 @@
     get format() { return this._format; }
     get sampleRate() { return this._sampleRate; }
     get ptimeMs() { return this._ptimeMs; }
+    get readFrameMs() { return this._readFrameMs; }
     get direction() { return this._direction; }
     get srtpActive() { return this._srtpActive; }
     get rtcpMux() { return this._rtcpMux; }

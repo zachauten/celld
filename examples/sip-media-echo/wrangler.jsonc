@@ -2,6 +2,9 @@
   "name": "sip-media-echo",
   "main": "index.js",
   "compatibility_date": "2026-01-01",
+  "vars": {
+    "READ_FRAME_MS": "100"
+  },
   "durable_objects": {
     "bindings": [{ "name": "CALLS", "class_name": "MediaCall" }]
   },

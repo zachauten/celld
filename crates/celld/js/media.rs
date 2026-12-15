@@ -238,13 +238,42 @@ pub(super) fn op_media_write(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Media);
+    if !gate.is_gated() {
+        let Some(outcome) = with_buffer_source_slice(args.get(1), |slice| {
+            let Some(session) = crate::media::get_session(id) else {
+                return Err("MediaSession is closed".to_string());
+            };
+            session.try_write_bytes(slice)
+        }) else {
+            return loader_throw(
+                scope,
+                "MediaSession writable stream only accepts ArrayBuffer or ArrayBufferView values.",
+            );
+        };
+        match outcome {
+            Ok(crate::media::TryWriteOutcome::Written) => return,
+            Ok(crate::media::TryWriteOutcome::WouldBlock(pending)) => {
+                let async_id = asyncrt::enqueue(async move {
+                    let session = crate::media::get_session(id).ok_or("MediaSession is closed")?;
+                    session.write_pending(pending).await?;
+                    Ok::<String, String>(String::new())
+                });
+                rv.set(promise_for(scope, async_id));
+                return;
+            }
+            Err(err) => {
+                loader_throw(scope, &err);
+                return;
+            }
+        }
+    }
     let Some(bytes) = buffer_source_bytes(args.get(1)) else {
         return loader_throw(
             scope,
             "MediaSession writable stream only accepts ArrayBuffer or ArrayBufferView values.",
         );
     };
-    let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Media);
     let async_id = asyncrt::enqueue(async move {
         await_egress_gate(gate).await?;
         let session = crate::media::get_session(id).ok_or("MediaSession is closed")?;
@@ -1264,6 +1293,236 @@ mod tests {
                 echoed_final_window >= 10,
                 "expected echo to remain alive in final 400ms window, got {echoed_final_window}"
             );
+        });
+    }
+
+    #[test]
+    fn media_read_frame_ms_batching_and_partial_flush() {
+        test_runtime().block_on(async {
+            let src = r#"
+                import { createMediaSession } from "celld:media";
+                const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+                export default {
+                    async fetch() {
+                        const invalidErrors = [];
+                        for (const opts of [
+                            { readFrameMs: 15 },
+                            { readFrameMs: 30 },
+                            { readFrameMs: 1200 },
+                            { format: "encoded", readFrameMs: 100 },
+                        ]) {
+                            try {
+                                await createMediaSession(opts);
+                            } catch (e) {
+                                invalidErrors.push(String(e.message || e));
+                            }
+                        }
+
+                        const a = await createMediaSession({
+                            codec: "pcmu",
+                            format: "pcm_s16le",
+                            sampleRate: 8000,
+                            jitterBuffer: { mode: "none" },
+                            idleTimeoutMs: 0,
+                        });
+                        const b = await createMediaSession({
+                            codec: "pcmu",
+                            format: "pcm_s16le",
+                            sampleRate: 16000,
+                            readFrameMs: 100,
+                            jitterBuffer: { mode: "none" },
+                            idleTimeoutMs: 0,
+                        });
+                        await a.applyAnswer(await b.acceptOffer(a.createOffer()));
+
+                        const frames = [];
+                        const pump = (async () => {
+                            for await (const frame of b.readable) {
+                                frames.push(frame.byteLength);
+                            }
+                        })();
+
+                        const tone = new Int16Array(160);
+                        for (let i = 0; i < 160; i++) {
+                            tone[i] = Math.round(Math.sin((2 * Math.PI * i) / 16) * 10000);
+                        }
+                        const writer = a.writable.getWriter();
+
+                        // 1) Full 100ms batch (5 x 20ms) -> 3200 bytes at 16kHz s16le
+                        for (let i = 0; i < 5; i++) {
+                            await writer.write(tone.buffer.slice(0));
+                        }
+                        await sleep(160);
+
+                        // 2) Partial 60ms talkspurt (3 x 20ms) -> flushes on silence gap (>=100ms)
+                        for (let i = 0; i < 3; i++) {
+                            await writer.write(tone.buffer.slice(0));
+                        }
+                        await sleep(220);
+
+                        // 3) Trailing 40ms (2 x 20ms) -> flushes on close()
+                        for (let i = 0; i < 2; i++) {
+                            await writer.write(tone.buffer.slice(0));
+                        }
+                        await sleep(80);
+                        await b.close();
+                        await a.close();
+                        await pump;
+
+                        return Response.json({
+                            invalidCount: invalidErrors.length,
+                            readFrameMsProp: b.readFrameMs,
+                            frames,
+                        });
+                    }
+                };
+            "#;
+            let runtime = start_stateless(src);
+            let resp = runtime
+                .fetch(
+                    "http://localhost/".to_string(),
+                    "GET".to_string(),
+                    RequestBody::Bytes(bytes::Bytes::new()),
+                    Vec::new(),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status, 200, "body: {}", String::from_utf8_lossy(&resp.body));
+            let json: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+            assert_eq!(json["invalidCount"], 4, "json: {json}");
+            assert_eq!(json["readFrameMsProp"], 100, "json: {json}");
+            let frames: Vec<u64> = json["frames"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap())
+                .collect();
+            assert_eq!(frames, vec![3200, 1920, 1280], "json: {json}");
+        });
+    }
+
+    #[test]
+    fn media_write_sync_fast_path_backpressure_and_pipelined_mutation_safety() {
+        test_runtime().block_on(async {
+            let src = r#"
+                import { createMediaSession } from "celld:media";
+                const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+                export default {
+                    async fetch() {
+                        const a = await createMediaSession({
+                            codec: "pcmu",
+                            format: "pcm_s16le",
+                            sampleRate: 8000,
+                            maxOutboundBufferedMs: 40,
+                            jitterBuffer: { mode: "none" },
+                            idleTimeoutMs: 0,
+                        });
+                        const b = await createMediaSession({
+                            codec: "pcmu",
+                            format: "pcm_s16le",
+                            sampleRate: 8000,
+                            jitterBuffer: { mode: "none" },
+                            idleTimeoutMs: 0,
+                        });
+                        await a.applyAnswer(await b.acceptOffer(a.createOffer()));
+
+                        const received = [];
+                        const pump = (async () => {
+                            for await (const frame of b.readable) {
+                                received.push(new Int16Array(frame));
+                            }
+                        })();
+
+                        const makeTone = (amp) => {
+                            const arr = new Int16Array(160);
+                            for (let i = 0; i < 160; i++) {
+                                arr[i] = Math.round(Math.sin((2 * Math.PI * i) / 16) * amp);
+                            }
+                            return arr;
+                        };
+
+                        const writer = a.writable.getWriter();
+
+                        // 1) Pipelined writes followed by immediate caller-side buffer zeroing
+                        const b1 = makeTone(10000).buffer;
+                        const b2 = makeTone(10000).buffer;
+                        const p1 = writer.write(b1);
+                        const p2 = writer.write(b2);
+                        new Int16Array(b1).fill(0);
+                        new Int16Array(b2).fill(0);
+                        await Promise.all([p1, p2]);
+                        await sleep(100);
+
+                        const pipelinedNonZero = received.filter((v) =>
+                            v.some((s) => Math.abs(s) > 4000)
+                        ).length;
+
+                        // 2) Backpressure when chunk exceeds maxOutboundBufferedMs (100ms > 40ms)
+                        const longBuf = new Int16Array(800);
+                        for (let i = 0; i < 800; i++) {
+                            longBuf[i] = Math.round(Math.sin((2 * Math.PI * i) / 16) * 8000);
+                        }
+                        const beforeLong = received.length;
+                        let longSettled = false;
+                        const pLong = writer.write(longBuf).then(() => {
+                            longSettled = true;
+                        });
+                        await sleep(10);
+                        const blockedAt10ms = !longSettled;
+                        await pLong;
+                        await sleep(140);
+                        const longFrames = received.length - beforeLong;
+
+                        // 3) Invalid chunk type and closed session rejections
+                        let badTypeRejected = false;
+                        try {
+                            await writer.write("not-a-buffer");
+                        } catch {
+                            badTypeRejected = true;
+                        }
+
+                        await a.close();
+                        await b.close();
+                        await pump;
+
+                        const c = await createMediaSession({ codec: "pcmu", idleTimeoutMs: 0 });
+                        await c.close();
+                        let closedRejected = false;
+                        try {
+                            await c.writable.getWriter().write(new Uint8Array(320));
+                        } catch {
+                            closedRejected = true;
+                        }
+
+                        return Response.json({
+                            pipelinedNonZero,
+                            blockedAt10ms,
+                            longFrames,
+                            badTypeRejected,
+                            closedRejected,
+                        });
+                    }
+                };
+            "#;
+            let runtime = start_stateless(src);
+            let resp = runtime
+                .fetch(
+                    "http://localhost/".to_string(),
+                    "GET".to_string(),
+                    RequestBody::Bytes(bytes::Bytes::new()),
+                    Vec::new(),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status, 200, "body: {}", String::from_utf8_lossy(&resp.body));
+            let json: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+            assert_eq!(json["pipelinedNonZero"], 2, "json: {json}");
+            assert_eq!(json["blockedAt10ms"], true, "json: {json}");
+            assert_eq!(json["longFrames"], 5, "json: {json}");
+            assert_eq!(json["badTypeRejected"], true, "json: {json}");
+            assert_eq!(json["closedRejected"], true, "json: {json}");
         });
     }
 }

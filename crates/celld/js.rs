@@ -10352,6 +10352,24 @@ fn buffer_source_bytes(value: v8::Local<v8::Value>) -> Option<Vec<u8>> {
     Some(src.to_vec())
 }
 
+fn with_buffer_source_slice<R>(
+    value: v8::Local<v8::Value>,
+    f: impl FnOnce(&[u8]) -> R,
+) -> Option<R> {
+    if let Ok(ab) = v8::Local::<v8::ArrayBuffer>::try_from(value) {
+        let len = ab.byte_length();
+        if len == 0 {
+            return Some(f(&[]));
+        }
+        let store = ab.get_backing_store();
+        let data = store.data()?;
+        let src = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, len) };
+        return Some(f(src));
+    }
+    let bytes = view_bytes(value)?;
+    Some(f(&bytes))
+}
+
 fn webcrypto_return_bytes(
     scope: &mut v8::PinScope,
     mut rv: v8::ReturnValue<v8::Value>,

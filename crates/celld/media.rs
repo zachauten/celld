@@ -24,7 +24,7 @@ use rtp_engine::srtp::{KEYING_MATERIAL_LEN, SrtpContext};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, watch};
@@ -69,8 +69,8 @@ struct MediaRuntimeState {
     scope_sessions: HashMap<String, Vec<u64>>,
 }
 
-fn registry() -> &'static Mutex<MediaRuntimeState> {
-    static STATE: OnceLock<Mutex<MediaRuntimeState>> = OnceLock::new();
+fn registry() -> &'static RwLock<MediaRuntimeState> {
+    static STATE: OnceLock<RwLock<MediaRuntimeState>> = OnceLock::new();
     STATE.get_or_init(Default::default)
 }
 
@@ -89,7 +89,7 @@ pub fn configure(config: MediaConfig) -> Result<(), String> {
         Some((start, end)) => Some(PortPoolState::new(start, end)?),
         None => None,
     };
-    let mut guard = registry().lock().unwrap();
+    let mut guard = registry().write().unwrap();
     guard.config = config;
     guard.port_pool = pool;
     Ok(())
@@ -157,6 +157,7 @@ pub struct MediaSessionOptions {
     pub format: Option<String>,
     pub sample_rate: Option<u32>,
     pub ptime_ms: Option<u32>,
+    pub read_frame_ms: Option<u32>,
     pub direction: Option<String>,
     pub srtp: Option<SrtpOptionsInput>,
     pub symmetric_rtp: Option<bool>,
@@ -191,6 +192,7 @@ pub struct MediaSessionMeta {
     pub format: String,
     pub sample_rate: u32,
     pub ptime_ms: u32,
+    pub read_frame_ms: u32,
     pub direction: String,
     pub srtp_active: bool,
     pub rtcp_mux: bool,
@@ -371,6 +373,18 @@ struct InboundQueue {
     frames: VecDeque<Vec<u8>>,
     max_frames: usize,
     dropped: u64,
+    pending_pcm_8k: Vec<i16>,
+    last_pcm_mono_ms: u64,
+}
+
+pub enum PendingOutboundWrite {
+    Encoded(Vec<u8>),
+    Pcm8k(Vec<i16>),
+}
+
+pub enum TryWriteOutcome {
+    Written,
+    WouldBlock(PendingOutboundWrite),
 }
 
 enum OutboundQueue {
@@ -399,6 +413,7 @@ pub struct MediaSessionHandle {
     format: MediaFormat,
     sample_rate: u32,
     ptime_ms: u32,
+    read_frame_ms: u32,
     symmetric_rtp: bool,
     idle_timeout_ms: u64,
     comfort_silence: bool,
@@ -496,7 +511,7 @@ struct BoundMediaSockets {
 
 async fn bind_media_sockets(rtcp_mux: bool) -> Result<BoundMediaSockets, String> {
     let (listen_addr, advertise_addr, has_pool) = {
-        let guard = registry().lock().unwrap();
+        let guard = registry().read().unwrap();
         (
             guard.config.listen_addr,
             guard.config.advertise_addr,
@@ -507,7 +522,7 @@ async fn bind_media_sockets(rtcp_mux: bool) -> Result<BoundMediaSockets, String>
     if has_pool {
         for _ in 0..32 {
             let alloc = {
-                let mut guard = registry().lock().unwrap();
+                let mut guard = registry().write().unwrap();
                 guard
                     .port_pool
                     .as_mut()
@@ -533,7 +548,7 @@ async fn bind_media_sockets(rtcp_mux: bool) -> Result<BoundMediaSockets, String>
                             }
                             Err(_) => {
                                 drop(rtp_sock);
-                                let mut guard = registry().lock().unwrap();
+                                let mut guard = registry().write().unwrap();
                                 if let Some(pool) = guard.port_pool.as_mut() {
                                     pool.release(rtp_port, Some(rtcp_port));
                                 }
@@ -550,7 +565,7 @@ async fn bind_media_sockets(rtcp_mux: bool) -> Result<BoundMediaSockets, String>
                     });
                 }
                 Err(_) => {
-                    let mut guard = registry().lock().unwrap();
+                    let mut guard = registry().write().unwrap();
                     if let Some(pool) = guard.port_pool.as_mut() {
                         pool.release(rtp_port, rtcp_port_opt);
                     }
@@ -682,6 +697,7 @@ impl MediaSessionHandle {
             format: self.format.as_str().to_string(),
             sample_rate: self.sample_rate,
             ptime_ms: self.ptime_ms,
+            read_frame_ms: self.read_frame_ms,
             direction: state.direction.as_str().to_string(),
             srtp_active: state.srtp_tx.is_some() && state.srtp_rx.is_some(),
             rtcp_mux: state.rtcp_mux,
@@ -726,16 +742,57 @@ impl MediaSessionHandle {
         self.events_notify.notify_waiters();
     }
 
-    fn push_inbound_pcm(&self, pcm_8k: &[i16]) {
-        if self.format == MediaFormat::Encoded {
-            return;
-        }
+    fn encode_inbound_pcm(&self, pcm_8k: &[i16]) -> Vec<u8> {
         let resampled = if self.sample_rate != WIRE_CLOCK_RATE {
             resample_linear_i16(pcm_8k, WIRE_CLOCK_RATE, self.sample_rate)
         } else {
             pcm_8k.to_vec()
         };
-        let bytes = encode_pcm_chunk(self.format, &resampled);
+        encode_pcm_chunk(self.format, &resampled)
+    }
+
+    fn push_inbound_pcm(&self, pcm_8k: &[i16]) {
+        if self.format == MediaFormat::Encoded || pcm_8k.is_empty() {
+            return;
+        }
+        let target_samples = ((WIRE_CLOCK_RATE * self.read_frame_ms) / 1000) as usize;
+        if self.read_frame_ms == self.ptime_ms
+            && pcm_8k.len() == target_samples
+            && self.inbound.lock().unwrap().pending_pcm_8k.is_empty()
+        {
+            let bytes = self.encode_inbound_pcm(pcm_8k);
+            self.push_inbound_bytes(bytes);
+            return;
+        }
+        let ready_chunks: Vec<Vec<i16>> = {
+            let mut q = self.inbound.lock().unwrap();
+            q.pending_pcm_8k.extend_from_slice(pcm_8k);
+            q.last_pcm_mono_ms = crate::asyncrt::mono_ms();
+            let mut chunks = Vec::new();
+            while q.pending_pcm_8k.len() >= target_samples {
+                let chunk: Vec<i16> = q.pending_pcm_8k.drain(..target_samples).collect();
+                chunks.push(chunk);
+            }
+            chunks
+        };
+        for chunk in ready_chunks {
+            let bytes = self.encode_inbound_pcm(&chunk);
+            self.push_inbound_bytes(bytes);
+        }
+    }
+
+    fn flush_pending_inbound_pcm(&self) {
+        if self.format == MediaFormat::Encoded {
+            return;
+        }
+        let pending = {
+            let mut q = self.inbound.lock().unwrap();
+            if q.pending_pcm_8k.is_empty() {
+                return;
+            }
+            std::mem::take(&mut q.pending_pcm_8k)
+        };
+        let bytes = self.encode_inbound_pcm(&pending);
         self.push_inbound_bytes(bytes);
     }
 
@@ -775,49 +832,98 @@ impl MediaSessionHandle {
         }
     }
 
-    pub async fn write_bytes(&self, bytes: Vec<u8>) -> Result<(), String> {
+    pub fn try_write_bytes(&self, bytes: &[u8]) -> Result<TryWriteOutcome, String> {
         if self.closed.load(Ordering::Acquire) {
             return Err("MediaSession is closed".to_string());
         }
         if self.bridge_tx_bridged.load(Ordering::Acquire) {
-            return Err("cannot write() to a MediaSession while its outbound stream is bridged".to_string());
+            return Err(
+                "cannot write() to a MediaSession while its outbound stream is bridged".to_string(),
+            );
         }
         if bytes.is_empty() {
-            return Ok(());
+            return Ok(TryWriteOutcome::Written);
         }
         match self.format {
             MediaFormat::Encoded => {
-                loop {
-                    let notified = {
-                        if self.closed.load(Ordering::Acquire) {
-                            return Err("MediaSession is closed".to_string());
-                        }
-                        if self.bridge_tx_bridged.load(Ordering::Acquire) {
-                            return Err("MediaSession outbound stream was bridged".to_string());
-                        }
-                        let mut q = self.outbound.lock().unwrap();
-                        let OutboundQueue::Encoded { packets, max_packets } = &mut *q else {
-                            unreachable!();
-                        };
-                        if packets.len() < *max_packets {
-                            packets.push_back(bytes);
-                            return Ok(());
-                        }
-                        self.outbound_space_notify.notified()
-                    };
-                    notified.await;
+                let mut q = self.outbound.lock().unwrap();
+                let OutboundQueue::Encoded {
+                    packets,
+                    max_packets,
+                } = &mut *q
+                else {
+                    unreachable!();
+                };
+                if packets.len() < *max_packets {
+                    packets.push_back(bytes.to_vec());
+                    Ok(TryWriteOutcome::Written)
+                } else {
+                    Ok(TryWriteOutcome::WouldBlock(PendingOutboundWrite::Encoded(
+                        bytes.to_vec(),
+                    )))
                 }
             }
             MediaFormat::PcmS16Le | MediaFormat::PcmF32Le => {
-                let pcm = decode_pcm_chunk(self.format, &bytes)?;
+                let pcm = decode_pcm_chunk(self.format, bytes)?;
                 let pcm_8k = if self.sample_rate != WIRE_CLOCK_RATE {
                     resample_linear_i16(&pcm, self.sample_rate, WIRE_CLOCK_RATE)
                 } else {
                     pcm
                 };
                 if pcm_8k.is_empty() {
-                    return Ok(());
+                    return Ok(TryWriteOutcome::Written);
                 }
+                let mut q = self.outbound.lock().unwrap();
+                let OutboundQueue::Pcm {
+                    samples,
+                    max_samples,
+                } = &mut *q
+                else {
+                    unreachable!();
+                };
+                let avail = max_samples.saturating_sub(samples.len());
+                if avail >= pcm_8k.len() {
+                    samples.extend(&pcm_8k);
+                    Ok(TryWriteOutcome::Written)
+                } else {
+                    if avail > 0 {
+                        samples.extend(&pcm_8k[..avail]);
+                    }
+                    Ok(TryWriteOutcome::WouldBlock(PendingOutboundWrite::Pcm8k(
+                        pcm_8k[avail..].to_vec(),
+                    )))
+                }
+            }
+        }
+    }
+
+    pub async fn write_pending(&self, pending: PendingOutboundWrite) -> Result<(), String> {
+        match pending {
+            PendingOutboundWrite::Encoded(bytes) => loop {
+                let notified = {
+                    if self.closed.load(Ordering::Acquire) {
+                        return Err("MediaSession is closed".to_string());
+                    }
+                    if self.bridge_tx_bridged.load(Ordering::Acquire) {
+                        return Err("MediaSession outbound stream was bridged".to_string());
+                    }
+                    let mut q = self.outbound.lock().unwrap();
+                    let OutboundQueue::Encoded {
+                        packets,
+                        max_packets,
+                    } = &mut *q
+                    else {
+                        unreachable!();
+                    };
+                    if packets.len() < *max_packets {
+                        packets.push_back(bytes);
+                        return Ok(());
+                    }
+                    self.outbound_space_notify.notified()
+                };
+                notified.await;
+            },
+            PendingOutboundWrite::Pcm8k(pcm_8k) => {
                 let mut offset = 0usize;
                 while offset < pcm_8k.len() {
                     let notified = {
@@ -828,7 +934,11 @@ impl MediaSessionHandle {
                             return Err("MediaSession outbound stream was bridged".to_string());
                         }
                         let mut q = self.outbound.lock().unwrap();
-                        let OutboundQueue::Pcm { samples, max_samples } = &mut *q else {
+                        let OutboundQueue::Pcm {
+                            samples,
+                            max_samples,
+                        } = &mut *q
+                        else {
                             unreachable!();
                         };
                         let avail = max_samples.saturating_sub(samples.len());
@@ -846,6 +956,13 @@ impl MediaSessionHandle {
                 }
                 Ok(())
             }
+        }
+    }
+
+    pub async fn write_bytes(&self, bytes: Vec<u8>) -> Result<(), String> {
+        match self.try_write_bytes(&bytes)? {
+            TryWriteOutcome::Written => Ok(()),
+            TryWriteOutcome::WouldBlock(pending) => self.write_pending(pending).await,
         }
     }
 
@@ -1536,6 +1653,16 @@ impl MediaSessionHandle {
                         };
                         if let Some(pcm) = popped {
                             self.push_inbound_pcm(&pcm);
+                        } else if self.read_frame_ms > self.ptime_ms {
+                            let should_flush = {
+                                let q = self.inbound.lock().unwrap();
+                                !q.pending_pcm_8k.is_empty()
+                                    && now.saturating_sub(q.last_pcm_mono_ms)
+                                        >= u64::from(self.read_frame_ms)
+                            };
+                            if should_flush {
+                                self.flush_pending_inbound_pcm();
+                            }
                         }
                     }
 
@@ -1860,6 +1987,18 @@ pub async fn create_session_with_id(
     if ![10, 20, 30, 40, 60].contains(&ptime_ms) {
         return Err(format!("ptimeMs must be 10, 20, 30, 40, or 60, got {ptime_ms}"));
     }
+    let read_frame_ms = opts.read_frame_ms.unwrap_or(ptime_ms);
+    if read_frame_ms < ptime_ms || read_frame_ms > 1000 || !read_frame_ms.is_multiple_of(ptime_ms) {
+        return Err(format!(
+            "readFrameMs must be a multiple of ptimeMs ({ptime_ms}) between {ptime_ms} and 1000, got {read_frame_ms}"
+        ));
+    }
+    if format == MediaFormat::Encoded && read_frame_ms != ptime_ms {
+        return Err(
+            "readFrameMs batching is only supported for PCM formats (pcm_s16le, pcm_f32le)"
+                .to_string(),
+        );
+    }
     let direction = match &opts.direction {
         Some(d) => MediaDirection::parse(d).ok_or_else(|| format!("invalid direction: {d}"))?,
         None => MediaDirection::SendRecv,
@@ -1885,7 +2024,7 @@ pub async fn create_session_with_id(
     let max_inbound_buffered_ms = opts
         .max_inbound_buffered_ms
         .unwrap_or(DEFAULT_MAX_INBOUND_BUFFERED_MS)
-        .max(ptime_ms);
+        .max(read_frame_ms);
     let max_outbound_buffered_ms = opts
         .max_outbound_buffered_ms
         .unwrap_or(DEFAULT_MAX_OUTBOUND_BUFFERED_MS)
@@ -1974,7 +2113,7 @@ pub async fn create_session_with_id(
 
     // Enforce node-wide session limit before binding sockets
     {
-        let guard = registry().lock().unwrap();
+        let guard = registry().read().unwrap();
         if guard.sessions.len() >= guard.config.max_sessions_per_node {
             return Err(format!(
                 "node media session limit reached ({})",
@@ -2027,7 +2166,7 @@ pub async fn create_session_with_id(
     let decoder = create_decoder(to_engine_codec(primary_codec))
         .map_err(|e| format!("create decoder: {e}"))?;
 
-    let max_inbound_frames = (max_inbound_buffered_ms / ptime_ms).max(1) as usize;
+    let max_inbound_frames = (max_inbound_buffered_ms / read_frame_ms).max(1) as usize;
     let max_outbound_packets = (max_outbound_buffered_ms / ptime_ms).max(1) as usize;
     let max_outbound_samples = ((WIRE_CLOCK_RATE * max_outbound_buffered_ms) / 1000).max(160) as usize;
     let outbound = match format {
@@ -2057,6 +2196,7 @@ pub async fn create_session_with_id(
         format,
         sample_rate,
         ptime_ms,
+        read_frame_ms,
         symmetric_rtp,
         idle_timeout_ms,
         comfort_silence,
@@ -2091,6 +2231,8 @@ pub async fn create_session_with_id(
             frames: VecDeque::new(),
             max_frames: max_inbound_frames,
             dropped: 0,
+            pending_pcm_8k: Vec::new(),
+            last_pcm_mono_ms: now_mono,
         }),
         inbound_notify: Notify::new(),
         outbound: Mutex::new(outbound),
@@ -2105,7 +2247,7 @@ pub async fn create_session_with_id(
     });
 
     {
-        let mut guard = registry().lock().unwrap();
+        let mut guard = registry().write().unwrap();
         if guard.sessions.len() >= guard.config.max_sessions_per_node {
             if let Some((rtp_p, rtcp_p)) = handle.pool_ports {
                 if let Some(pool) = guard.port_pool.as_mut() {
@@ -2132,12 +2274,12 @@ pub async fn create_session_with_id(
 }
 
 pub fn get_session(id: u64) -> Option<Arc<MediaSessionHandle>> {
-    registry().lock().unwrap().sessions.get(&id).cloned()
+    registry().read().unwrap().sessions.get(&id).cloned()
 }
 
 pub fn close_session(id: u64, reason: &str) -> bool {
     let (handle, attached_bridges) = {
-        let mut guard = registry().lock().unwrap();
+        let mut guard = registry().write().unwrap();
         let Some(handle) = guard.sessions.remove(&id) else {
             return false;
         };
@@ -2166,6 +2308,8 @@ pub fn close_session(id: u64, reason: &str) -> bool {
         close_bridge(bid);
     }
 
+    handle.flush_pending_inbound_pcm();
+
     if !handle.closed.swap(true, Ordering::AcqRel) {
         let _ = handle.shutdown_tx.send(true);
         handle.push_event(MediaEvent::Close {
@@ -2193,7 +2337,7 @@ pub fn close_session(id: u64, reason: &str) -> bool {
 /// return the closed session IDs.
 pub fn close_scope(cell: &str, reason: &str) -> Vec<u64> {
     let ids = {
-        let guard = registry().lock().unwrap();
+        let guard = registry().read().unwrap();
         guard
             .scope_sessions
             .get(cell)
@@ -2232,7 +2376,7 @@ pub fn create_bridge(a_id: u64, b_id: u64, opts: BridgeOptions) -> Result<Bridge
     };
 
     let (leg_a, leg_b) = {
-        let guard = registry().lock().unwrap();
+        let guard = registry().read().unwrap();
         let a = guard
             .sessions
             .get(&a_id)
@@ -2354,7 +2498,7 @@ pub fn create_bridge(a_id: u64, b_id: u64, opts: BridgeOptions) -> Result<Bridge
         counters,
         closed: AtomicBool::new(false),
     });
-    registry().lock().unwrap().bridges.insert(bridge_id, bridge);
+    registry().write().unwrap().bridges.insert(bridge_id, bridge);
 
     let mode_str = match effective_mode {
         BridgeMode::Passthrough => "passthrough",
@@ -2375,7 +2519,7 @@ pub fn create_bridge(a_id: u64, b_id: u64, opts: BridgeOptions) -> Result<Bridge
 }
 
 pub fn bridge_stats(bridge_id: u64) -> Option<BridgeStats> {
-    let bridge = registry().lock().unwrap().bridges.get(&bridge_id)?.clone();
+    let bridge = registry().read().unwrap().bridges.get(&bridge_id)?.clone();
     Some(BridgeStats {
         id: bridge.id,
         mode: match bridge.effective_mode {
@@ -2401,7 +2545,7 @@ fn detach_bridge_leg(rx_leg: &MediaSessionHandle, tx_leg: &MediaSessionHandle, b
 }
 
 pub fn close_bridge(bridge_id: u64) -> bool {
-    let Some(bridge) = registry().lock().unwrap().bridges.remove(&bridge_id) else {
+    let Some(bridge) = registry().write().unwrap().bridges.remove(&bridge_id) else {
         return false;
     };
     if bridge.closed.swap(true, Ordering::AcqRel) {

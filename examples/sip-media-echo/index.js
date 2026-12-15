@@ -18,10 +18,16 @@ export class MediaCall extends DurableObject {
         const offerSdp = await request.text();
         const isNew = !this.media;
         if (!this.media) {
+          const rawReadFrameMs = this.env?.READ_FRAME_MS;
+          const parsedReadFrameMs = rawReadFrameMs ? Number.parseInt(String(rawReadFrameMs), 10) : 0;
+          const readFrameMs = Number.isInteger(parsedReadFrameMs) && parsedReadFrameMs > 0
+            ? parsedReadFrameMs
+            : undefined;
           this.media = await createMediaSession({
             codecs: ["pcmu", "pcma"],
             format: "pcm_s16le",
             sampleRate: 16000,
+            ...(readFrameMs ? { readFrameMs } : {}),
             srtp: "optional",
           });
 
@@ -52,6 +58,7 @@ export class MediaCall extends DurableObject {
           localAddress: this.media.localAddress,
           remoteAddress: this.media.remoteAddress,
           codec: this.media.codec,
+          readFrameMs: this.media.readFrameMs,
           srtpActive: this.media.srtpActive,
         });
 

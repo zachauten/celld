@@ -5,7 +5,7 @@ Demonstrates a stateful SIP call session backed by a Durable Object and `celld:m
 - Answers `REGISTER` and `OPTIONS` (`Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, REGISTER`) so SIP softphones can register and call `sip:echo@127.0.0.1:5060`.
 - Routes `INVITE`, `ACK`, `CANCEL`, and `BYE` requests by `Call-ID` to a `MediaCall` Durable Object.
 - Negotiates SDP offer/answer (PCMU/PCMA, optional SRTP) via `media.acceptOffer()`.
-- Streams inbound 16 kHz PCM `ArrayBuffer` frames from `media.readable` back to `media.writable`.
+- Streams inbound 16 kHz PCM `ArrayBuffer` frames (configured via `READ_FRAME_MS` in `wrangler.jsonc`, defaulting to 100 ms) from `media.readable` back to `media.writable`.
 - Handles RFC 4733 DTMF barge-in (`#` calls `media.clearOutput()`).
 - Inspects live RTP statistics via `GET /?callId=<Call-ID>`.
 
