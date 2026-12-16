@@ -1528,4 +1528,270 @@ mod tests {
             assert_eq!(json["closedRejected"], true, "json: {json}");
         });
     }
+
+    #[test]
+    fn media_asymmetric_sample_rates_output_queue_and_read_frames_detach() {
+        test_runtime().block_on(async {
+            let src = r#"
+                import { createMediaSession, bridge } from "celld:media";
+                const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+                export default {
+                    async fetch() {
+                        let invalidCount = 0;
+                        for (const bad of [{ readSampleRate: 4000 }, { writeSampleRate: 100000 }]) {
+                            try {
+                                await createMediaSession(bad);
+                            } catch {
+                                invalidCount++;
+                            }
+                        }
+
+                        // a writes at 24 kHz and reads at 16 kHz; b echoes at 8 kHz
+                        const a = await createMediaSession({
+                            codec: "pcmu",
+                            format: "pcm_s16le",
+                            readSampleRate: 16000,
+                            writeSampleRate: 24000,
+                            jitterBuffer: { mode: "none" },
+                            idleTimeoutMs: 0,
+                        });
+                        const b = await createMediaSession({
+                            codec: "pcmu",
+                            format: "pcm_s16le",
+                            sampleRate: 8000,
+                            jitterBuffer: { mode: "none" },
+                            idleTimeoutMs: 0,
+                        });
+                        await a.applyAnswer(await b.acceptOffer(a.createOffer()));
+
+                        const echoAbort = new AbortController();
+                        const echoDone = b.readFrames(async (frame) => {
+                            const w = b.writable.getWriter();
+                            try {
+                                await w.write(frame);
+                            } finally {
+                                w.releaseLock();
+                            }
+                        }, { signal: echoAbort.signal });
+
+                        const receivedLengths = [];
+                        const aAbort = new AbortController();
+                        const aReadDone = a.readFrames((frame) => {
+                            receivedLengths.push(frame.byteLength);
+                        }, { signal: aAbort.signal });
+
+                        const outQ = a.createOutputQueue();
+                        // 20 ms at 24 kHz s16le = 480 samples = 960 bytes
+                        const chunk24k = new Int16Array(480);
+                        for (let i = 0; i < 480; i++) {
+                            chunk24k[i] = Math.round(Math.sin((2 * Math.PI * i) / 48) * 12000);
+                        }
+                        outQ.enqueue(chunk24k);
+                        outQ.enqueue(chunk24k);
+
+                        await sleep(160);
+                        outQ.interrupt();
+                        const qStats = outQ.stats;
+
+                        // Detach readers & output queue, then verify streams are unlocked
+                        // and fast-path bridge(a, b) succeeds cleanly.
+                        aAbort.abort();
+                        echoAbort.abort();
+                        await Promise.all([aReadDone, echoDone, outQ.detach()]);
+
+                        const aReadableLockedAfter = a.readable.locked;
+                        const aWritableLockedAfter = a.writable.locked;
+                        const mediaBridge = await bridge(a, b, { mode: "auto" });
+                        const bridgeMode = mediaBridge.mode;
+                        await mediaBridge.close();
+                        await a.close();
+                        await b.close();
+
+                        return Response.json({
+                            invalidCount,
+                            readSampleRate: a.readSampleRate,
+                            writeSampleRate: a.writeSampleRate,
+                            receivedCount: receivedLengths.length,
+                            allFrames16k20ms:
+                                receivedLengths.length > 0 &&
+                                receivedLengths.every((n) => n === 640),
+                            qChunksOut: qStats.chunksOut,
+                            qInterruptions: qStats.interruptions,
+                            aReadableLockedAfter,
+                            aWritableLockedAfter,
+                            bridgeMode,
+                        });
+                    }
+                };
+            "#;
+            let runtime = start_stateless(src);
+            let resp = runtime
+                .fetch(
+                    "http://localhost/".to_string(),
+                    "GET".to_string(),
+                    RequestBody::Bytes(bytes::Bytes::new()),
+                    Vec::new(),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status, 200, "body: {}", String::from_utf8_lossy(&resp.body));
+            let json: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+            assert_eq!(json["invalidCount"], 2, "json: {json}");
+            assert_eq!(json["readSampleRate"], 16000, "json: {json}");
+            assert_eq!(json["writeSampleRate"], 24000, "json: {json}");
+            assert!(json["receivedCount"].as_u64().unwrap() >= 1, "json: {json}");
+            assert_eq!(json["allFrames16k20ms"], true, "json: {json}");
+            assert!(json["qChunksOut"].as_u64().unwrap() >= 1, "json: {json}");
+            assert_eq!(json["qInterruptions"], 1, "json: {json}");
+            assert_eq!(json["aReadableLockedAfter"], false, "json: {json}");
+            assert_eq!(json["aWritableLockedAfter"], false, "json: {json}");
+            assert_eq!(json["bridgeMode"], "passthrough", "json: {json}");
+        });
+    }
+
+    #[test]
+    fn sip_uri_dialog_and_digest_auth_helpers() {
+        test_runtime().block_on(async {
+            let src = r#"
+                import {
+                    SipRequest,
+                    SipResponse,
+                    SipUri,
+                    SipDialog,
+                    parseDigestChallenge,
+                    buildDigestAuthHeader,
+                } from "celld:sip";
+                export default {
+                    async fetch() {
+                        const named = new SipUri('"Alice" <sip:alice@pbx.example.com:5062;transport=tcp>;tag=abc123');
+                        const ipv6 = new SipUri("sips:bob@[::1]");
+                        const invalidParsed = SipUri.parse("not-a-sip-uri");
+
+                        // Digest auth challenge parsing + MD5/SHA-256 auth header
+                        const challenge = 'Digest realm="celld.local", nonce="deadbeef", qop="auth", algorithm=SHA-256, opaque="xyz"';
+                        const parsedChallenge = parseDigestChallenge(challenge);
+                        const authHeader = await buildDigestAuthHeader({
+                            challengeHeader: challenge,
+                            username: "alice",
+                            password: "secret",
+                            method: "INVITE",
+                            uri: "sip:bob@celld.local",
+                        });
+
+                        // UAS dialog fromServerTransaction + BYE request + JSON round-trip
+                        const inInvite = new SipRequest("INVITE", "sip:bot@127.0.0.1:5060", {
+                            headers: {
+                                Via: "SIP/2.0/UDP 10.0.0.5:5060;branch=z9hG4bK1",
+                                From: '"Caller" <sip:caller@10.0.0.5>;tag=caller1',
+                                To: "<sip:bot@127.0.0.1:5060>",
+                                "Call-ID": "call-123",
+                                CSeq: "1 INVITE",
+                                Contact: "<sip:caller@10.0.0.5:5070>",
+                            },
+                            remoteAddress: "10.0.0.5:5070",
+                            transport: "udp",
+                        });
+                        const okRes = inInvite.createResponse(200, "OK", {
+                            Contact: "<sip:bot@127.0.0.1:5060>",
+                        });
+                        const aDialog = SipDialog.fromServerTransaction(inInvite, okRes);
+                        const restored = SipDialog.fromJSON(aDialog.toJSON());
+                        const aBye = restored.createRequest("BYE");
+
+                        // UAC dialog fromClientTransaction + ACK (keeps invite CSeq) + BYE (increments)
+                        const outInvite = new SipRequest("INVITE", "sip:agent@10.0.0.9:5060", {
+                            headers: {
+                                From: `<sip:bot@127.0.0.1>;tag=${SipDialog.generateTag("b2b")}`,
+                                To: "<sip:agent@10.0.0.9:5060>",
+                                "Call-ID": "b2b-call-123",
+                                CSeq: "1 INVITE",
+                            },
+                        });
+                        const bOk = new SipResponse(200, "OK", {
+                            From: outInvite.headers.get("From"),
+                            To: "<sip:agent@10.0.0.9:5060>;tag=agent9",
+                            "Call-ID": "b2b-call-123",
+                            CSeq: "2 INVITE", // simulates Digest auth retry bumping CSeq to 2
+                            Contact: "<sip:agent@10.0.0.9:5090>",
+                        });
+                        const bDialog = SipDialog.fromClientTransaction(outInvite, bOk, {
+                            destination: "10.0.0.9:5060",
+                        });
+                        const bAck = bDialog.createRequest("ACK");
+                        const bBye = bDialog.createRequest("BYE");
+
+                        return Response.json({
+                            named: {
+                                scheme: named.scheme,
+                                user: named.user,
+                                host: named.host,
+                                port: named.port,
+                                hostPort: named.hostPort,
+                                displayName: named.displayName,
+                                tag: named.tag,
+                                transport: named.uriParams.transport,
+                            },
+                            ipv6: {
+                                scheme: ipv6.scheme,
+                                user: ipv6.user,
+                                host: ipv6.host,
+                                port: ipv6.port,
+                                hostPort: ipv6.hostPort,
+                            },
+                            invalidParsed,
+                            parsedRealm: parsedChallenge?.realm,
+                            authStartsDigest: authHeader?.startsWith("Digest "),
+                            authHasQop: authHeader?.includes("qop=auth"),
+                            authHasOpaque: authHeader?.includes('opaque="xyz"'),
+                            aByeUri: aBye.uri,
+                            aByeFromHasTag: aBye.headers.get("From")?.includes(";tag="),
+                            aByeTo: aBye.headers.get("To"),
+                            aByeCSeq: aBye.headers.get("CSeq"),
+                            bAckUri: bAck.uri,
+                            bAckCSeq: bAck.headers.get("CSeq"),
+                            bByeCSeq: bBye.headers.get("CSeq"),
+                        });
+                    }
+                };
+            "#;
+            let runtime = start_stateless(src);
+            let resp = runtime
+                .fetch(
+                    "http://localhost/".to_string(),
+                    "GET".to_string(),
+                    RequestBody::Bytes(bytes::Bytes::new()),
+                    Vec::new(),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status, 200, "body: {}", String::from_utf8_lossy(&resp.body));
+            let json: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+            assert_eq!(json["named"]["scheme"], "sip", "json: {json}");
+            assert_eq!(json["named"]["user"], "alice", "json: {json}");
+            assert_eq!(json["named"]["host"], "pbx.example.com", "json: {json}");
+            assert_eq!(json["named"]["port"], 5062, "json: {json}");
+            assert_eq!(json["named"]["hostPort"], "pbx.example.com:5062", "json: {json}");
+            assert_eq!(json["named"]["displayName"], "Alice", "json: {json}");
+            assert_eq!(json["named"]["tag"], "abc123", "json: {json}");
+            assert_eq!(json["named"]["transport"], "tcp", "json: {json}");
+            assert_eq!(json["ipv6"]["scheme"], "sips", "json: {json}");
+            assert_eq!(json["ipv6"]["host"], "[::1]", "json: {json}");
+            assert_eq!(json["ipv6"]["port"], 5061, "json: {json}");
+            assert_eq!(json["ipv6"]["hostPort"], "[::1]:5061", "json: {json}");
+            assert!(json["invalidParsed"].is_null(), "json: {json}");
+            assert_eq!(json["parsedRealm"], "celld.local", "json: {json}");
+            assert_eq!(json["authStartsDigest"], true, "json: {json}");
+            assert_eq!(json["authHasQop"], true, "json: {json}");
+            assert_eq!(json["authHasOpaque"], true, "json: {json}");
+            assert_eq!(json["aByeUri"], "sip:caller@10.0.0.5:5070", "json: {json}");
+            assert_eq!(json["aByeFromHasTag"], true, "json: {json}");
+            assert_eq!(json["aByeTo"], "\"Caller\" <sip:caller@10.0.0.5>;tag=caller1", "json: {json}");
+            assert_eq!(json["aByeCSeq"], "1 BYE", "json: {json}");
+            assert_eq!(json["bAckUri"], "sip:agent@10.0.0.9:5090", "json: {json}");
+            assert_eq!(json["bAckCSeq"], "2 ACK", "json: {json}");
+            assert_eq!(json["bByeCSeq"], "3 BYE", "json: {json}");
+        });
+    }
 }

@@ -40,7 +40,16 @@ export default {
 Import SIP primitives from the built-in `celld:sip` specifier:
 
 ```js
-import { SipRequest, SipResponse, SipHeaders, send } from "celld:sip";
+import {
+  SipRequest,
+  SipResponse,
+  SipHeaders,
+  SipUri,
+  SipDialog,
+  send,
+  parseDigestChallenge,
+  buildDigestAuthHeader,
+} from "celld:sip";
 ```
 
 #### `SipRequest`
@@ -84,18 +93,79 @@ Manages SIP headers with case-insensitive name matching:
 - `headers.has(name)`: returns `true` if the header exists.
 - `headers.entries()`, `headers.keys()`, `headers.values()`: iterable accessors.
 
-#### `send(request)`
+#### `send(request, options?)`
 
 Sends an outbound SIP request:
 
 ```js
-const response = await send(new SipRequest("OPTIONS", "sip:pbx.example.com:5060"));
+const response = await send(new SipRequest("OPTIONS", "sip:pbx.example.com:5060"), {
+  destination: "pbx.example.com:5060",
+  transport: "udp",
+  auth: { username: "alice", password: "secret" },
+});
 console.log("Remote PBX status:", response.status);
 ```
 
 - Returns a `Promise<SipResponse>` resolving when the final response is received.
+- Options:
+  - `destination`: optional `"host:port"` override for transport routing.
+  - `transport`: optional `"udp"` or `"tcp"`.
+  - `auth`: optional `{ username, password }` (or `{ user, password }`) for automatic RFC 2617 / RFC 3261 §22.2 Digest authentication. On `401 Unauthorized` (`WWW-Authenticate`) or `407 Proxy Authentication Required` (`Proxy-Authenticate`), `send()` automatically computes the Digest response (`MD5`, `SHA-256`, `-sess`, `qop=auth`), increments `CSeq`, and retries once.
 - On UDP, automatically executes RFC 3261 client transaction timers (Timer A retransmissions and Timer B timeout).
 - On TCP, writes to the target connection or establishes an outbound TCP connection.
+
+#### `SipUri`
+
+Parses SIP URIs and Name-Addr header values (the SIP equivalent of `URL`):
+
+```js
+const uri = new SipUri('"Alice" <sip:alice@pbx.example.com:5060;transport=tcp>;tag=abc123');
+uri.scheme;      // "sip"
+uri.user;        // "alice"
+uri.host;        // "pbx.example.com" (IPv6 preserves brackets, e.g. "[::1]")
+uri.port;        // 5060 (defaults to 5060 for sip, 5061 for sips)
+uri.hostPort;    // "pbx.example.com:5060"
+uri.uri;         // "sip:alice@pbx.example.com:5060;transport=tcp"
+uri.displayName; // "Alice"
+uri.tag;         // "abc123"
+```
+
+- `new SipUri(raw)`: parses a SIP URI or Name-Addr string, throwing `TypeError` on invalid input.
+- `SipUri.parse(raw)`: returns a `SipUri` or `null` if invalid/empty.
+
+#### `SipDialog`
+
+Lightweight, JSON-serializable RFC 3261 dialog state and in-dialog request builder (`ACK`, `BYE`, `INFO`, re-`INVITE`):
+
+```js
+// UAS (inbound INVITE -> 200 OK)
+const okRes = request.createResponse(200, "OK", {
+  "Content-Type": "application/sdp",
+  Contact: `<sip:bot@${contactHost}>`,
+}, answerSdp);
+const aDialog = SipDialog.fromServerTransaction(request, okRes);
+
+// UAC (outbound INVITE -> 200 OK -> ACK)
+const bRes = await send(bInvite, { destination: target.hostPort, auth });
+const bDialog = SipDialog.fromClientTransaction(bInvite, bRes, { destination: target.hostPort });
+await bDialog.ack();
+
+// In-dialog teardown (automatically swaps From/To, increments CSeq, targets Contact)
+await bDialog.bye();
+await aDialog.bye();
+
+// Persist in Durable Object storage
+await ctx.storage.put("dialog", aDialog.toJSON());
+const restored = SipDialog.fromJSON(await ctx.storage.get("dialog"));
+```
+
+- `SipDialog.fromServerTransaction(inviteRequest, response)`
+- `SipDialog.fromClientTransaction(inviteRequest, response, sendOptions?)`
+- `SipDialog.generateTag(prefix?)`
+- `SipDialog.fromJSON(obj)` / `dialog.toJSON()`
+- `dialog.createRequest(method, init?)`
+- `dialog.send(method, init?, sendOptions?)`
+- `dialog.ack(init?, sendOptions?)` / `dialog.bye(init?, sendOptions?)`
 
 ### Handlers
 

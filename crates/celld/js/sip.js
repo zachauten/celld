@@ -355,10 +355,231 @@
     }
   }
 
-  async function send(request, options = {}) {
-    if (!(request instanceof SipRequest)) {
-      throw new TypeError("send() expects a SipRequest instance");
+  function generateHex(bytes = 4) {
+    const buf = new Uint8Array(bytes);
+    if (globalThis.crypto && crypto.getRandomValues) {
+      crypto.getRandomValues(buf);
     }
+    return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  function extractCSeqNumber(cseqHeader) {
+    const match = String(cseqHeader || "").trim().match(/^(\d+)/);
+    const parsed = match ? parseInt(match[1], 10) : 1;
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+  }
+
+  function parseSemicolonParams(str) {
+    const params = {};
+    if (!str) return params;
+    for (const part of str.split(";")) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const eq = trimmed.indexOf("=");
+      if (eq >= 0) {
+        const k = trimmed.slice(0, eq).trim().toLowerCase();
+        let v = trimmed.slice(eq + 1).trim();
+        if (v.length >= 2 && v.startsWith('"') && v.endsWith('"')) {
+          v = v.slice(1, -1);
+        }
+        if (k) params[k] = v;
+      } else {
+        params[trimmed.toLowerCase()] = "";
+      }
+    }
+    return params;
+  }
+
+  class SipUri {
+    constructor(input) {
+      if (input instanceof SipUri) {
+        this.scheme = input.scheme;
+        this.user = input.user;
+        this.host = input.host;
+        this.port = input.port;
+        this.hasExplicitPort = input.hasExplicitPort;
+        this.hostPort = input.hostPort;
+        this.uri = input.uri;
+        this.displayName = input.displayName;
+        this.tag = input.tag;
+        this.params = { ...input.params };
+        this.uriParams = { ...input.uriParams };
+        return;
+      }
+      if (typeof input !== "string" || !input.trim()) {
+        throw new TypeError("SipUri requires a non-empty SIP URI or Name-Addr string.");
+      }
+      const str = input.trim();
+      let displayName = null;
+      let rawUri = str;
+      let headerParamsStr = "";
+
+      const ltIdx = str.indexOf("<");
+      const gtIdx = ltIdx >= 0 ? str.indexOf(">", ltIdx + 1) : -1;
+      if (ltIdx >= 0 && gtIdx > ltIdx) {
+        const before = str.slice(0, ltIdx).trim();
+        if (before) {
+          displayName =
+            before.length >= 2 && before.startsWith('"') && before.endsWith('"')
+              ? before.slice(1, -1)
+              : before;
+        }
+        rawUri = str.slice(ltIdx + 1, gtIdx).trim();
+        headerParamsStr = str.slice(gtIdx + 1).trim();
+      } else {
+        const semiIdx = str.indexOf(";");
+        if (semiIdx >= 0) {
+          rawUri = str.slice(0, semiIdx).trim();
+          headerParamsStr = str.slice(semiIdx).trim();
+        }
+      }
+
+      const schemeMatch = /^(sips?):/i.exec(rawUri);
+      if (!schemeMatch) {
+        throw new TypeError(`Invalid SIP URI (expected sip: or sips: scheme): ${input}`);
+      }
+      const scheme = schemeMatch[1].toLowerCase();
+      const afterScheme = rawUri.slice(schemeMatch[0].length);
+      const qIdx = afterScheme.indexOf("?");
+      const withoutQuery = qIdx >= 0 ? afterScheme.slice(0, qIdx) : afterScheme;
+      const uriSemiIdx = withoutQuery.indexOf(";");
+      const authority = uriSemiIdx >= 0 ? withoutQuery.slice(0, uriSemiIdx) : withoutQuery;
+      const uriParamsStr = uriSemiIdx >= 0 ? withoutQuery.slice(uriSemiIdx) : "";
+
+      let user = null;
+      let hostPortPart = authority;
+      const atIdx = authority.lastIndexOf("@");
+      if (atIdx >= 0) {
+        user = authority.slice(0, atIdx) || null;
+        hostPortPart = authority.slice(atIdx + 1);
+      }
+
+      let host = "";
+      let port = scheme === "sips" ? 5061 : 5060;
+      let hasExplicitPort = false;
+
+      if (hostPortPart.startsWith("[")) {
+        const closeBracket = hostPortPart.indexOf("]");
+        if (closeBracket < 0) {
+          throw new TypeError(`Invalid IPv6 host in SIP URI: ${input}`);
+        }
+        host = hostPortPart.slice(0, closeBracket + 1);
+        const rest = hostPortPart.slice(closeBracket + 1);
+        if (rest.startsWith(":")) {
+          const parsedPort = Number.parseInt(rest.slice(1), 10);
+          if (!Number.isInteger(parsedPort) || parsedPort <= 0 || parsedPort > 65535) {
+            throw new TypeError(`Invalid port in SIP URI: ${input}`);
+          }
+          port = parsedPort;
+          hasExplicitPort = true;
+        }
+      } else {
+        const colonIdx = hostPortPart.lastIndexOf(":");
+        if (colonIdx >= 0) {
+          host = hostPortPart.slice(0, colonIdx);
+          const parsedPort = Number.parseInt(hostPortPart.slice(colonIdx + 1), 10);
+          if (!Number.isInteger(parsedPort) || parsedPort <= 0 || parsedPort > 65535) {
+            throw new TypeError(`Invalid port in SIP URI: ${input}`);
+          }
+          port = parsedPort;
+          hasExplicitPort = true;
+        } else {
+          host = hostPortPart;
+        }
+      }
+
+      if (!host) {
+        throw new TypeError(`Missing host in SIP URI: ${input}`);
+      }
+
+      const headerParams = parseSemicolonParams(headerParamsStr);
+      const uriParams = parseSemicolonParams(uriParamsStr);
+
+      this.scheme = scheme;
+      this.user = user;
+      this.host = host;
+      this.port = port;
+      this.hasExplicitPort = hasExplicitPort;
+      this.hostPort = `${host}:${port}`;
+      this.uri = rawUri;
+      this.displayName = displayName;
+      this.tag = headerParams.tag ?? null;
+      this.params = headerParams;
+      this.uriParams = uriParams;
+    }
+
+    static parse(input) {
+      if (input instanceof SipUri) return input;
+      if (typeof input !== "string" || !input.trim()) return null;
+      try {
+        return new SipUri(input);
+      } catch {
+        return null;
+      }
+    }
+
+    toString() {
+      return this.uri;
+    }
+  }
+
+  async function hashHex(algorithm, input) {
+    const norm = String(algorithm || "MD5").toUpperCase().replace(/-SESS$/, "");
+    const subtleAlg = norm === "SHA-256" || norm === "SHA256" ? "SHA-256" : "MD5";
+    const digest = await crypto.subtle.digest(subtleAlg, _encoder.encode(input));
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  function parseDigestChallenge(headerVal) {
+    if (!headerVal) return null;
+    const trimmed = String(headerVal).trim();
+    if (!/^digest\s+/i.test(trimmed)) return null;
+    const rest = trimmed.replace(/^digest\s+/i, "");
+    const params = {};
+    const re = /([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|([^,\s]+))/g;
+    let match;
+    while ((match = re.exec(rest)) !== null) {
+      params[match[1].toLowerCase()] = match[2] !== undefined ? match[2] : match[3];
+    }
+    return params;
+  }
+
+  async function buildDigestAuthHeader({ challengeHeader, username, password, method, uri }) {
+    const params = parseDigestChallenge(challengeHeader);
+    if (!params?.realm || !params?.nonce) return null;
+    const rawAlg = (params.algorithm || "MD5").toUpperCase();
+    const isSess = rawAlg.endsWith("-SESS");
+
+    let ha1 = await hashHex(rawAlg, `${username}:${params.realm}:${password}`);
+    const ha2 = await hashHex(rawAlg, `${method}:${uri}`);
+    const useAuthQop = (params.qop || "")
+      .split(",")
+      .map((q) => q.trim().toLowerCase())
+      .includes("auth");
+    const cnonce = generateHex(4);
+    const nc = "00000001";
+
+    if (isSess) {
+      ha1 = await hashHex(rawAlg, `${ha1}:${params.nonce}:${cnonce}`);
+    }
+    const response = useAuthQop
+      ? await hashHex(rawAlg, `${ha1}:${params.nonce}:${nc}:${cnonce}:auth:${ha2}`)
+      : await hashHex(rawAlg, `${ha1}:${params.nonce}:${ha2}`);
+
+    const parts = [
+      `username="${username}"`,
+      `realm="${params.realm}"`,
+      `nonce="${params.nonce}"`,
+      `uri="${uri}"`,
+      `response="${response}"`,
+    ];
+    if (params.algorithm) parts.push(`algorithm=${params.algorithm}`);
+    if (params.opaque !== undefined) parts.push(`opaque="${params.opaque}"`);
+    if (useAuthQop) parts.push(`qop=auth`, `nc=${nc}`, `cnonce="${cnonce}"`);
+    return `Digest ${parts.join(", ")}`;
+  }
+
+  async function _sendOnce(request, options = {}) {
     const rawReq = {
       method: request.method,
       uri: request.uri,
@@ -384,15 +605,229 @@
     });
   }
 
+  async function send(request, options = {}) {
+    if (!(request instanceof SipRequest)) {
+      throw new TypeError("send() expects a SipRequest instance");
+    }
+    const res = await _sendOnce(request, options);
+    const auth = options?.auth;
+    const username = auth?.username ?? auth?.user;
+    const password = auth?.password;
+    if ((res.status === 401 || res.status === 407) && username && password) {
+      const challengeHeader =
+        res.status === 401
+          ? res.headers.get("WWW-Authenticate")
+          : res.headers.get("Proxy-Authenticate");
+      const headerValue = await buildDigestAuthHeader({
+        challengeHeader,
+        username: String(username),
+        password: String(password),
+        method: request.method,
+        uri: request.uri,
+      });
+      if (headerValue) {
+        const retryHeaders = new SipHeaders(request.headers);
+        const cseqRaw = retryHeaders.get("CSeq");
+        if (cseqRaw) {
+          const nextCSeq = extractCSeqNumber(cseqRaw) + 1;
+          retryHeaders.set("CSeq", `${nextCSeq} ${request.method}`);
+        }
+        const authHeaderName =
+          res.status === 401 ? "Authorization" : "Proxy-Authorization";
+        retryHeaders.set(authHeaderName, headerValue);
+        const retryReq = new SipRequest(request.method, request.uri, {
+          headers: retryHeaders,
+          body: request._bodyBytes,
+          transport: request.transport,
+          remoteAddress: request.remoteAddress,
+        });
+        return await _sendOnce(retryReq, options);
+      }
+    }
+    return res;
+  }
+
+  class SipDialog {
+    constructor(state = {}) {
+      this.callId = String(state.callId || "");
+      this.localParty = String(state.localParty || "");
+      this.remoteParty = String(state.remoteParty || "");
+      this.remoteTarget = String(state.remoteTarget || "");
+      this.destination = state.destination ? String(state.destination) : "";
+      this.transport = state.transport ? String(state.transport) : undefined;
+      this.localCSeq = Number.isInteger(state.localCSeq) ? state.localCSeq : 0;
+      this.inviteCSeq = Number.isInteger(state.inviteCSeq) ? state.inviteCSeq : 1;
+      this.contactHost = state.contactHost ? String(state.contactHost) : "";
+    }
+
+    static generateTag(prefix = "celld") {
+      const hex = generateHex(4);
+      return prefix ? `${prefix}-${hex}` : hex;
+    }
+
+    static fromServerTransaction(request, response) {
+      if (!(request instanceof SipRequest)) {
+        throw new TypeError("SipDialog.fromServerTransaction() requires a SipRequest.");
+      }
+      if (!(response instanceof SipResponse)) {
+        throw new TypeError("SipDialog.fromServerTransaction() requires a SipResponse.");
+      }
+      const contactUri = SipUri.parse(request.headers.get("Contact"))?.uri;
+      const fromUri = SipUri.parse(request.headers.get("From"))?.uri;
+      const remoteTarget = contactUri || fromUri || request.uri;
+      const destination =
+        request.peer?.remoteAddress ||
+        request.remoteAddress ||
+        SipUri.parse(remoteTarget)?.hostPort ||
+        "";
+      return new SipDialog({
+        callId: request.headers.get("Call-ID") || "",
+        localParty: response.headers.get("To") || request.headers.get("To") || "",
+        remoteParty: request.headers.get("From") || "",
+        remoteTarget,
+        destination,
+        transport: request.transport || "udp",
+        localCSeq: 0,
+        inviteCSeq: extractCSeqNumber(request.headers.get("CSeq")),
+        contactHost: request.peer?.localAddress || "",
+      });
+    }
+
+    static fromClientTransaction(inviteRequest, response, sendOptions = {}) {
+      if (!(inviteRequest instanceof SipRequest)) {
+        throw new TypeError("SipDialog.fromClientTransaction() requires a SipRequest.");
+      }
+      if (!(response instanceof SipResponse)) {
+        throw new TypeError("SipDialog.fromClientTransaction() requires a SipResponse.");
+      }
+      const contactUri = SipUri.parse(response.headers.get("Contact"))?.uri;
+      const remoteTarget = contactUri || inviteRequest.uri;
+      const destination =
+        sendOptions?.destination ||
+        SipUri.parse(remoteTarget)?.hostPort ||
+        SipUri.parse(inviteRequest.uri)?.hostPort ||
+        "";
+      const inviteCSeq = extractCSeqNumber(
+        response.headers.get("CSeq") || inviteRequest.headers.get("CSeq"),
+      );
+      return new SipDialog({
+        callId:
+          inviteRequest.headers.get("Call-ID") ||
+          response.headers.get("Call-ID") ||
+          "",
+        localParty: inviteRequest.headers.get("From") || "",
+        remoteParty: response.headers.get("To") || inviteRequest.headers.get("To") || "",
+        remoteTarget,
+        destination,
+        transport: sendOptions?.transport || undefined,
+        localCSeq: inviteCSeq,
+        inviteCSeq,
+        contactHost: "",
+      });
+    }
+
+    static fromJSON(data) {
+      if (!data || typeof data !== "object") {
+        throw new TypeError("SipDialog.fromJSON() requires an object.");
+      }
+      return new SipDialog(data);
+    }
+
+    toJSON() {
+      return {
+        callId: this.callId,
+        localParty: this.localParty,
+        remoteParty: this.remoteParty,
+        remoteTarget: this.remoteTarget,
+        destination: this.destination,
+        transport: this.transport,
+        localCSeq: this.localCSeq,
+        inviteCSeq: this.inviteCSeq,
+        contactHost: this.contactHost,
+      };
+    }
+
+    createRequest(method, init = {}) {
+      const m = String(method || "").toUpperCase();
+      if (!m) {
+        throw new TypeError("SipDialog.createRequest() requires a SIP method.");
+      }
+      let cseqNum;
+      if (m === "ACK") {
+        cseqNum = this.inviteCSeq || this.localCSeq || 1;
+      } else {
+        this.localCSeq = (this.localCSeq || 0) + 1;
+        cseqNum = this.localCSeq;
+        if (m === "INVITE") {
+          this.inviteCSeq = cseqNum;
+        }
+      }
+      const headers = new SipHeaders({
+        From: this.localParty,
+        To: this.remoteParty,
+        "Call-ID": this.callId,
+        CSeq: `${cseqNum} ${m}`,
+        "Max-Forwards": "70",
+      });
+      if (init?.headers) {
+        const extra = new SipHeaders(init.headers);
+        for (const [k, v] of extra) {
+          headers.set(k, v);
+        }
+      }
+      const targetUri = init?.uri || this.remoteTarget;
+      return new SipRequest(m, targetUri, {
+        headers,
+        body: init?.body,
+      });
+    }
+
+    async send(method, init = {}, sendOptions = {}) {
+      const m = String(method || "").toUpperCase();
+      const req = this.createRequest(m, init);
+      const opts = {
+        ...(sendOptions || {}),
+        destination: sendOptions?.destination ?? (this.destination || undefined),
+        transport: sendOptions?.transport ?? (this.transport || undefined),
+      };
+      const res = await send(req, opts);
+      const resCSeq = res.headers.get("CSeq");
+      if (resCSeq) {
+        const used = extractCSeqNumber(resCSeq);
+        if (m !== "ACK" && used > this.localCSeq) {
+          this.localCSeq = used;
+        }
+        if (m === "INVITE" && used > this.inviteCSeq) {
+          this.inviteCSeq = used;
+        }
+      }
+      return res;
+    }
+
+    ack(init = {}, sendOptions = {}) {
+      return this.send("ACK", init, sendOptions);
+    }
+
+    bye(init = {}, sendOptions = {}) {
+      return this.send("BYE", init, sendOptions);
+    }
+  }
+
   const sipModule = {
     SipHeaders,
     SipRequest,
     SipResponse,
+    SipUri,
+    SipDialog,
     send,
+    parseDigestChallenge,
+    buildDigestAuthHeader,
   };
 
   __celld.__sipModule = sipModule;
   __celld.SipHeaders = SipHeaders;
   __celld.SipRequest = SipRequest;
   __celld.SipResponse = SipResponse;
+  __celld.SipUri = SipUri;
+  __celld.SipDialog = SipDialog;
 })();

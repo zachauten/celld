@@ -29,40 +29,6 @@ function base64ToBytes(b64) {
   return bytes;
 }
 
-/** Extracts the PCM sample rate from a MIME type such as "audio/pcm;rate=24000". */
-function parsePcmRate(mimeType, fallbackRate = GEMINI_OUTPUT_SAMPLE_RATE) {
-  const match = /rate=(\d+)/i.exec(String(mimeType || ""));
-  if (!match) return fallbackRate;
-  const parsed = Number(match[1]);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallbackRate;
-}
-
-/** Linearly resamples mono 16-bit signed little-endian PCM between sample rates. */
-function resamplePcm16(bytes, fromRate, toRate) {
-  if (fromRate === toRate || bytes.byteLength < 2) {
-    return bytes;
-  }
-  const inSamples = Math.floor(bytes.byteLength / 2);
-  if (inSamples === 0) return new Uint8Array(0);
-
-  const outSamples = Math.max(1, Math.round((inSamples * toRate) / fromRate));
-  const inView = new DataView(bytes.buffer, bytes.byteOffset, inSamples * 2);
-  const out = new Uint8Array(outSamples * 2);
-  const outView = new DataView(out.buffer);
-  const ratio = fromRate / toRate;
-
-  for (let i = 0; i < outSamples; i++) {
-    const pos = i * ratio;
-    const idx = Math.floor(pos);
-    const frac = pos - idx;
-    const s0 = inView.getInt16(idx * 2, true);
-    const s1 = idx + 1 < inSamples ? inView.getInt16((idx + 1) * 2, true) : s0;
-    const sample = Math.max(-32768, Math.min(32767, Math.round(s0 + (s1 - s0) * frac)));
-    outView.setInt16(i * 2, sample, true);
-  }
-  return out;
-}
-
 /** Decodes a WebSocket message payload (string, ArrayBuffer, view, or Blob) to text. */
 function decodeWsMessage(data) {
   if (typeof data === "string") return data;
@@ -87,20 +53,16 @@ function normalizeModelName(model) {
 
 export class GeminiVoiceCall extends DurableObject {
   media = null;
+  output = null;
+  inboundAbort = null;
   ws = null;
   geminiState = "idle";
   geminiReady = false;
-  outputEpoch = 0;
-  outboundQueue = [];
-  outboundNotify = null;
   lastError = null;
   transcript = [];
   stats = {
     callerAudioFramesIn: 0,
     callerAudioBytesIn: 0,
-    geminiAudioChunksOut: 0,
-    geminiAudioBytesOut: 0,
-    interruptions: 0,
     turnsCompleted: 0,
   };
 
@@ -124,16 +86,16 @@ export class GeminiVoiceCall extends DurableObject {
           this.media = await createMediaSession({
             codecs: ["pcmu", "pcma"],
             format: "pcm_s16le",
-            // 24 kHz matches Gemini Live audio output so TTS writes pass straight
-            // to celld:media without JS resampling; 20 ms inbound frames (480
-            // samples) downsample 3:2 to 320 samples at 16 kHz for Gemini input.
-            sampleRate: GEMINI_OUTPUT_SAMPLE_RATE,
+            // Native asymmetric resampling in Rust: 16 kHz inbound for Gemini
+            // Live input, 24 kHz outbound for Gemini Live audio output.
+            readSampleRate: GEMINI_INPUT_SAMPLE_RATE,
+            writeSampleRate: GEMINI_OUTPUT_SAMPLE_RATE,
             srtp: "optional",
           });
 
           this.media.addEventListener("dtmf", (ev) => {
             if (ev.digit === "#") {
-              this.#interruptOutput();
+              this.output?.interrupt();
               return;
             }
             if (this.geminiReady && this.ws?.readyState === WebSocket.OPEN) {
@@ -164,16 +126,30 @@ export class GeminiVoiceCall extends DurableObject {
         }
 
         if (isNew) {
+          this.output = this.media.createOutputQueue({
+            onError: (err) => console.error("[GeminiVoiceCall] outbound audio pump error:", err),
+          });
+          this.inboundAbort = new AbortController();
           this.#connectGemini();
-          this.ctx.waitUntil(this.#pumpCallerAudio(this.media));
-          this.ctx.waitUntil(this.#pumpGeminiAudio(this.media));
+          this.ctx.waitUntil(
+            this.media
+              .readFrames((frame) => this.#onCallerFrame(frame), {
+                signal: this.inboundAbort.signal,
+              })
+              .catch((err) => {
+                if (this.media) {
+                  console.error("[GeminiVoiceCall] inbound audio pump error:", err);
+                }
+              }),
+          );
         }
 
         console.log("[GeminiVoiceCall.sip] INVITE negotiated:", {
           localAddress: this.media.localAddress,
           remoteAddress: this.media.remoteAddress,
           codec: this.media.codec,
-          sampleRate: this.media.sampleRate,
+          readSampleRate: this.media.readSampleRate,
+          writeSampleRate: this.media.writeSampleRate,
           srtpActive: this.media.srtpActive,
         });
 
@@ -193,7 +169,7 @@ export class GeminiVoiceCall extends DurableObject {
         if (this.media) {
           const mediaStats = await this.media.getStats().catch(() => null);
           console.log("[GeminiVoiceCall.sip] call ended:", {
-            stats: this.stats,
+            stats: this.#combinedStats(),
             mediaStats,
           });
         }
@@ -215,7 +191,7 @@ export class GeminiVoiceCall extends DurableObject {
       return Response.json({
         active: false,
         geminiState: this.geminiState,
-        stats: this.stats,
+        stats: this.#combinedStats(),
         transcript: this.transcript,
         lastError: this.lastError,
       });
@@ -229,7 +205,7 @@ export class GeminiVoiceCall extends DurableObject {
       remoteAddress: this.media.remoteAddress,
       codec: this.media.codec,
       srtpActive: this.media.srtpActive,
-      stats: this.stats,
+      stats: this.#combinedStats(),
       mediaStats: await this.media.getStats(),
       transcript: this.transcript,
       lastError: this.lastError,
@@ -350,7 +326,7 @@ export class GeminiVoiceCall extends DurableObject {
 
     if (sc.interrupted) {
       console.log("[GeminiVoiceCall] Gemini interrupted (barge-in)");
-      this.#interruptOutput();
+      this.output?.interrupt();
     }
 
     if (sc.inputTranscription?.text) {
@@ -367,11 +343,7 @@ export class GeminiVoiceCall extends DurableObject {
         if (!inline?.data || !String(inline.mimeType || "").startsWith("audio/pcm")) {
           continue;
         }
-        const rawPcm = base64ToBytes(inline.data);
-        const sourceRate = parsePcmRate(inline.mimeType, GEMINI_OUTPUT_SAMPLE_RATE);
-        const targetRate = this.media?.sampleRate || GEMINI_OUTPUT_SAMPLE_RATE;
-        const pcm = resamplePcm16(rawPcm, sourceRate, targetRate);
-        this.#enqueueAudio(pcm);
+        this.output?.enqueue(base64ToBytes(inline.data));
       }
     }
 
@@ -379,57 +351,38 @@ export class GeminiVoiceCall extends DurableObject {
       this.stats.turnsCompleted += 1;
       console.log("[GeminiVoiceCall] Gemini turnComplete", {
         turnsCompleted: this.stats.turnsCompleted,
-        geminiAudioChunksOut: this.stats.geminiAudioChunksOut,
+        geminiAudioChunksOut: this.output?.stats.chunksOut || 0,
       });
     }
   }
 
-  #wakeOutbound() {
-    const notify = this.outboundNotify;
-    if (notify) {
-      this.outboundNotify = null;
-      notify();
+  #combinedStats() {
+    const out = this.output?.stats || { chunksOut: 0, bytesOut: 0, interruptions: 0 };
+    return {
+      ...this.stats,
+      geminiAudioChunksOut: out.chunksOut,
+      geminiAudioBytesOut: out.bytesOut,
+      interruptions: out.interruptions,
+    };
+  }
+
+  #onCallerFrame(frame) {
+    if (!this.geminiReady || this.ws?.readyState !== WebSocket.OPEN) {
+      return;
     }
-  }
-
-  #interruptOutput() {
-    this.outputEpoch += 1;
-    this.stats.interruptions += 1;
-    this.outboundQueue.length = 0;
-    this.media?.clearOutput();
-  }
-
-  #enqueueAudio(pcm) {
-    if (!this.media || pcm.byteLength === 0) return;
-    this.outboundQueue.push({ pcm, epoch: this.outputEpoch });
-    this.#wakeOutbound();
-  }
-
-  async #pumpGeminiAudio(media) {
-    const writer = media.writable.getWriter();
-    try {
-      while (this.media === media) {
-        while (this.outboundQueue.length === 0 && this.media === media) {
-          await new Promise((resolve) => {
-            this.outboundNotify = resolve;
-          });
-        }
-        if (this.media !== media) break;
-        const item = this.outboundQueue.shift();
-        if (!item || item.epoch !== this.outputEpoch) continue;
-        await writer.write(item.pcm);
-        this.stats.geminiAudioChunksOut += 1;
-        this.stats.geminiAudioBytesOut += item.pcm.byteLength;
-      }
-    } catch (err) {
-      if (this.media === media) {
-        console.error("[GeminiVoiceCall] outbound audio pump error:", err);
-      }
-    } finally {
-      try {
-        writer.releaseLock();
-      } catch {}
-    }
+    const pcm16k = new Uint8Array(frame);
+    this.ws.send(
+      JSON.stringify({
+        realtimeInput: {
+          audio: {
+            mimeType: `audio/pcm;rate=${GEMINI_INPUT_SAMPLE_RATE}`,
+            data: bytesToBase64(pcm16k),
+          },
+        },
+      }),
+    );
+    this.stats.callerAudioFramesIn += 1;
+    this.stats.callerAudioBytesIn += pcm16k.byteLength;
   }
 
   #pushTranscript(speaker, text) {
@@ -446,46 +399,20 @@ export class GeminiVoiceCall extends DurableObject {
     }
   }
 
-  async #pumpCallerAudio(media) {
-    try {
-      for await (const frame of media.readable) {
-        if (this.media !== media) break;
-        if (!this.geminiReady || this.ws?.readyState !== WebSocket.OPEN) {
-          continue;
-        }
-        const pcmIn = new Uint8Array(frame);
-        const pcm16k = resamplePcm16(pcmIn, media.sampleRate, GEMINI_INPUT_SAMPLE_RATE);
-        this.ws.send(
-          JSON.stringify({
-            realtimeInput: {
-              audio: {
-                mimeType: `audio/pcm;rate=${GEMINI_INPUT_SAMPLE_RATE}`,
-                data: bytesToBase64(pcm16k),
-              },
-            },
-          }),
-        );
-        this.stats.callerAudioFramesIn += 1;
-        this.stats.callerAudioBytesIn += pcm16k.byteLength;
-      }
-    } catch (err) {
-      if (this.media === media) {
-        console.error("[GeminiVoiceCall] inbound audio pump error:", err);
-      }
-    }
-  }
-
   async #cleanup(_reason) {
-    this.outputEpoch += 1;
     this.geminiReady = false;
     if (this.geminiState === "connecting" || this.geminiState === "ready") {
       this.geminiState = "closed";
     }
-    this.outboundQueue.length = 0;
+
+    this.inboundAbort?.abort();
+    this.inboundAbort = null;
+
+    const output = this.output;
+    this.output = null;
 
     const media = this.media;
     this.media = null;
-    this.#wakeOutbound();
 
     const ws = this.ws;
     this.ws = null;
@@ -495,6 +422,9 @@ export class GeminiVoiceCall extends DurableObject {
       } catch {}
     }
 
+    if (output) {
+      await output.detach().catch(() => {});
+    }
     if (media) {
       await media.close().catch(() => {});
     }

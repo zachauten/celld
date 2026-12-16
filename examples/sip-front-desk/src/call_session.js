@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { SipRequest, send } from "celld:sip";
+import { SipRequest, SipUri, SipDialog, send } from "celld:sip";
 import { createMediaSession, bridge } from "celld:media";
 import { SpritesClient } from "./sprites.js";
 import { normalizeDid } from "./tenant_registry.js";
@@ -11,46 +11,6 @@ const GEMINI_INPUT_SAMPLE_RATE = 16000;
 const GEMINI_OUTPUT_SAMPLE_RATE = 24000;
 const MAX_TRANSCRIPT_ENTRIES = 80;
 const MAX_CALL_DURATION_MS = 3600 * 1000;
-const textEncoder = new TextEncoder();
-
-function generateHex(bytes = 4) {
-  const buf = new Uint8Array(bytes);
-  crypto.getRandomValues(buf);
-  return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-function extractSipUri(raw) {
-  if (!raw) return "";
-  const str = String(raw).trim();
-  const angle = str.match(/<([^>]+)>/);
-  if (angle) return angle[1].trim();
-  const semi = str.indexOf(";");
-  return (semi >= 0 ? str.slice(0, semi) : str).trim();
-}
-
-function extractHostPortFromUri(uri) {
-  const cleaned = extractSipUri(uri)
-    .replace(/^sips?:/i, "")
-    .split(";")[0]
-    .split("?")[0];
-  const atIdx = cleaned.indexOf("@");
-  const hostPart = atIdx >= 0 ? cleaned.slice(atIdx + 1) : cleaned;
-  if (!hostPart) return "127.0.0.1:5060";
-  if (hostPart.startsWith("[")) {
-    return /\]:\d+$/.test(hostPart) ? hostPart : `${hostPart}:5060`;
-  }
-  return /:\d+$/.test(hostPart) ? hostPart : `${hostPart}:5060`;
-}
-
-function stripPort(hostPort) {
-  const s = String(hostPort || "").trim();
-  if (s.startsWith("[")) {
-    const end = s.indexOf("]");
-    return end >= 0 ? s.slice(0, end + 1) : s;
-  }
-  const colon = s.lastIndexOf(":");
-  return colon > 0 ? s.slice(0, colon) : s;
-}
 
 function bytesToBase64(bytes) {
   let binary = "";
@@ -70,35 +30,6 @@ function base64ToBytes(b64) {
   return bytes;
 }
 
-function parsePcmRate(mimeType, fallbackRate = GEMINI_OUTPUT_SAMPLE_RATE) {
-  const match = /rate=(\d+)/i.exec(String(mimeType || ""));
-  if (!match) return fallbackRate;
-  const parsed = Number(match[1]);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallbackRate;
-}
-
-function resamplePcm16(bytes, fromRate, toRate) {
-  if (fromRate === toRate || bytes.byteLength < 2) return bytes;
-  const inSamples = Math.floor(bytes.byteLength / 2);
-  if (inSamples === 0) return new Uint8Array(0);
-  const outSamples = Math.max(1, Math.round((inSamples * toRate) / fromRate));
-  const inView = new DataView(bytes.buffer, bytes.byteOffset, inSamples * 2);
-  const out = new Uint8Array(outSamples * 2);
-  const outView = new DataView(out.buffer);
-  const ratio = fromRate / toRate;
-
-  for (let i = 0; i < outSamples; i++) {
-    const pos = i * ratio;
-    const idx = Math.floor(pos);
-    const frac = pos - idx;
-    const s0 = inView.getInt16(idx * 2, true);
-    const s1 = idx + 1 < inSamples ? inView.getInt16((idx + 1) * 2, true) : s0;
-    const sample = Math.max(-32768, Math.min(32767, Math.round(s0 + (s1 - s0) * frac)));
-    outView.setInt16(i * 2, sample, true);
-  }
-  return out;
-}
-
 function decodeWsMessage(data) {
   if (typeof data === "string") return data;
   if (data instanceof ArrayBuffer) return new TextDecoder().decode(data);
@@ -112,80 +43,6 @@ function decodeWsMessage(data) {
 function normalizeModelName(model) {
   const trimmed = String(model || "gemini-2.5-flash-native-audio-preview-12-2025").trim();
   return trimmed.startsWith("models/") ? trimmed : `models/${trimmed}`;
-}
-
-async function hashHex(algorithm, input) {
-  const norm = String(algorithm || "MD5").toUpperCase().replace(/-SESS$/, "");
-  const subtleAlg = norm === "SHA-256" || norm === "SHA256" ? "SHA-256" : "MD5";
-  const digest = await crypto.subtle.digest(subtleAlg, textEncoder.encode(input));
-  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-function parseDigestChallenge(headerVal) {
-  if (!headerVal || !/^digest\s+/i.test(String(headerVal).trim())) return null;
-  const rest = String(headerVal).trim().replace(/^digest\s+/i, "");
-  const params = {};
-  const re = /([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|([^,\s]+))/g;
-  let m;
-  while ((m = re.exec(rest)) !== null) {
-    params[m[1].toLowerCase()] = m[2] !== undefined ? m[2] : m[3];
-  }
-  return params;
-}
-
-async function buildDigestAuthHeader({ challengeHeader, username, password, method, uri }) {
-  const params = parseDigestChallenge(challengeHeader);
-  if (!params?.realm || !params?.nonce) return null;
-  const rawAlg = (params.algorithm || "MD5").toUpperCase();
-  const isSess = rawAlg.endsWith("-SESS");
-  let ha1 = await hashHex(rawAlg, `${username}:${params.realm}:${password}`);
-  const ha2 = await hashHex(rawAlg, `${method}:${uri}`);
-  const useAuthQop = (params.qop || "")
-    .split(",")
-    .map((q) => q.trim().toLowerCase())
-    .includes("auth");
-  const cnonce = generateHex(4);
-  const nc = "00000001";
-  if (isSess) ha1 = await hashHex(rawAlg, `${ha1}:${params.nonce}:${cnonce}`);
-  const response = useAuthQop
-    ? await hashHex(rawAlg, `${ha1}:${params.nonce}:${nc}:${cnonce}:auth:${ha2}`)
-    : await hashHex(rawAlg, `${ha1}:${params.nonce}:${ha2}`);
-  const parts = [
-    `username="${username}"`,
-    `realm="${params.realm}"`,
-    `nonce="${params.nonce}"`,
-    `uri="${uri}"`,
-    `response="${response}"`,
-  ];
-  if (params.algorithm) parts.push(`algorithm=${params.algorithm}`);
-  if (params.opaque !== undefined) parts.push(`opaque="${params.opaque}"`);
-  if (useAuthQop) parts.push(`qop=auth`, `nc=${nc}`, `cnonce="${cnonce}"`);
-  return `Digest ${parts.join(", ")}`;
-}
-
-async function sendSipWithAuth(buildReq, initialCSeq, sendOpts, auth) {
-  const firstReq = buildReq(initialCSeq, null);
-  const res = await send(firstReq, sendOpts);
-  if ((res.status === 401 || res.status === 407) && auth?.user && auth?.password) {
-    const challengeHeader =
-      res.status === 401
-        ? res.headers.get("WWW-Authenticate")
-        : res.headers.get("Proxy-Authenticate");
-    const headerValue = await buildDigestAuthHeader({
-      challengeHeader,
-      username: auth.user,
-      password: auth.password,
-      method: firstReq.method,
-      uri: firstReq.uri,
-    });
-    if (headerValue) {
-      const retryCSeq = initialCSeq + 1;
-      const headerName = res.status === 401 ? "Authorization" : "Proxy-Authorization";
-      const retryRes = await send(buildReq(retryCSeq, { headerName, headerValue }), sendOpts);
-      return { response: retryRes, cseqUsed: retryCSeq };
-    }
-  }
-  return { response: res, cseqUsed: initialCSeq };
 }
 
 function buildGeminiTools() {
@@ -218,7 +75,7 @@ function buildGeminiTools() {
           name: "transfer_to_human",
           description:
             "Warm-transfer the active phone call directly to a human specialist over SIP using celld:media bridge(). " +
-            "Call this when the caller requests a live agent or needs human escalation.",
+            "Call this IMMEDIATELY whenever the caller asks for a live agent or human escalation—do not ask for confirmation or read a long summary aloud first; put the concise summary in the `summary` argument.",
           parameters: {
             type: "OBJECT",
             properties: {
@@ -262,23 +119,22 @@ export class FrontDeskCall extends DurableObject {
   aMedia = null;
   bMedia = null;
   mediaBridge = null;
+  aOutput = null;
+  aInboundAbort = null;
+  aPumpInDone = null;
+  aDialog = null;
+  bDialog = null;
   ws = null;
   tenant = null;
-  dialog = null;
+  startedAt = null;
+  transferredTo = null;
 
   callPhase = "idle"; // idle | ai_active | transferring | bridged | ended
   geminiState = "idle";
   geminiReady = false;
   transferring = false;
-  stopAiPumps = false;
-  aReader = null;
-  aWriter = null;
-  aPumpInDone = null;
-  aPumpOutDone = null;
+  cancelledToolIds = new Set();
 
-  outputEpoch = 0;
-  outboundQueue = [];
-  outboundNotify = null;
   lastError = null;
   transcript = [];
   toolCalls = [];
@@ -287,9 +143,6 @@ export class FrontDeskCall extends DurableObject {
   stats = {
     callerAudioFramesIn: 0,
     callerAudioBytesIn: 0,
-    geminiAudioChunksOut: 0,
-    geminiAudioBytesOut: 0,
-    interruptions: 0,
     turnsCompleted: 0,
     toolCallsExecuted: 0,
   };
@@ -326,14 +179,15 @@ export class FrontDeskCall extends DurableObject {
           this.aMedia = await createMediaSession({
             codecs: ["pcmu", "pcma"],
             format: "pcm_s16le",
-            sampleRate: GEMINI_OUTPUT_SAMPLE_RATE,
+            readSampleRate: GEMINI_INPUT_SAMPLE_RATE,
+            writeSampleRate: GEMINI_OUTPUT_SAMPLE_RATE,
             srtp: "optional",
           });
 
           this.aMedia.addEventListener("dtmf", (ev) => {
             if (this.callPhase !== "ai_active") return;
             if (ev.digit === "#") {
-              this.#interruptOutput();
+              this.aOutput?.interrupt();
               return;
             }
             if (ev.digit === "0") {
@@ -368,46 +222,40 @@ export class FrontDeskCall extends DurableObject {
         }
 
         const contactHost = request.peer?.localAddress || "127.0.0.1:5060";
-        const aFrom = request.headers.get("From") || "<sip:caller@127.0.0.1>";
-        let aTo = request.headers.get("To") || `<${request.uri}>`;
-        if (!aTo.toLowerCase().includes(";tag=")) {
-          aTo = `${aTo};tag=fd-${generateHex(4)}`;
+        const okHeaders = {
+          "Content-Type": "application/sdp",
+          Contact: `<sip:${tenant.did}@${contactHost}>`,
+          Allow: ALLOW,
+        };
+        if (this.aDialog?.localParty) {
+          okHeaders.To = this.aDialog.localParty;
         }
+        const okRes = request.createResponse(200, "OK", okHeaders, answerSdp);
 
         if (isNew) {
-          const startedAt = Date.now();
+          this.startedAt = Date.now();
           this.callPhase = "ai_active";
-          this.stopAiPumps = false;
-          this.dialog = {
-            aCallId: rawCallId,
-            did: tenant.did,
-            aFrom,
-            aTo,
-            aContact: extractSipUri(request.headers.get("Contact")) || "",
-            aRemoteAddress: request.peer?.remoteAddress || request.remoteAddress || "",
-            aTransport: request.transport || "udp",
-            aCSeq: 1,
-            contactHost,
-            startedAt,
-            endedAt: null,
-            bCallId: null,
-            bUri: null,
-            bDest: null,
-            bFrom: null,
-            bTo: null,
-            bContact: null,
-            bCSeq: 1,
-          };
+          this.aDialog = SipDialog.fromServerTransaction(request, okRes);
 
-          await this.ctx.storage.setAlarm(startedAt + MAX_CALL_DURATION_MS);
+          await this.ctx.storage.setAlarm(this.startedAt + MAX_CALL_DURATION_MS);
           await this.#persistCdr("active");
 
           if (this.env.GEMINI_API_KEY) {
+            this.aOutput = this.aMedia.createOutputQueue({
+              onError: (err) => console.error("[FrontDeskCall] outbound audio pump error:", err),
+            });
+            this.aInboundAbort = new AbortController();
             this.#connectGemini(tenant);
-            this.aPumpInDone = this.#pumpCallerAudio(this.aMedia);
-            this.aPumpOutDone = this.#pumpGeminiAudio(this.aMedia);
+            this.aPumpInDone = this.aMedia
+              .readFrames((frame) => this.#onCallerFrame(frame), {
+                signal: this.aInboundAbort.signal,
+              })
+              .catch((err) => {
+                if (this.aMedia && !this.aInboundAbort?.signal.aborted) {
+                  console.error("[FrontDeskCall] inbound audio pump error:", err);
+                }
+              });
             this.ctx.waitUntil(this.aPumpInDone);
-            this.ctx.waitUntil(this.aPumpOutDone);
           } else {
             this.geminiState = "missing_api_key";
             console.warn(
@@ -416,17 +264,7 @@ export class FrontDeskCall extends DurableObject {
           }
         }
 
-        return request.createResponse(
-          200,
-          "OK",
-          {
-            "Content-Type": "application/sdp",
-            To: this.dialog?.aTo || aTo,
-            Contact: `<sip:${tenant.did}@${contactHost}>`,
-            Allow: ALLOW,
-          },
-          answerSdp,
-        );
+        return okRes;
       }
 
       if (method === "ACK") {
@@ -434,16 +272,16 @@ export class FrontDeskCall extends DurableObject {
       }
 
       if (method === "BYE" || method === "CANCEL") {
-        if (isBLeg && this.dialog?.aCallId) {
+        if (isBLeg && this.aDialog) {
           // Human agent hung up -> send BYE to caller A-leg
-          await this.#sendByeToALeg();
+          await this.aDialog.bye().catch(() => {});
           await this.#cleanup("human_bye");
           return request.createResponse(200, "OK");
         }
 
-        if (!isBLeg && this.dialog?.bCallId) {
+        if (!isBLeg && this.bDialog) {
           // Caller hung up while bridged -> send BYE to human B-leg
-          await this.#sendByeToBLeg();
+          await this.bDialog.bye().catch(() => {});
         }
 
         await this.#cleanup(method === "CANCEL" ? "sip_cancel" : "sip_bye");
@@ -459,9 +297,9 @@ export class FrontDeskCall extends DurableObject {
   }
 
   async alarm() {
-    if (this.callPhase !== "ended" && this.dialog) {
-      await this.#sendByeToBLeg();
-      await this.#sendByeToALeg();
+    if (this.callPhase !== "ended" && this.aDialog) {
+      await this.bDialog?.bye().catch(() => {});
+      await this.aDialog.bye().catch(() => {});
       await this.#cleanup("max_duration_timeout");
     }
   }
@@ -471,12 +309,12 @@ export class FrontDeskCall extends DurableObject {
     return Response.json({
       active: Boolean(this.aMedia),
       callPhase: this.callPhase,
-      did: this.tenant?.did || this.dialog?.did || null,
+      did: this.tenant?.did || null,
       companyName: this.tenant?.companyName || null,
       spriteName: this.tenant?.spriteName || null,
       spriteMode: sprites.mode,
       geminiState: this.geminiState,
-      transferredTo: this.dialog?.bUri || null,
+      transferredTo: this.transferredTo,
       aMedia: this.aMedia
         ? {
             localAddress: this.aMedia.localAddress,
@@ -495,7 +333,7 @@ export class FrontDeskCall extends DurableObject {
             stats: await this.bMedia.getStats().catch(() => null),
           }
         : null,
-      stats: this.stats,
+      stats: this.#combinedStats(),
       toolCalls: this.toolCalls,
       transcript: this.transcript,
       summary: this.summary,
@@ -563,6 +401,7 @@ export class FrontDeskCall extends DurableObject {
       this.geminiReady = false;
       this.geminiState = "error";
       this.lastError = event?.message || "Gemini Live WebSocket error";
+      console.error("[FrontDeskCall] Gemini WebSocket error:", this.lastError);
     });
 
     ws.addEventListener("close", (event) => {
@@ -571,6 +410,11 @@ export class FrontDeskCall extends DurableObject {
       if (this.geminiState !== "error") this.geminiState = "closed";
       if (event.code !== 1000 && event.code !== 1001 && this.callPhase === "ai_active") {
         this.lastError = `WebSocket closed (${event.code}): ${event.reason || "no reason"}`;
+        console.warn("[FrontDeskCall] Gemini WebSocket closed unexpectedly:", {
+          code: event.code,
+          reason: event.reason,
+          callPhase: this.callPhase,
+        });
       }
       this.ws = null;
     });
@@ -597,7 +441,23 @@ export class FrontDeskCall extends DurableObject {
       return;
     }
 
+    if (msg.toolCallCancellation?.ids && Array.isArray(msg.toolCallCancellation.ids)) {
+      for (const id of msg.toolCallCancellation.ids) {
+        this.cancelledToolIds.add(id);
+      }
+      console.warn("[FrontDeskCall] Gemini toolCallCancellation:", msg.toolCallCancellation.ids);
+      return;
+    }
+
+    if (msg.goAway) {
+      console.warn("[FrontDeskCall] Gemini goAway:", msg.goAway);
+    }
+
     if (msg.toolCall?.functionCalls && Array.isArray(msg.toolCall.functionCalls)) {
+      console.log(
+        "[FrontDeskCall] Gemini toolCall:",
+        msg.toolCall.functionCalls.map((c) => ({ id: c.id, name: c.name, args: c.args })),
+      );
       this.ctx.waitUntil(this.#handleToolCalls(ws, msg.toolCall.functionCalls));
       return;
     }
@@ -606,7 +466,7 @@ export class FrontDeskCall extends DurableObject {
     if (!sc) return;
 
     if (sc.interrupted) {
-      this.#interruptOutput();
+      this.aOutput?.interrupt();
     }
     if (sc.inputTranscription?.text) {
       this.#pushTranscript("caller", sc.inputTranscription.text);
@@ -620,10 +480,7 @@ export class FrontDeskCall extends DurableObject {
       for (const part of parts) {
         const inline = part?.inlineData;
         if (!inline?.data || !String(inline.mimeType || "").startsWith("audio/pcm")) continue;
-        const rawPcm = base64ToBytes(inline.data);
-        const sourceRate = parsePcmRate(inline.mimeType, GEMINI_OUTPUT_SAMPLE_RATE);
-        const targetRate = this.aMedia?.sampleRate || GEMINI_OUTPUT_SAMPLE_RATE;
-        this.#enqueueAudio(resamplePcm16(rawPcm, sourceRate, targetRate));
+        this.aOutput?.enqueue(base64ToBytes(inline.data));
       }
     }
 
@@ -685,8 +542,8 @@ export class FrontDeskCall extends DurableObject {
         } else if (call.name === "schedule_callback") {
           const cbRes = await registry.recordCallback({
             did: this.tenant.did,
-            callId: this.dialog?.aCallId || "",
-            callerUri: this.dialog?.aFrom || "",
+            callId: this.aDialog?.callId || "",
+            callerUri: this.aDialog?.remoteParty || "",
             callerNote: args.caller_note || "",
             delaySeconds: args.delay_seconds || 300,
           });
@@ -717,14 +574,16 @@ export class FrontDeskCall extends DurableObject {
       }
 
       this.stats.toolCallsExecuted += 1;
-      responses.push({
-        id: call.id,
-        name: call.name,
-        response: responsePayload,
-      });
+      if (!this.cancelledToolIds.delete(call.id)) {
+        responses.push({
+          id: call.id,
+          name: call.name,
+          response: responsePayload,
+        });
+      }
     }
 
-    if (this.ws === ws && ws.readyState === WebSocket.OPEN) {
+    if (responses.length > 0 && this.ws === ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ toolResponse: { functionResponses: responses } }));
     }
     await this.#persistCdr(this.callPhase);
@@ -743,11 +602,11 @@ export class FrontDeskCall extends DurableObject {
     this.callPhase = "transferring";
     this.summary = summary;
 
-    const targetUri = /^sips?:/i.test(targetUriRaw) ? targetUriRaw : `sip:${targetUriRaw}`;
-    const bDest = extractHostPortFromUri(targetUri);
-    const contactHost = this.dialog?.contactHost || "127.0.0.1:5060";
-    const bCallId = `b2b-${this.dialog.aCallId}`;
-    const bFrom = `<sip:${this.tenant.did}@${stripPort(contactHost)}>;tag=b2b-${generateHex(4)}`;
+    const target = new SipUri(/^sips?:/i.test(targetUriRaw) ? targetUriRaw : `sip:${targetUriRaw}`);
+    const contactHost = this.aDialog?.contactHost || "127.0.0.1:5060";
+    const localHost = SipUri.parse(`sip:${contactHost}`)?.host || "127.0.0.1";
+    const bCallId = `b2b-${this.aDialog.callId}`;
+    const bFrom = `<sip:${this.tenant.did}@${localHost}>;tag=${SipDialog.generateTag("b2b")}`;
 
     let bMedia = null;
     try {
@@ -759,34 +618,29 @@ export class FrontDeskCall extends DurableObject {
       });
       const offerSdp = await bMedia.createOffer();
 
-      const auth = {
-        user: this.tenant.transferUser || "",
-        password: this.tenant.transferPassword || "",
-      };
-      const sendOpts = { destination: bDest };
+      const auth =
+        this.tenant.transferUser && this.tenant.transferPassword
+          ? { username: this.tenant.transferUser, password: this.tenant.transferPassword }
+          : undefined;
+      const sendOpts = { destination: target.hostPort, auth };
 
-      const { response: bRes, cseqUsed } = await sendSipWithAuth(
-        (seqNum, authHdr) => {
-          const headers = {
-            From: bFrom,
-            To: `<${targetUri}>`,
-            "Call-ID": bCallId,
-            CSeq: `${seqNum} INVITE`,
-            "Max-Forwards": "70",
-            Contact: `<sip:${this.tenant.did}@${contactHost}>`,
-            "Content-Type": "application/sdp",
-            "X-AI-Department": department,
-            "X-AI-Summary": summary.slice(0, 200),
-          };
-          if (authHdr) headers[authHdr.headerName] = authHdr.headerValue;
-          return new SipRequest("INVITE", targetUri, { headers, body: offerSdp });
+      const bInvite = new SipRequest("INVITE", target.uri, {
+        headers: {
+          From: bFrom,
+          To: `<${target.uri}>`,
+          "Call-ID": bCallId,
+          CSeq: "1 INVITE",
+          "Max-Forwards": "70",
+          Contact: `<sip:${this.tenant.did}@${contactHost}>`,
+          "Content-Type": "application/sdp",
+          "X-AI-Department": department,
+          "X-AI-Summary": summary.slice(0, 200),
         },
-        1,
-        sendOpts,
-        auth,
-      );
+        body: offerSdp,
+      });
 
-      if (bRes.status < 200 || bRes.status >= 300) {
+      const bRes = await send(bInvite, sendOpts);
+      if (!bRes.ok) {
         await bMedia.close().catch(() => {});
         this.transferring = false;
         this.callPhase = "ai_active";
@@ -800,43 +654,27 @@ export class FrontDeskCall extends DurableObject {
       const answerSdp = typeof bRes.text === "function" ? await bRes.text() : String(bRes.body || "");
       await bMedia.applyAnswer(answerSdp);
 
-      const bTo = bRes.headers.get("To") || `<${targetUri}>`;
-      const bContact = extractSipUri(bRes.headers.get("Contact")) || targetUri;
-
-      await send(
-        new SipRequest("ACK", bContact, {
-          headers: {
-            From: bFrom,
-            To: bTo,
-            "Call-ID": bCallId,
-            CSeq: `${cseqUsed} ACK`,
-            "Max-Forwards": "70",
-          },
-        }),
-        sendOpts,
-      );
+      const bDialog = SipDialog.fromClientTransaction(bInvite, bRes, {
+        destination: target.hostPort,
+      });
+      await bDialog.ack();
 
       // Tear down Gemini Live WS and JS audio pumps before handing aMedia to Rust bridge()
       await this.#stopGeminiAndPumps();
       this.aMedia?.clearOutput();
 
       this.bMedia = bMedia;
-      this.dialog.bCallId = bCallId;
-      this.dialog.bUri = targetUri;
-      this.dialog.bDest = bDest;
-      this.dialog.bFrom = bFrom;
-      this.dialog.bTo = bTo;
-      this.dialog.bContact = bContact;
-      this.dialog.bCSeq = cseqUsed;
+      this.bDialog = bDialog;
+      this.transferredTo = target.uri;
 
-      this.mediaBridge = bridge(this.aMedia, this.bMedia, { mode: "auto" });
+      this.mediaBridge = await bridge(this.aMedia, this.bMedia, { mode: "auto" });
       this.callPhase = "bridged";
       this.transferring = false;
       await this.#persistCdr("bridged");
 
       return {
         transferred: true,
-        targetUri,
+        targetUri: target.uri,
         department,
         mode: "rust_fast_path_bridge",
       };
@@ -850,11 +688,7 @@ export class FrontDeskCall extends DurableObject {
   }
 
   async #stopGeminiAndPumps() {
-    this.stopAiPumps = true;
-    this.outputEpoch += 1;
     this.geminiReady = false;
-    this.outboundQueue.length = 0;
-    this.#wakeOutbound();
 
     const ws = this.ws;
     this.ws = null;
@@ -865,98 +699,44 @@ export class FrontDeskCall extends DurableObject {
     }
     this.geminiState = "transferred";
 
-    if (this.aReader) {
-      await this.aReader.cancel().catch(() => {});
-    }
-    await Promise.allSettled([this.aPumpInDone, this.aPumpOutDone].filter(Boolean));
+    this.aInboundAbort?.abort();
+    this.aInboundAbort = null;
+
+    const output = this.aOutput;
+    this.aOutput = null;
+
+    await Promise.allSettled([
+      this.aPumpInDone,
+      output?.detach(),
+    ].filter(Boolean));
     this.aPumpInDone = null;
-    this.aPumpOutDone = null;
   }
 
-  #wakeOutbound() {
-    const notify = this.outboundNotify;
-    if (notify) {
-      this.outboundNotify = null;
-      notify();
-    }
+  #combinedStats() {
+    const out = this.aOutput?.stats || { chunksOut: 0, bytesOut: 0, interruptions: 0 };
+    return {
+      ...this.stats,
+      geminiAudioChunksOut: out.chunksOut,
+      geminiAudioBytesOut: out.bytesOut,
+      interruptions: out.interruptions,
+    };
   }
 
-  #interruptOutput() {
-    this.outputEpoch += 1;
-    this.stats.interruptions += 1;
-    this.outboundQueue.length = 0;
-    this.aMedia?.clearOutput();
-  }
-
-  #enqueueAudio(pcm) {
-    if (!this.aMedia || this.stopAiPumps || pcm.byteLength === 0) return;
-    this.outboundQueue.push({ pcm, epoch: this.outputEpoch });
-    this.#wakeOutbound();
-  }
-
-  async #pumpGeminiAudio(media) {
-    const writer = media.writable.getWriter();
-    this.aWriter = writer;
-    try {
-      while (this.aMedia === media && !this.stopAiPumps) {
-        while (this.outboundQueue.length === 0 && this.aMedia === media && !this.stopAiPumps) {
-          await new Promise((resolve) => {
-            this.outboundNotify = resolve;
-          });
-        }
-        if (this.aMedia !== media || this.stopAiPumps) break;
-        const item = this.outboundQueue.shift();
-        if (!item || item.epoch !== this.outputEpoch) continue;
-        await writer.write(item.pcm);
-        this.stats.geminiAudioChunksOut += 1;
-        this.stats.geminiAudioBytesOut += item.pcm.byteLength;
-      }
-    } catch (err) {
-      if (this.aMedia === media && !this.stopAiPumps) {
-        console.error("[FrontDeskCall] outbound audio pump error:", err);
-      }
-    } finally {
-      this.aWriter = null;
-      try {
-        writer.releaseLock();
-      } catch {}
-    }
-  }
-
-  async #pumpCallerAudio(media) {
-    const reader = media.readable.getReader();
-    this.aReader = reader;
-    try {
-      while (this.aMedia === media && !this.stopAiPumps) {
-        const { value: frame, done } = await reader.read();
-        if (done || this.aMedia !== media || this.stopAiPumps) break;
-        if (!this.geminiReady || this.ws?.readyState !== WebSocket.OPEN) continue;
-
-        const pcmIn = new Uint8Array(frame);
-        const pcm16k = resamplePcm16(pcmIn, media.sampleRate, GEMINI_INPUT_SAMPLE_RATE);
-        this.ws.send(
-          JSON.stringify({
-            realtimeInput: {
-              audio: {
-                mimeType: `audio/pcm;rate=${GEMINI_INPUT_SAMPLE_RATE}`,
-                data: bytesToBase64(pcm16k),
-              },
-            },
-          }),
-        );
-        this.stats.callerAudioFramesIn += 1;
-        this.stats.callerAudioBytesIn += pcm16k.byteLength;
-      }
-    } catch (err) {
-      if (this.aMedia === media && !this.stopAiPumps) {
-        console.error("[FrontDeskCall] inbound audio pump error:", err);
-      }
-    } finally {
-      this.aReader = null;
-      try {
-        reader.releaseLock();
-      } catch {}
-    }
+  #onCallerFrame(frame) {
+    if (!this.geminiReady || this.transferring || this.ws?.readyState !== WebSocket.OPEN) return;
+    const pcm16k = new Uint8Array(frame);
+    this.ws.send(
+      JSON.stringify({
+        realtimeInput: {
+          audio: {
+            mimeType: `audio/pcm;rate=${GEMINI_INPUT_SAMPLE_RATE}`,
+            data: bytesToBase64(pcm16k),
+          },
+        },
+      }),
+    );
+    this.stats.callerAudioFramesIn += 1;
+    this.stats.callerAudioBytesIn += pcm16k.byteLength;
   }
 
   #pushTranscript(speaker, text) {
@@ -973,59 +753,23 @@ export class FrontDeskCall extends DurableObject {
     }
   }
 
-  async #sendByeToBLeg() {
-    if (!this.dialog?.bCallId || !this.dialog?.bDest) return;
-    this.dialog.bCSeq = (this.dialog.bCSeq || 1) + 1;
-    const byeUri = this.dialog.bContact || this.dialog.bUri;
-    await send(
-      new SipRequest("BYE", byeUri, {
-        headers: {
-          From: this.dialog.bFrom,
-          To: this.dialog.bTo,
-          "Call-ID": this.dialog.bCallId,
-          CSeq: `${this.dialog.bCSeq} BYE`,
-          "Max-Forwards": "70",
-        },
-      }),
-      { destination: this.dialog.bDest },
-    ).catch(() => {});
-  }
-
-  async #sendByeToALeg() {
-    if (!this.dialog?.aCallId || !this.dialog?.aRemoteAddress) return;
-    this.dialog.aCSeq = (this.dialog.aCSeq || 1) + 1;
-    const aUri = this.dialog.aContact || extractSipUri(this.dialog.aFrom);
-    if (!aUri) return;
-    await send(
-      new SipRequest("BYE", aUri, {
-        headers: {
-          From: this.dialog.aTo,
-          To: this.dialog.aFrom,
-          "Call-ID": this.dialog.aCallId,
-          CSeq: `${this.dialog.aCSeq} BYE`,
-          "Max-Forwards": "70",
-        },
-      }),
-      { destination: this.dialog.aRemoteAddress, transport: this.dialog.aTransport },
-    ).catch(() => {});
-  }
-
   async #persistCdr(status) {
-    if (!this.dialog) return;
+    if (!this.aDialog) return;
     const sprites = new SpritesClient(this.env);
     const now = Date.now();
     const endedAt = status === "ended" ? now : null;
-    const durationSec = Number(((now - this.dialog.startedAt) / 1000).toFixed(2));
+    const startedAt = this.startedAt || now;
+    const durationSec = Number(((now - startedAt) / 1000).toFixed(2));
     await this.#registry()
       .recordCall({
-        callId: this.dialog.aCallId,
-        did: this.dialog.did,
-        callerUri: this.dialog.aFrom,
+        callId: this.aDialog.callId,
+        did: this.tenant?.did || "",
+        callerUri: this.aDialog.remoteParty,
         status,
-        startedAt: this.dialog.startedAt,
+        startedAt,
         endedAt,
         durationSec,
-        transferredTo: this.dialog.bUri || "",
+        transferredTo: this.transferredTo || "",
         spriteMode: sprites.mode,
         toolCalls: this.toolCalls,
         transcript: this.transcript,

@@ -177,7 +177,7 @@ export class TenantRegistry extends DurableObject {
       "You are the AI Front Desk and Back-Office Worker for Acme Telecom Supply. " +
         "Keep spoken responses crisp, friendly, and natural for a phone call. " +
         "Use run_backoffice_tool to look up orders (try order 1042, 1043, or 1044), create support tickets, or generate SIP seat quotes in the customer's sandbox. " +
-        "If the caller asks for a human specialist or complex billing escalation, briefly summarize their need and call transfer_to_human.",
+        "If the caller asks for a human specialist or complex billing escalation, call transfer_to_human immediately with a concise summary argument—do not ask for confirmation first.",
       "Greet the caller warmly on behalf of Acme Telecom Supply and ask how you can help today.",
       "frontdesk-acme",
       defaultTransfer,

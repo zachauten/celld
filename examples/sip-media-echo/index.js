@@ -51,7 +51,7 @@ export class MediaCall extends DurableObject {
         }
 
         if (isNew) {
-          this.ctx.waitUntil(this.#echoLoop(this.media));
+          this.ctx.waitUntil(this.media.readable.pipeTo(this.media.writable).catch(() => {}));
         }
 
         console.log("[MediaCall.sip] INVITE negotiated:", {
@@ -105,22 +105,6 @@ export class MediaCall extends DurableObject {
       remoteAddress: this.media.remoteAddress,
       stats: await this.media.getStats(),
     });
-  }
-
-  async #echoLoop(media) {
-    const writer = media.writable.getWriter();
-    try {
-      for await (const frame of media.readable) {
-        // `frame` is an ArrayBuffer of 16 kHz mono PCM (s16le)
-        await writer.write(frame);
-      }
-    } catch {
-      // Session closed on BYE/CANCEL or stream error
-    } finally {
-      try {
-        writer.releaseLock();
-      } catch {}
-    }
   }
 }
 

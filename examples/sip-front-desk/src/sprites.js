@@ -288,12 +288,19 @@ export class SpritesClient {
       throw err;
     }
 
-    // Strip any leading non-JSON stream framing bytes if present
+    // Strip Fly Sprites multiplexed stream framing bytes (e.g. leading 0x01 stdout
+    // marker and trailing 0x03 <exitCode> frame) if present.
     let stdout = text;
     let stderr = "";
     let exitCode = 0;
+    const exitFrameMatch = /\x03([\s\S])$/.exec(stdout);
+    if (exitFrameMatch) {
+      exitCode = exitFrameMatch[1].charCodeAt(0);
+      stdout = stdout.slice(0, -2);
+    }
+    stdout = stdout.replace(/^[\x00-\x08\x0b\x0c\x0e-\x1f]+/, "").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]+$/, "");
     try {
-      const data = JSON.parse(text);
+      const data = JSON.parse(stdout);
       if (data && typeof data === "object" && ("stdout" in data || "output" in data)) {
         stdout = typeof data.stdout === "string" ? data.stdout : String(data.output ?? "");
         stderr = typeof data.stderr === "string" ? data.stderr : "";
@@ -301,7 +308,7 @@ export class SpritesClient {
           ? data.exit_code
           : Number.isInteger(data.exitCode)
             ? data.exitCode
-            : 0;
+            : exitCode;
       }
     } catch {}
 
@@ -456,7 +463,10 @@ export class SpritesClient {
 
     let parsed = null;
     try {
-      const cleaned = execRes.stdout.replace(/^[\x00-\x1f]+/, "").trim();
+      const cleaned = execRes.stdout
+        .replace(/^[\x00-\x1f]+/, "")
+        .replace(/[\x00-\x1f]+$/, "")
+        .trim();
       parsed = JSON.parse(cleaned);
     } catch {
       parsed = { stdout: execRes.stdout, stderr: execRes.stderr, exitCode: execRes.exitCode };

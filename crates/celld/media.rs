@@ -201,6 +201,8 @@ pub struct MediaSessionOptions {
     pub codecs: Option<Vec<String>>,
     pub format: Option<String>,
     pub sample_rate: Option<u32>,
+    pub read_sample_rate: Option<u32>,
+    pub write_sample_rate: Option<u32>,
     pub ptime_ms: Option<u32>,
     pub read_frame_ms: Option<u32>,
     pub direction: Option<String>,
@@ -236,6 +238,8 @@ pub struct MediaSessionMeta {
     pub codec: String,
     pub format: String,
     pub sample_rate: u32,
+    pub read_sample_rate: u32,
+    pub write_sample_rate: u32,
     pub ptime_ms: u32,
     pub read_frame_ms: u32,
     pub direction: String,
@@ -457,6 +461,8 @@ pub struct MediaSessionHandle {
     codecs: Vec<MediaCodec>,
     format: MediaFormat,
     sample_rate: u32,
+    read_sample_rate: u32,
+    write_sample_rate: u32,
     ptime_ms: u32,
     read_frame_ms: u32,
     symmetric_rtp: bool,
@@ -741,6 +747,8 @@ impl MediaSessionHandle {
             codec: state.codec.as_str().to_string(),
             format: self.format.as_str().to_string(),
             sample_rate: self.sample_rate,
+            read_sample_rate: self.read_sample_rate,
+            write_sample_rate: self.write_sample_rate,
             ptime_ms: self.ptime_ms,
             read_frame_ms: self.read_frame_ms,
             direction: state.direction.as_str().to_string(),
@@ -788,8 +796,8 @@ impl MediaSessionHandle {
     }
 
     fn encode_inbound_pcm(&self, pcm_8k: &[i16]) -> Vec<u8> {
-        let resampled = if self.sample_rate != WIRE_CLOCK_RATE {
-            resample_linear_i16(pcm_8k, WIRE_CLOCK_RATE, self.sample_rate)
+        let resampled = if self.read_sample_rate != WIRE_CLOCK_RATE {
+            resample_linear_i16(pcm_8k, WIRE_CLOCK_RATE, self.read_sample_rate)
         } else {
             pcm_8k.to_vec()
         };
@@ -910,8 +918,8 @@ impl MediaSessionHandle {
             }
             MediaFormat::PcmS16Le | MediaFormat::PcmF32Le => {
                 let pcm = decode_pcm_chunk(self.format, bytes)?;
-                let pcm_8k = if self.sample_rate != WIRE_CLOCK_RATE {
-                    resample_linear_i16(&pcm, self.sample_rate, WIRE_CLOCK_RATE)
+                let pcm_8k = if self.write_sample_rate != WIRE_CLOCK_RATE {
+                    resample_linear_i16(&pcm, self.write_sample_rate, WIRE_CLOCK_RATE)
                 } else {
                     pcm
                 };
@@ -2028,6 +2036,18 @@ pub async fn create_session_with_id(
     if !(8000..=96000).contains(&sample_rate) {
         return Err(format!("sampleRate must be between 8000 and 96000, got {sample_rate}"));
     }
+    let read_sample_rate = opts.read_sample_rate.unwrap_or(sample_rate);
+    if !(8000..=96000).contains(&read_sample_rate) {
+        return Err(format!(
+            "readSampleRate must be between 8000 and 96000, got {read_sample_rate}"
+        ));
+    }
+    let write_sample_rate = opts.write_sample_rate.unwrap_or(sample_rate);
+    if !(8000..=96000).contains(&write_sample_rate) {
+        return Err(format!(
+            "writeSampleRate must be between 8000 and 96000, got {write_sample_rate}"
+        ));
+    }
     let ptime_ms = opts.ptime_ms.unwrap_or(DEFAULT_PTIME_MS);
     if ![10, 20, 30, 40, 60].contains(&ptime_ms) {
         return Err(format!("ptimeMs must be 10, 20, 30, 40, or 60, got {ptime_ms}"));
@@ -2240,6 +2260,8 @@ pub async fn create_session_with_id(
         codecs,
         format,
         sample_rate,
+        read_sample_rate,
+        write_sample_rate,
         ptime_ms,
         read_frame_ms,
         symmetric_rtp,

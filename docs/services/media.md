@@ -63,8 +63,10 @@ import {
   createMediaSession,
   bridge,
   parseSdp,
+  readFrames,
   MediaSession,
   MediaBridge,
+  MediaOutputQueue,
 } from "celld:media";
 ```
 
@@ -77,6 +79,8 @@ Options:
 - `codec` / `codecs`: `"pcmu"` | `"pcma"` (default `["pcmu", "pcma"]`).
 - `format`: `"pcm_s16le"` (default), `"pcm_f32le"`, or `"encoded"`.
 - `sampleRate`: PCM sample rate in Hz (`8000`–`96000`, default `8000`). When different from the wire codec rate (`8000` Hz), Rust resamples transparently.
+- `readSampleRate`: optional inbound PCM sample rate in Hz (`8000`–`96000`, defaults to `sampleRate`). Useful for asymmetric voice AI APIs (e.g., `16000` Hz STT/model input).
+- `writeSampleRate`: optional outbound PCM sample rate in Hz (`8000`–`96000`, defaults to `sampleRate`). Useful for asymmetric voice AI APIs (e.g., `24000` Hz TTS/model output).
 - `ptimeMs`: packetization interval in ms (`10`, `20`, `30`, `40`, or `60`; default `20`).
 - `readFrameMs`: PCM read batching interval in ms (must be a multiple of `ptimeMs` between `ptimeMs` and `1000`; default `ptimeMs`). Accumulates decoded PCM in Rust before resampling and waking `session.readable` (and flushes trailing samples on silence gaps or `close()`). Only supported for PCM formats (`pcm_s16le`, `pcm_f32le`).
 - `direction`: `"sendrecv"` (default), `"sendonly"`, `"recvonly"`, or `"inactive"`.
@@ -96,7 +100,7 @@ Inbound jitter buffering drains up to 8 packets per pacer tick to assemble `ptim
 
 Properties:
 - `id`, `localAddress`, `localIp`, `localPort`, `rtcpPort`, `remoteAddress`
-- `codec`, `format`, `sampleRate`, `ptimeMs`, `readFrameMs`, `direction`, `srtpActive`, `rtcpMux`, `dtmfPayloadType`
+- `codec`, `format`, `sampleRate`, `readSampleRate`, `writeSampleRate`, `ptimeMs`, `readFrameMs`, `direction`, `srtpActive`, `rtcpMux`, `dtmfPayloadType`
 - `closed`: `Promise<void>`
 - `readable`: `ReadableStream<ArrayBuffer>`
 - `writable`: `WritableStream<ArrayBuffer | ArrayBufferView>`
@@ -110,6 +114,8 @@ Methods:
 - `clearOutput()`: immediately discards queued outbound audio in Rust (for conversational AI barge-in).
 - `sendDtmf(digits, { durationMs?, gapMs?, volume? })`: sends RFC 4733 telephone-event digits (`0-9`, `*`, `#`, `A-D`).
 - `getStats()`: returns packet/byte/loss/jitter counters and buffer depth.
+- `createOutputQueue(options?)`: creates a `MediaOutputQueue` bound to `session.writable` for non-blocking `enqueue(chunk)`, epoch-fenced barge-in via `interrupt()`, and clean stream lock release via `await queue.detach()` (useful before calling `bridge()`).
+- `readFrames(onFrame, { signal? })`: reads inbound frames from `session.readable` until `signal` aborts or the session closes, automatically canceling and releasing the reader lock.
 - `close()`: sends RTCP BYE, releases sockets/ports, and closes streams.
 
 Events (`EventTarget`):

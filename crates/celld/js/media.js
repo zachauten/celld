@@ -209,6 +209,8 @@
       this._codec = meta.codec;
       this._format = meta.format;
       this._sampleRate = meta.sampleRate;
+      this._readSampleRate = meta.readSampleRate ?? meta.sampleRate;
+      this._writeSampleRate = meta.writeSampleRate ?? meta.sampleRate;
       this._ptimeMs = meta.ptimeMs;
       this._readFrameMs = meta.readFrameMs ?? meta.ptimeMs;
       this._direction = meta.direction;
@@ -260,6 +262,8 @@
     get codec() { return this._codec; }
     get format() { return this._format; }
     get sampleRate() { return this._sampleRate; }
+    get readSampleRate() { return this._readSampleRate; }
+    get writeSampleRate() { return this._writeSampleRate; }
     get ptimeMs() { return this._ptimeMs; }
     get readFrameMs() { return this._readFrameMs; }
     get direction() { return this._direction; }
@@ -319,6 +323,158 @@
       await __media_close(this._id);
       this._markClosed("local");
       return this._closed;
+    }
+
+    createOutputQueue(options = {}) {
+      return new MediaOutputQueue(this, options);
+    }
+
+    readFrames(onFrame, options = {}) {
+      return readFrames(this, onFrame, options);
+    }
+  }
+
+  class MediaOutputQueue {
+    constructor(session, options = {}) {
+      if (!(session instanceof MediaSession)) {
+        throw new TypeError("MediaOutputQueue requires a MediaSession instance.");
+      }
+      this._session = session;
+      this._onError = typeof options?.onError === "function" ? options.onError : null;
+      this._epoch = 0;
+      this._queue = [];
+      this._notify = null;
+      this._stopped = false;
+      this._stats = {
+        chunksOut: 0,
+        bytesOut: 0,
+        interruptions: 0,
+      };
+      this._done = this._pump();
+      session.closed.then(() => {
+        this._stopInternal();
+      });
+    }
+
+    get stats() {
+      return { ...this._stats };
+    }
+
+    get closed() {
+      return this._done;
+    }
+
+    _wake() {
+      const fn = this._notify;
+      if (fn) {
+        this._notify = null;
+        fn();
+      }
+    }
+
+    _stopInternal() {
+      if (this._stopped) return;
+      this._stopped = true;
+      this._epoch += 1;
+      this._queue.length = 0;
+      this._wake();
+    }
+
+    enqueue(chunk) {
+      if (this._stopped || this._session._isClosed) return false;
+      if (chunk === undefined || chunk === null) return false;
+      validateBufferSource(chunk);
+      if (chunk.byteLength === 0) return false;
+      const bytes = snapshotBufferSource(chunk);
+      this._queue.push({ bytes, epoch: this._epoch });
+      this._wake();
+      return true;
+    }
+
+    interrupt() {
+      this._epoch += 1;
+      this._stats.interruptions += 1;
+      this._queue.length = 0;
+      if (!this._session._isClosed) {
+        this._session.clearOutput();
+      }
+    }
+
+    async detach() {
+      this._stopInternal();
+      await this._done;
+    }
+
+    async close() {
+      return this.detach();
+    }
+
+    async _pump() {
+      const writer = this._session.writable.getWriter();
+      try {
+        while (!this._stopped && !this._session._isClosed) {
+          while (this._queue.length === 0 && !this._stopped && !this._session._isClosed) {
+            await new Promise((resolve) => {
+              this._notify = resolve;
+            });
+          }
+          if (this._stopped || this._session._isClosed) break;
+          const item = this._queue.shift();
+          if (!item || item.epoch !== this._epoch) continue;
+          await writer.write(item.bytes);
+          this._stats.chunksOut += 1;
+          this._stats.bytesOut += item.bytes.byteLength;
+        }
+      } catch (err) {
+        if (!this._stopped && !this._session._isClosed && this._onError) {
+          this._onError(err);
+        }
+      } finally {
+        this._stopped = true;
+        this._queue.length = 0;
+        try {
+          writer.releaseLock();
+        } catch {}
+      }
+    }
+  }
+
+  async function readFrames(session, onFrame, options = {}) {
+    if (!(session instanceof MediaSession)) {
+      throw new TypeError("readFrames() requires a MediaSession instance.");
+    }
+    if (typeof onFrame !== "function") {
+      throw new TypeError("readFrames() requires an onFrame callback function.");
+    }
+    const signal = options?.signal;
+    if (signal?.aborted) return;
+
+    const reader = session.readable.getReader();
+    let aborted = false;
+    const onAbort = () => {
+      aborted = true;
+      reader.cancel().catch(() => {});
+    };
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    try {
+      while (!aborted && !session._isClosed) {
+        const { value, done } = await reader.read();
+        if (done || aborted || session._isClosed) break;
+        await onFrame(value);
+      }
+    } catch (err) {
+      if (!aborted && !session._isClosed) {
+        throw err;
+      }
+    } finally {
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+      try {
+        reader.releaseLock();
+      } catch {}
     }
   }
 
@@ -385,12 +541,15 @@
   const mediaModule = {
     MediaSession,
     MediaBridge,
+    MediaOutputQueue,
     createMediaSession,
     bridge,
     parseSdp,
+    readFrames,
   };
 
   __celld.__mediaModule = mediaModule;
   __celld.MediaSession = MediaSession;
   __celld.MediaBridge = MediaBridge;
+  __celld.MediaOutputQueue = MediaOutputQueue;
 })();
