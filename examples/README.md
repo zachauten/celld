@@ -47,6 +47,7 @@ supports, one service or API at a time:
 - `sip-call-state/` — a stateful SIP call session and CDR server backed by Durable Objects and `celld:sip`
 - `sip-media-echo/` — a stateful SIP + RTP/SRTP media echo and DTMF barge-in Durable Object using `celld:sip` and `celld:media`
 - `sip-gemini-live/` — a stateful SIP voice agent streaming RTP/SRTP audio to and from the Gemini Live API (`BidiGenerateContent` over `WebSocket`) using `celld:sip` and `celld:media`
+- `sip-front-desk/` — a multi-tenant carrier AI Front Desk & Back-Office Worker combining `celld:sip`, `celld:media` (`bridge()` warm SIP transfer), Gemini Live API tool calling, and per-tenant Fly.io Sprites microVMs
 - `sip-load-test/` — a self-contained SIPp performance benchmark suite covering 3 core call flows (Call Setup/Teardown, Registration, and B2BUA Outbound Call) across Stateless Worker and Stateful Durable Object modes
 
 Deploy an example from its directory to the same bucket the nodes use:

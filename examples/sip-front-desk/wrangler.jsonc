@@ -1,0 +1,24 @@
+{
+  "name": "sip-front-desk",
+  "main": "src/index.js",
+  "compatibility_date": "2026-01-01",
+  "vars": {
+    "GEMINI_MODEL": "gemini-2.5-flash-native-audio-preview-12-2025",
+    "GEMINI_VOICE": "Aoede",
+    "SPRITES_API_BASE": "https://api.sprites.dev",
+    "SPRITES_API_VERSION": "2026-12-01",
+    "DEFAULT_TRANSFER_URI": "sip:echo@127.0.0.1:5070"
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "TENANTS", "class_name": "TenantRegistry" },
+      { "name": "CALLS", "class_name": "FrontDeskCall" }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["TenantRegistry", "FrontDeskCall"]
+    }
+  ]
+}
