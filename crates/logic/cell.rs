@@ -49,3 +49,50 @@ pub fn valid_cell_scope(scope: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'$'))
 }
+
+/// Maximum byte length for a multi-app identifier so `<app>.<Class>:<id>`
+/// comfortably fits within [`MAX_CELL_SCOPE`].
+pub const MAX_APP_NAME: usize = 63;
+
+/// Is an application name well-formed? Non-empty, at most `MAX_APP_NAME` bytes,
+/// lowercase ASCII alphanumeric plus `_` and `-` (no `.` or `:`, which are
+/// reserved as `<app>.<Class>:<id>` delimiters).
+pub fn valid_app_name(app: &str) -> bool {
+    !app.is_empty()
+        && app.len() <= MAX_APP_NAME
+        && app
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+/// Extract the class portion of a cell scope (`<class>:<instance>` -> `<class>`).
+pub fn cell_class(scope: &str) -> &str {
+    scope.split_once(':').map_or(scope, |(class, _)| class)
+}
+
+/// Extract the application identifier owning a cell scope, or `""` for legacy
+/// single-app scopes and fleet-shared reserved classes.
+///
+/// Recognized qualified shapes:
+/// - `__Workflow.<app>:<instance>` -> `<app>`
+/// - `.cron.<app>:<instance>` -> `<app>`
+/// - `.cron:<instance>` -> `""`
+/// - `__<shared_reserved>:<instance>` -> `""` (e.g. `__D1Database`, `__KvNamespace`, `__Queue`)
+/// - `<app>.<Class>:<instance>` -> `<app>`
+/// - `<Class>:<instance>` -> `""`
+pub fn cell_app(scope: &str) -> &str {
+    let class = cell_class(scope);
+    if let Some(app) = class.strip_prefix("__Workflow.") {
+        return app;
+    }
+    if let Some(app) = class.strip_prefix(".cron.") {
+        return app;
+    }
+    if class == crate::cron::RESERVED_CLASS || class.starts_with("__") {
+        return "";
+    }
+    match class.split_once('.') {
+        Some((app, _)) => app,
+        None => "",
+    }
+}

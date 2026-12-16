@@ -551,8 +551,10 @@ fn readonly_gate_cells_and_deltas_track_barriers_proofs_eviction_and_fencing() {
     let _ = on_event(
         &mut state,
         Event::GenerationChanged {
+            app: String::new(),
             generation: 2,
             max_age_ms: 100,
+            media_max_age_ms: None,
             eager_classes: Vec::new(),
             now_mono_ms: 500,
         },

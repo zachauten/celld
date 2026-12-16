@@ -423,6 +423,7 @@ pub struct DrainPin {
     pub regular_websocket_count: usize,
     pub outbound_websocket_count: usize,
     pub media_session_count: usize,
+    pub udp_socket_count: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -446,6 +447,7 @@ struct Cell {
     requests: BTreeSet<RequestId>,
     websockets: BTreeMap<WebSocketId, WebSocketKind>,
     media_sessions: BTreeSet<MediaSessionId>,
+    udp_sockets: BTreeSet<UdpSocketId>,
     waiting_for: Option<Activation>,
     waiting_activation: Option<ColdStart>,
     /// The in-flight release of this cell's ownership record, if any.
@@ -496,6 +498,11 @@ struct Cell {
     /// swap, stopped, or starting again. Cleared when it publishes, and by
     /// any phase change that leaves the swap path.
     swapping: bool,
+    /// A generation swap was deferred because this cell holds active media
+    /// sessions or raw UDP sockets. Unlike `swapping`, `quiescing` stays false
+    /// so in-dialog SIP requests (`BYE`, `ACK`, `re-INVITE`) continue routing
+    /// to the resident runtime until the call ends.
+    swap_deferred_for_media: bool,
     /// A forced swap already cancelled this cell's activity. It asks once.
     swap_cancelled: bool,
     /// The queue deadline now watching this cell, if it is parked. A timer
@@ -619,6 +626,7 @@ impl Default for Cell {
             requests: BTreeSet::new(),
             websockets: BTreeMap::new(),
             media_sessions: BTreeSet::new(),
+            udp_sockets: BTreeSet::new(),
             waiting_for: None,
             waiting_activation: None,
             releasing: None,
@@ -633,6 +641,7 @@ impl Default for Cell {
             isolate: None,
             generation: 0,
             swapping: false,
+            swap_deferred_for_media: false,
             swap_cancelled: false,
             queued_generation: None,
             eviction_refused_mono_ms: None,
@@ -657,6 +666,26 @@ struct ShedCut {
     bytes: u64,
     /// The residency the cut was taken at.
     cells: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct AppGenerationState {
+    /// The application generation the app serves, as last announced by
+    /// `Event::GenerationChanged`. Zero before any announcement, when no cell
+    /// is stale.
+    current_generation: u64,
+    /// When the current generation was announced, on the monotonic clock.
+    /// The maximum age counts from here.
+    changed_mono_ms: u64,
+    /// How long a resident cell may stay on an older generation before its
+    /// swap is forced. Zero forces every stale cell at the announcement.
+    swap_max_age_ms: u64,
+    /// Optional separate max age for cells holding active media/UDP sessions.
+    /// `None` waits until the sessions close cleanly (BYE or idle timeout).
+    media_max_age_ms: Option<u64>,
+    /// The classes whose cells are forced without waiting for the maximum
+    /// age, from the last announcement.
+    swap_eager_classes: BTreeSet<String>,
 }
 
 /// All authoritative coordination state for the first vertical slice.
@@ -830,27 +859,8 @@ pub struct State {
     /// Which ceilings are latched. Held apart from `shed_reason`, which names
     /// only the more serious crossing.
     latches: pressure::Latches,
-    /// The application generation the node serves, as last announced by
-    /// `Event::GenerationChanged`. Zero before any announcement, when no cell
-    /// is stale.
-    current_generation: u64,
-    /// When the current generation was announced, on the monotonic clock.
-    /// The maximum age counts from here.
-    generation_changed_mono_ms: u64,
-    /// How long a resident cell may stay on an older generation before its
-    /// swap is forced. Zero forces every stale cell at the announcement.
-    swap_max_age_ms: u64,
-    /// The classes whose cells are forced without waiting for the maximum
-    /// age, from the last announcement.
-    ///
-    /// Held against the announcement rather than marked on each cell,
-    /// because only a resident cell is ever nominated: a mark left a dormant
-    /// reserved cell -- which is what a reserved cell is whenever it is idle
-    /// -- carrying a forced flag that nothing could act on, and the core
-    /// refuses that pair. Eagerness is a property of the class and the
-    /// adoption, so the pump reads it where it decides, and no cell can hold
-    /// a swap flag it is not swapping under.
-    swap_eager_classes: BTreeSet<String>,
+    /// Per-app generation announcements. Legacy single-app deployments use `""`.
+    app_generations: BTreeMap<AppId, AppGenerationState>,
     /// The shedding latch. celld kept this in the executor, which meant the
     /// hysteresis -- the part with actual behaviour -- was the one piece the
     /// simulation could not reach. It is carried here so a sample
@@ -881,10 +891,7 @@ impl State {
             quiescing_cells: BTreeSet::new(),
             releasing_cells: BTreeSet::new(),
             adopting_cells: BTreeSet::new(),
-            current_generation: 0,
-            generation_changed_mono_ms: 0,
-            swap_max_age_ms: 0,
-            swap_eager_classes: BTreeSet::new(),
+            app_generations: BTreeMap::new(),
             resuming: false,
             resuming_cells: BTreeSet::new(),
             confirming: false,
@@ -1172,6 +1179,24 @@ impl State {
             .map_or(0, |cell| cell.media_sessions.len())
     }
 
+    pub fn holds_udp_socket(&self, id: &str, socket: UdpSocketId) -> bool {
+        self.cells
+            .get(id)
+            .is_some_and(|cell| cell.udp_sockets.contains(&socket))
+    }
+
+    pub fn udp_socket_count(&self, id: &str) -> usize {
+        self.cells
+            .get(id)
+            .map_or(0, |cell| cell.udp_sockets.len())
+    }
+
+    pub fn is_swap_deferred_for_media(&self, id: &str) -> bool {
+        self.cells
+            .get(id)
+            .is_some_and(|cell| cell.swap_deferred_for_media)
+    }
+
     pub fn occupied(&self) -> usize {
         self.occupied
     }
@@ -1248,6 +1273,7 @@ impl State {
                 .filter(|kind| matches!(kind, WebSocketKind::Outbound))
                 .count();
             let media_session_count = state.media_sessions.len();
+            let udp_socket_count = state.udp_sockets.len();
             if active.is_empty() {
                 pins.push(DrainPin {
                     cell: cell.clone(),
@@ -1257,6 +1283,7 @@ impl State {
                     regular_websocket_count,
                     outbound_websocket_count,
                     media_session_count,
+                    udp_socket_count,
                 });
                 continue;
             }
@@ -1277,6 +1304,7 @@ impl State {
                     regular_websocket_count,
                     outbound_websocket_count,
                     media_session_count,
+                    udp_socket_count,
                 });
             }
         }
@@ -1655,6 +1683,13 @@ impl State {
             if cell.swap_cancelled && !cell.swapping {
                 return Err(format!("cell {id:?} carries a swap flag without swapping"));
             }
+            if cell.swap_deferred_for_media
+                && (!matches!(cell.phase, Phase::Resident { .. }) || cell.swapping || cell.quiescing)
+            {
+                return Err(format!(
+                    "cell {id:?} carries swap_deferred_for_media in invalid state"
+                ));
+            }
             let is_activation_queued = activation_queued.contains(id);
             if (cell.phase == Phase::WaitingActivation) != is_activation_queued {
                 return Err(format!("cell {id:?} activation queue and phase disagree"));
@@ -1873,7 +1908,8 @@ impl State {
                 .websockets
                 .values()
                 .any(|kind| matches!(kind, WebSocketKind::Regular | WebSocketKind::Outbound))
-                || !cell.media_sessions.is_empty())
+                || !cell.media_sessions.is_empty()
+                || !cell.udp_sockets.is_empty())
                 && !matches!(
                     cell.phase,
                     Phase::Resident { .. } | Phase::EnsuringDurability { .. }
@@ -1945,6 +1981,7 @@ impl State {
                     .values()
                     .any(|kind| matches!(kind, WebSocketKind::Regular | WebSocketKind::Outbound))
                     || !cell.media_sessions.is_empty()
+                    || !cell.udp_sockets.is_empty()
             })
     }
 
@@ -5114,6 +5151,7 @@ impl State {
                 // A swap ends here: the cell is resident again, on the
                 // generation `runtime_started` recorded.
                 cell.swapping = false;
+                cell.swap_deferred_for_media = false;
                 cell.swap_cancelled = false;
                 self.finish_requests(&id, &mut cell, Ok(Route::Local), effects);
             }
@@ -5321,6 +5359,7 @@ impl State {
                 cell.alarm_wake = false;
                 cell.websockets.clear();
                 cell.media_sessions.clear();
+                cell.udp_sockets.clear();
                 self.finish_requests(
                     &id,
                     &mut cell,
@@ -5450,33 +5489,36 @@ impl State {
     /// at once: the engine's reserved cells hold no application state worth
     /// waiting for, and the cron cell must run the new schedule before the
     /// adoption arms it.
-    fn generation_changed(&mut self, generation: u64, max_age_ms: u64, eager_classes: &[String]) {
-        if generation <= self.current_generation {
+    fn generation_changed(
+        &mut self,
+        app: AppId,
+        generation: u64,
+        max_age_ms: u64,
+        media_max_age_ms: Option<u64>,
+        eager_classes: &[String],
+    ) {
+        let entry = self.app_generations.entry(app).or_default();
+        if generation <= entry.current_generation {
             return;
         }
-        self.current_generation = generation;
-        self.generation_changed_mono_ms = self.now_mono_ms;
-        self.swap_max_age_ms = max_age_ms;
-        self.swap_eager_classes = eager_classes.iter().cloned().collect();
+        entry.current_generation = generation;
+        entry.changed_mono_ms = self.now_mono_ms;
+        entry.swap_max_age_ms = max_age_ms;
+        entry.media_max_age_ms = media_max_age_ms;
+        entry.swap_eager_classes = eager_classes.iter().cloned().collect();
     }
 
-    /// Whether this cell's class was named eager by the last announcement, so
-    /// its swap does not wait for the maximum age.
-    ///
-    /// A scope is `<class>:<instance>` and the instance may itself contain a
-    /// `:`, so the class is everything before the first one -- the same split
-    /// the shell makes when it resolves a cell to its Worker config.
-    fn swap_is_eager(&self, id: &str) -> bool {
-        let class = id.split_once(':').map_or(id, |(class, _)| class);
-        self.swap_eager_classes.contains(class)
+    /// Whether this cell's class was named eager by its app's last announcement,
+    /// so its swap does not wait for the maximum age.
+    fn swap_is_eager(app_gen: &AppGenerationState, id: &str) -> bool {
+        let class = cell::cell_class(id);
+        app_gen.swap_eager_classes.contains(class)
     }
 
     /// Whether a swap can stop this cell's runtime now without cutting work
     /// short: no request running, no output withheld by the gate, no alarm
-    /// handler in flight, and no regular or outbound socket, which cannot
-    /// outlive the isolate. The input gate is not consulted; a
-    /// `blockConcurrencyWhile` holder is a running request or alarm, so it is
-    /// covered by those.
+    /// handler in flight, and no regular/outbound WebSocket, media session, or
+    /// raw UDP socket, which cannot outlive the isolate.
     fn swap_safe_point(&self, id: &str) -> bool {
         let Some(cell) = self.cells.get(id) else {
             return false;
@@ -5487,55 +5529,72 @@ impl State {
                 .values()
                 .any(|kind| matches!(kind, WebSocketKind::Regular | WebSocketKind::Outbound))
             && cell.media_sessions.is_empty()
+            && cell.udp_sockets.is_empty()
             && !matches!(cell.alarm, Some(AlarmState::Firing { .. }))
             && !self.barriers.values().any(|barrier| barrier.cell == id)
     }
 
     /// The swap pump, run after every event once a generation change has
-    /// been announced: move every resident cell on an older generation to
-    /// the current one, at most `max_releases` at a time.
+    /// been announced: move every resident cell on an older generation of its
+    /// own application to that application's current generation, at most
+    /// `max_releases` at a time.
     ///
-    /// A nominated cell quiesces first, exactly as a shutdown handoff does:
-    /// new requests queue for the restarted runtime instead of routing to the
-    /// old one, so continuous traffic cannot keep the cell from ever reaching
-    /// a safe point. Work already admitted finishes. At the safe point the
-    /// cell stops with `StopCause::Swap`, and `runtime_stopped` starts it
-    /// again on the current generation at the same epoch.
-    ///
-    /// A cell that never reaches a safe point — a regular WebSocket, an
-    /// endless request — is forced once the maximum age has passed, or at
-    /// once when its class is eager: its activity is cancelled, which is what
-    /// a Cloudflare deployment does to every object unconditionally. The
-    /// hibernatable sockets survive either way.
+    /// Cells holding active media sessions or raw UDP sockets defer quiescing
+    /// (`swap_deferred_for_media = true`) until those sessions close—unless
+    /// `media_max_age_ms` is set and exceeded or the class is eager—so
+    /// in-dialog SIP requests (`BYE`, `ACK`, `re-INVITE`) still reach the old
+    /// runtime cleanly without deadlocking.
     fn pump_swap(&mut self, effects: &mut Vec<Effect>) {
-        if self.current_generation == 0
+        if self.app_generations.is_empty()
             || self.draining
             || self.fenced
             || !self.node_authoritative()
         {
             return;
         }
-        let current = self.current_generation;
-        let forced_by_age = self
-            .now_mono_ms
-            .saturating_sub(self.generation_changed_mono_ms)
-            >= self.swap_max_age_ms;
         let in_flight = self.cells.values().filter(|cell| cell.swapping).count();
-        let room = self.config.max_releases.saturating_sub(in_flight);
+        let mut room = self.config.max_releases.saturating_sub(in_flight);
         let stale: Vec<CellId> = self
             .cells
             .iter()
-            .filter(|(_, cell)| {
-                matches!(cell.phase, Phase::Resident { .. })
-                    && !cell.swapping
-                    && !cell.quiescing
-                    && cell.releasing.is_none()
-                    && cell.generation != current
+            .filter(|(id, cell)| {
+                if !matches!(cell.phase, Phase::Resident { .. })
+                    || cell.swapping
+                    || cell.quiescing
+                    || cell.releasing.is_some()
+                {
+                    return false;
+                }
+                let app = cell::cell_app(id);
+                self.app_generations
+                    .get(app)
+                    .is_some_and(|g| g.current_generation > 0 && cell.generation != g.current_generation)
             })
             .map(|(id, _)| id.clone())
             .collect();
-        for id in stale.into_iter().take(room) {
+        for id in stale {
+            let app = cell::cell_app(&id).to_string();
+            let app_gen = self
+                .app_generations
+                .get(&app)
+                .expect("stale cell app checked above");
+            let eager = Self::swap_is_eager(app_gen, &id);
+            let forced_by_media_age = app_gen
+                .media_max_age_ms
+                .is_some_and(|limit| self.now_mono_ms.saturating_sub(app_gen.changed_mono_ms) >= limit);
             let cell = self.cells.get_mut(&id).expect("stale cell listed above");
+            let has_live_media = !cell.media_sessions.is_empty() || !cell.udp_sockets.is_empty();
+            if has_live_media && !forced_by_media_age && !eager {
+                // Keep `quiescing = false` so in-dialog BYE/ACK/re-INVITE
+                // still routes to this resident runtime.
+                cell.swap_deferred_for_media = true;
+                continue;
+            }
+            if room == 0 {
+                continue;
+            }
+            room -= 1;
+            cell.swap_deferred_for_media = false;
             cell.swapping = true;
             cell.quiescing = true;
             self.quiescing_cells.insert(id.clone());
@@ -5551,8 +5610,20 @@ impl State {
             .collect();
         for id in nominated {
             if !self.swap_safe_point(&id) {
-                let eager = self.swap_is_eager(&id);
+                let app = cell::cell_app(&id);
+                let Some(app_gen) = self.app_generations.get(app) else {
+                    continue;
+                };
+                let eager = Self::swap_is_eager(app_gen, &id);
                 let cell = self.cells.get(&id).expect("nominated cell listed above");
+                let has_live_media = !cell.media_sessions.is_empty() || !cell.udp_sockets.is_empty();
+                let forced_by_age = if has_live_media {
+                    app_gen
+                        .media_max_age_ms
+                        .is_some_and(|limit| self.now_mono_ms.saturating_sub(app_gen.changed_mono_ms) >= limit)
+                } else {
+                    self.now_mono_ms.saturating_sub(app_gen.changed_mono_ms) >= app_gen.swap_max_age_ms
+                };
                 let alarm = match cell.alarm {
                     Some(AlarmState::Firing { op, .. }) => Some(op),
                     _ => None,
@@ -5577,12 +5648,14 @@ impl State {
                     .map(|(websocket, _)| *websocket)
                     .collect();
                 let media_sessions = cell.media_sessions.iter().copied().collect();
+                let udp_sockets = cell.udp_sockets.iter().copied().collect();
                 self.sync_readonly_gate_cell(&id);
                 effects.push(Effect::CancelCellActivity {
                     cell: id,
                     requests,
                     websockets,
                     media_sessions,
+                    udp_sockets,
                     alarm,
                     keep_hibernatable: true,
                 });
@@ -5622,9 +5695,16 @@ impl State {
         self.cells.get(id).map(|cell| cell.generation)
     }
 
-    /// The generation the node serves, as last announced.
+    /// The generation the node serves for the legacy default app, as last announced.
     pub fn current_generation(&self) -> u64 {
-        self.current_generation
+        self.app_generation("")
+    }
+
+    /// The generation the node serves for `app`, as last announced.
+    pub fn app_generation(&self, app: &str) -> u64 {
+        self.app_generations
+            .get(app)
+            .map_or(0, |entry| entry.current_generation)
     }
 
     /// Cells moving to the current generation right now.
@@ -5962,9 +6042,11 @@ impl State {
                 _ => None,
             };
             cell.quiescing = true;
+            cell.swap_deferred_for_media = false;
             self.quiescing_cells.insert(id.clone());
             let websockets = cell.websockets.keys().copied().collect();
             let media_sessions = cell.media_sessions.iter().copied().collect();
+            let udp_sockets = cell.udp_sockets.iter().copied().collect();
             self.sync_readonly_gate_cell(&id);
             self.cancel_cell_outputs(&id, effects);
             effects.push(Effect::CancelCellActivity {
@@ -5972,6 +6054,7 @@ impl State {
                 requests,
                 websockets,
                 media_sessions,
+                udp_sockets,
                 alarm,
                 keep_hibernatable: false,
             });
@@ -6017,14 +6100,19 @@ impl State {
         // close the process exit tears them down as an abnormal
         // 1006, while a resident cell's clients get the clean 1012
         // above.
-        if !cell.websockets.is_empty() || !cell.media_sessions.is_empty() {
+        if !cell.websockets.is_empty()
+            || !cell.media_sessions.is_empty()
+            || !cell.udp_sockets.is_empty()
+        {
             let websockets = cell.websockets.keys().copied().collect();
             let media_sessions = cell.media_sessions.iter().copied().collect();
+            let udp_sockets = cell.udp_sockets.iter().copied().collect();
             effects.push(Effect::CancelCellActivity {
                 cell: id.to_string(),
                 requests: Vec::new(),
                 websockets,
                 media_sessions,
+                udp_sockets,
                 alarm: None,
                 keep_hibernatable: false,
             });
@@ -6721,6 +6809,7 @@ impl State {
                     .values()
                     .any(|kind| *kind == WebSocketKind::Outbound)
                     || !cell.media_sessions.is_empty()
+                    || !cell.udp_sockets.is_empty()
             })
             .count()
     }
@@ -6822,6 +6911,7 @@ impl State {
                 .values()
                 .any(|kind| *kind == WebSocketKind::Outbound)
                 || !cell.media_sessions.is_empty()
+                || !cell.udp_sockets.is_empty()
         });
         let cell_media = self
             .cells
@@ -6853,6 +6943,70 @@ impl State {
     ) {
         if let Some(cell) = self.cells.get_mut(id) {
             cell.media_sessions.remove(&session);
+        }
+        self.shed_one(effects);
+    }
+
+    fn udp_socket_opened(
+        &mut self,
+        id: &str,
+        socket: UdpSocketId,
+        effects: &mut Vec<Effect>,
+    ) {
+        if self.fenced {
+            return;
+        }
+        let leaving = self.cells.get(id).is_some_and(|cell| cell.quiescing);
+        let resident = self.cells.get(id).is_some_and(|cell| {
+            matches!(
+                cell.phase,
+                Phase::Resident { .. } | Phase::EnsuringDurability { .. }
+            )
+        });
+        if leaving || !resident {
+            effects.push(Effect::CloseUdpSocket {
+                cell: id.to_string(),
+                socket,
+            });
+            return;
+        }
+        let already_pinned = self.cells.get(id).is_some_and(|cell| {
+            cell.websockets
+                .values()
+                .any(|kind| *kind == WebSocketKind::Outbound)
+                || !cell.media_sessions.is_empty()
+                || !cell.udp_sockets.is_empty()
+        });
+        let cell_udp = self
+            .cells
+            .get(id)
+            .map_or(0, |cell| cell.udp_sockets.len());
+        if cell_udp >= self.config.max_udp_sockets
+            || (!already_pinned
+                && !pressure::may_pin_outbound(
+                    self.outbound_pinned(),
+                    Some(self.config.max_resident),
+                ))
+        {
+            effects.push(Effect::CloseUdpSocket {
+                cell: id.to_string(),
+                socket,
+            });
+            return;
+        }
+        if let Some(cell) = self.cells.get_mut(id) {
+            cell.udp_sockets.insert(socket);
+        }
+    }
+
+    fn udp_socket_closed(
+        &mut self,
+        id: &str,
+        socket: UdpSocketId,
+        effects: &mut Vec<Effect>,
+    ) {
+        if let Some(cell) = self.cells.get_mut(id) {
+            cell.udp_sockets.remove(&socket);
         }
         self.shed_one(effects);
     }
@@ -6980,6 +7134,7 @@ impl State {
             cell.alarm_wake = false;
             cell.websockets.clear();
             cell.media_sessions.clear();
+            cell.udp_sockets.clear();
             self.cells.insert(id, cell);
         }
     }
@@ -7168,6 +7323,12 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::MediaSessionClosed { cell, session } => {
             state.media_session_closed(&cell, session, &mut effects)
         }
+        Event::UdpSocketOpened { cell, socket } => {
+            state.udp_socket_opened(&cell, socket, &mut effects)
+        }
+        Event::UdpSocketClosed { cell, socket } => {
+            state.udp_socket_closed(&cell, socket, &mut effects)
+        }
         Event::AlarmObserved {
             cell,
             alarm,
@@ -7226,11 +7387,13 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             result,
         } => state.runtime_started(op, isolate, generation, result, &mut effects),
         Event::GenerationChanged {
+            app,
             generation,
             max_age_ms,
+            media_max_age_ms,
             eager_classes,
             ..
-        } => state.generation_changed(generation, max_age_ms, &eager_classes),
+        } => state.generation_changed(app, generation, max_age_ms, media_max_age_ms, &eager_classes),
         Event::Published { op, result } => state.published(op, result, &mut effects),
         Event::DurabilityChecked { op, result } => state.durability_checked(
             op,
@@ -7380,6 +7543,7 @@ fn set_phase(occupied: &mut usize, cell: &mut Cell, phase: Phase) {
             | Phase::Publishing { .. }
     ) {
         cell.swapping = false;
+        cell.swap_deferred_for_media = false;
         cell.swap_cancelled = false;
     }
     match (

@@ -67,6 +67,8 @@ struct MediaRuntimeState {
     sessions: HashMap<u64, Arc<MediaSessionHandle>>,
     bridges: HashMap<u64, Arc<MediaBridgeHandle>>,
     scope_sessions: HashMap<String, Vec<u64>>,
+    app_session_counts: HashMap<String, usize>,
+    app_session_limits: HashMap<String, usize>,
 }
 
 fn registry() -> &'static RwLock<MediaRuntimeState> {
@@ -93,6 +95,49 @@ pub fn configure(config: MediaConfig) -> Result<(), String> {
     guard.config = config;
     guard.port_pool = pool;
     Ok(())
+}
+
+/// Set or clear an explicit per-app concurrent media session quota.
+pub fn set_app_session_limit(app: &str, limit: Option<usize>) {
+    let mut guard = registry().write().unwrap();
+    match limit {
+        Some(limit) if limit > 0 => {
+            guard.app_session_limits.insert(app.to_string(), limit);
+        }
+        _ => {
+            guard.app_session_limits.remove(app);
+        }
+    }
+}
+
+/// Sync per-app media session quotas from a multi-app manifest.
+pub fn apply_app_session_limits(manifest: &crate::protocol::AppsManifest) {
+    let mut guard = registry().write().unwrap();
+    guard.app_session_limits.clear();
+    for (app, entry) in &manifest.apps {
+        if let Some(limit) = entry.max_media_sessions {
+            if limit > 0 {
+                guard.app_session_limits.insert(app.clone(), limit);
+            }
+        }
+    }
+}
+
+/// Active media session counts grouped by app ID, for `/state` and LRU eviction.
+pub fn app_session_counts() -> std::collections::BTreeMap<String, usize> {
+    let guard = registry().read().unwrap();
+    guard
+        .app_session_counts
+        .iter()
+        .filter(|(_, count)| **count > 0)
+        .map(|(app, count)| (app.clone(), *count))
+        .collect()
+}
+
+fn default_max_media_sessions_per_app() -> Option<usize> {
+    let limit = crate::env_vars::with_default("CELLD_DEFAULT_MAX_MEDIA_SESSIONS_PER_APP", 0usize)
+        .unwrap_or(0);
+    (limit > 0).then_some(limit)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -2259,7 +2304,31 @@ pub async fn create_session_with_id(
                 guard.config.max_sessions_per_node
             ));
         }
+        let app_id = scope
+            .as_deref()
+            .map(celld_logic::cell::cell_app)
+            .unwrap_or("")
+            .to_string();
+        if let Some(app_limit) = guard
+            .app_session_limits
+            .get(&app_id)
+            .copied()
+            .or_else(default_max_media_sessions_per_app)
+        {
+            let current = guard.app_session_counts.get(&app_id).copied().unwrap_or(0);
+            if current >= app_limit {
+                if let Some((rtp_p, rtcp_p)) = handle.pool_ports {
+                    if let Some(pool) = guard.port_pool.as_mut() {
+                        pool.release(rtp_p, rtcp_p);
+                    }
+                }
+                return Err(format!(
+                    "app {app_id:?} media session limit reached ({app_limit})"
+                ));
+            }
+        }
         guard.sessions.insert(id, handle.clone());
+        *guard.app_session_counts.entry(app_id).or_insert(0) += 1;
         if let Some(ref cell) = scope {
             guard
                 .scope_sessions
@@ -2283,6 +2352,17 @@ pub fn close_session(id: u64, reason: &str) -> bool {
         let Some(handle) = guard.sessions.remove(&id) else {
             return false;
         };
+        let app_id = handle
+            .scope
+            .as_deref()
+            .map(celld_logic::cell::cell_app)
+            .unwrap_or("");
+        if let Some(count) = guard.app_session_counts.get_mut(app_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.app_session_counts.remove(app_id);
+            }
+        }
         if let Some(ref cell) = handle.scope {
             if let Some(list) = guard.scope_sessions.get_mut(cell) {
                 list.retain(|sid| *sid != id);

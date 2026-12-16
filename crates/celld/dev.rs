@@ -33,9 +33,19 @@ pub fn open_local_bucket(database: &Path) -> anyhow::Result<Bucket> {
     Bucket::open_dev(database)
 }
 
+#[derive(Debug, Clone)]
+struct DevAppSpec {
+    name: String,
+    project: PathBuf,
+    http_routes: Vec<String>,
+    sip_domains: Vec<String>,
+}
+
 #[derive(Debug)]
 struct Options {
     project: Option<PathBuf>,
+    apps: Vec<DevAppSpec>,
+    domain: String,
     clean: bool,
     stack: StackOptions,
 }
@@ -336,21 +346,25 @@ pub fn print_help() -> anyhow::Result<()> {
         &format!("celld dev — run an application with persistent local storage\n\n\
 USAGE:\n  celld dev [PROJECT] [--host IP] [--port PORT] [--logs] [--no-watch] [--clean]\n\n\
 PROJECT is a directory or a Wrangler config. It defaults to the current\n\
-directory. celld stores all local state in PROJECT/.celld/dev, and it keeps\n\
-that state across a restart. A configuration change does not migrate the\n\
-state, so a cell can keep a value that the new configuration rejects. Use\n\
---clean to start from an empty local state.\n\n\
+directory. If PROJECT contains a wrangler.jsonc (or wrangler.json), celld\n\
+runs that single application. If PROJECT is a directory containing\n\
+subdirectories with Wrangler configs, celld discovers and serves all of them,\n\
+using each app's `name` from wrangler.jsonc as `<name>.<domain>` for both\n\
+HTTP and SIP routing. celld stores all local state in PROJECT/.celld/dev,\n\
+and keeps it across restarts. Use --clean to start from an empty local state.\n\n\
 A .dev.vars file beside the config supplies Worker variables in dotenv form,\n\
 as for wrangler dev. Without one, .env and then .env.local supply them, and\n\
 an entry of these files that cannot be a binding is skipped with a warning.\n\
 The entries override the vars of the config.\n\n\
-OPTIONS:\n  --host IP              Worker listener host (default: 127.0.0.1)\n  --port PORT            Worker listener port (default: {DEFAULT_PORT})\n  --clean                Delete PROJECT/.celld/dev before the server starts\n  --logs                 Show the node warning and information logs\n  --no-watch             Do not rebuild when a project file changes\n  --watch-ignore PATTERN Ignore a project-relative glob; repeat as needed\n  -h, --help             Show this help"
+OPTIONS:\n  --host IP              Worker listener host (default: 127.0.0.1)\n  --port PORT            Worker listener port (default: {DEFAULT_PORT})\n  --domain DOMAIN        Base domain for auto-discovered multi-app subdomains (default: localhost)\n  --clean                Delete PROJECT/.celld/dev before the server starts\n  --logs                 Show the node warning and information logs\n  --no-watch             Do not rebuild when a project file changes\n  --watch-ignore PATTERN Ignore a project-relative glob; repeat as needed\n  -h, --help             Show this help"
         ),
     )
 }
 
 fn options_from_arguments(arguments: Vec<String>) -> anyhow::Result<Option<Options>> {
     let mut project = None;
+    let mut apps: Vec<DevAppSpec> = Vec::new();
+    let mut domain = "localhost".to_string();
     let mut host = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let mut port = DEFAULT_PORT;
     let mut udp_listeners = Vec::new();
@@ -396,6 +410,48 @@ fn options_from_arguments(arguments: Vec<String>) -> anyhow::Result<Option<Optio
                     .with_context(|| format!("invalid --udp-listen value {value:?}"))?;
                 udp_listeners.push(addr);
             }
+            "--app" => {
+                let value = arguments
+                    .next()
+                    .context("--app requires NAME=DIR")?;
+                let (name, dir) = value
+                    .split_once('=')
+                    .with_context(|| format!("--app must be NAME=DIR, got {value:?}"))?;
+                anyhow::ensure!(
+                    celld_logic::cell::valid_app_name(name),
+                    "invalid --app name {name:?}"
+                );
+                apps.push(DevAppSpec {
+                    name: name.to_string(),
+                    project: PathBuf::from(dir),
+                    http_routes: Vec::new(),
+                    sip_domains: Vec::new(),
+                });
+            }
+            "--route" => {
+                let value = arguments.next().context("--route requires a host")?;
+                let target = apps
+                    .last_mut()
+                    .context("--route in `celld dev` must follow an `--app NAME=DIR`")?;
+                target.http_routes.push(value);
+            }
+            "--sip-domain" => {
+                let value = arguments
+                    .next()
+                    .context("--sip-domain requires a domain")?;
+                let target = apps
+                    .last_mut()
+                    .context("--sip-domain in `celld dev` must follow an `--app NAME=DIR`")?;
+                target.sip_domains.push(value);
+            }
+            "--domain" => {
+                let value = arguments
+                    .next()
+                    .context("--domain requires a base domain (e.g. localhost)")?;
+                let trimmed = value.trim().trim_start_matches('.').to_ascii_lowercase();
+                anyhow::ensure!(!trimmed.is_empty(), "--domain cannot be empty");
+                domain = trimmed;
+            }
             other if other.starts_with('-') => bail!("unknown argument for `celld dev`: {other}"),
             value if project.is_none() => project = Some(PathBuf::from(value)),
             value => bail!("celld dev accepts one PROJECT, but also received {value:?}"),
@@ -406,6 +462,8 @@ fn options_from_arguments(arguments: Vec<String>) -> anyhow::Result<Option<Optio
     }
     Ok(Some(Options {
         project,
+        apps,
+        domain,
         clean,
         stack: StackOptions {
             listener: SocketAddr::new(host, port),
@@ -417,22 +475,125 @@ fn options_from_arguments(arguments: Vec<String>) -> anyhow::Result<Option<Optio
     }))
 }
 
+/// Scan immediate subdirectories of `dir` for Wrangler apps (`wrangler.jsonc` or
+/// `wrangler.json`). Each discovered app uses its `name` from `wrangler.jsonc`
+/// as `<name>.<base_domain>` for both HTTP and SIP routing.
+#[allow(clippy::disallowed_methods)] // Directory discovery reads the operator's host filesystem.
+fn discover_apps_in_dir(dir: &Path, base_domain: &str) -> anyhow::Result<Vec<DevAppSpec>> {
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(dir)
+        .with_context(|| format!("read directory {}", dir.display()))?
+    {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') || name_str == "target" || name_str == "node_modules" {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            subdirs.push(path);
+        }
+    }
+    subdirs.sort();
+
+    let mut seen_names = std::collections::BTreeSet::new();
+    let mut discovered = Vec::new();
+    for subdir in subdirs {
+        let cfg = if subdir.join("wrangler.jsonc").exists() {
+            subdir.join("wrangler.jsonc")
+        } else if subdir.join("wrangler.json").exists() {
+            subdir.join("wrangler.json")
+        } else {
+            continue;
+        };
+        let app_name = deploy::read_config_name(&cfg)?;
+        anyhow::ensure!(
+            seen_names.insert(app_name.clone()),
+            "duplicate app name {app_name:?} found in {}",
+            cfg.display()
+        );
+        let fqdn = format!("{app_name}.{base_domain}");
+        discovered.push(DevAppSpec {
+            name: app_name,
+            project: subdir,
+            http_routes: vec![fqdn.clone()],
+            sip_domains: vec![fqdn],
+        });
+    }
+    Ok(discovered)
+}
+
 #[allow(clippy::disallowed_methods)] // Project resolution uses the operator's host filesystem.
 pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
-    let Some(options) = options_from_arguments(arguments)? else {
+    let Some(mut options) = options_from_arguments(arguments)? else {
         print_help()?;
         return Ok(());
     };
-    let config = deploy::resolve_config(options.project)?;
-    let config = std::fs::canonicalize(&config)
-        .with_context(|| format!("resolve Wrangler config {}", config.display()))?;
-    let project = config
-        .parent()
-        .context("the Wrangler config has no project directory")?;
-    let state = DevState::for_project(project);
+    let (single_config, watch_root, auto_discovered) = if !options.apps.is_empty() {
+        let cfg = deploy::resolve_config(Some(options.apps[0].project.clone()))?;
+        let cfg = std::fs::canonicalize(&cfg)
+            .with_context(|| format!("resolve Wrangler config {}", cfg.display()))?;
+        let root = cfg
+            .parent()
+            .context("the Wrangler config has no project directory")?
+            .to_path_buf();
+        (Some(cfg), root, false)
+    } else {
+        let target = options.project.clone().unwrap_or_else(|| PathBuf::from("."));
+        match deploy::resolve_config(Some(target.clone())) {
+            Ok(cfg) => {
+                let cfg = std::fs::canonicalize(&cfg)
+                    .with_context(|| format!("resolve Wrangler config {}", cfg.display()))?;
+                let root = cfg
+                    .parent()
+                    .context("the Wrangler config has no project directory")?
+                    .to_path_buf();
+                (Some(cfg), root, false)
+            }
+            Err(single_err) if target.is_dir() => {
+                let discovered = discover_apps_in_dir(&target, &options.domain)?;
+                if discovered.is_empty() {
+                    return Err(single_err).with_context(|| {
+                        format!(
+                            "and no subdirectories of {} contain a wrangler.jsonc or wrangler.json",
+                            target.display()
+                        )
+                    });
+                }
+                options.apps = discovered;
+                let root = std::fs::canonicalize(&target)
+                    .with_context(|| format!("resolve project directory {}", target.display()))?;
+                (None, root, true)
+            }
+            Err(single_err) => return Err(single_err),
+        }
+    };
+    let state = DevState::for_project(&watch_root);
     let console = Console::new();
     console.header();
-    console.detail("Project", &config.display().to_string());
+    if let Some(cfg) = &single_config {
+        if options.apps.is_empty() {
+            console.detail("Project", &cfg.display().to_string());
+        } else {
+            console.detail("Root", &watch_root.display().to_string());
+        }
+    } else {
+        console.detail("Root", &watch_root.display().to_string());
+    }
+    for app in &options.apps {
+        let http = app.http_routes.join(", ");
+        let sip = app.sip_domains.join(", ");
+        console.detail(
+            "App",
+            &format!(
+                "{} (http=[{http}] sip=[{sip}])",
+                app.name
+            ),
+        );
+    }
     console.detail("State", &state.path().display().to_string());
     // The delete runs before the directory is recreated, and the console names
     // the outcome. A developer who reaches for this flag is already unsure
@@ -458,11 +619,14 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
 
     let project_hash = format!(
         "{:x}",
-        Sha256::digest(project.as_os_str().as_encoded_bytes())
+        Sha256::digest(watch_root.as_os_str().as_encoded_bytes())
     );
     let store = open_store(state.path(), &console).await?;
     run_stack(
-        &config,
+        single_config.as_deref(),
+        &watch_root,
+        &options.apps,
+        auto_discovered,
         state.path(),
         options.stack,
         &project_hash,
@@ -603,6 +767,15 @@ async fn deploy_project(config: &Path, store: &Store, logs: bool) -> anyhow::Res
         json: false,
         vars: read_dev_vars(config)?,
         local_images: true,
+        app: None,
+        routes: Vec::new(),
+        sip_domains: Vec::new(),
+        sip_user_prefixes: Vec::new(),
+        default_http: false,
+        default_sip: false,
+        max_media_sessions: None,
+        media_drain_max_age_s: None,
+        shared_resources: false,
     })?;
     if logs {
         built.report();
@@ -611,8 +784,78 @@ async fn deploy_project(config: &Path, store: &Store, logs: bool) -> anyhow::Res
     deploy::write(&bucket, &built).await
 }
 
+#[allow(clippy::disallowed_methods)] // Project resolution uses the operator's host filesystem.
+async fn deploy_dev_apps(
+    apps: &[DevAppSpec],
+    store: &Store,
+    logs: bool,
+    allow_partial: bool,
+    console: &Console,
+) -> anyhow::Result<()> {
+    let bucket = open_local_bucket(&store.database)?;
+    crate::wake_format::ensure_ready(&bucket).await?;
+    let mut deployed_count = 0usize;
+    for app in apps {
+        let cfg = deploy::resolve_config(Some(app.project.clone()))?;
+        let cfg = std::fs::canonicalize(&cfg)
+            .with_context(|| format!("resolve Wrangler config {}", cfg.display()))?;
+        let deploy_opts = deploy::Options {
+            config: Some(cfg.clone()),
+            bucket: None,
+            endpoint: None,
+            region: None,
+            dry_run: false,
+            json: false,
+            vars: read_dev_vars(&cfg)?,
+            local_images: true,
+            app: Some(app.name.clone()),
+            routes: app.http_routes.clone(),
+            sip_domains: app.sip_domains.clone(),
+            sip_user_prefixes: Vec::new(),
+            default_http: false,
+            default_sip: false,
+            max_media_sessions: None,
+            media_drain_max_age_s: None,
+            shared_resources: false,
+        };
+        let built = match deploy::build(&deploy_opts) {
+            Ok(built) => built,
+            Err(error) if allow_partial => {
+                let first_line = format!("{error:#}")
+                    .lines()
+                    .next()
+                    .unwrap_or("build failed")
+                    .to_string();
+                console.failure(&format!("skipping {} ({first_line})", app.name));
+                continue;
+            }
+            Err(error) => return Err(error).with_context(|| format!("build app {}", app.name)),
+        };
+        if logs {
+            built.report();
+        }
+        if let Err(error) = deploy::write_for_options(&bucket, &built, &deploy_opts).await {
+            if allow_partial {
+                console.failure(&format!("skipping {} ({error:#})", app.name));
+                continue;
+            }
+            return Err(error).with_context(|| format!("write app {}", app.name));
+        }
+        deployed_count += 1;
+    }
+    anyhow::ensure!(
+        deployed_count > 0,
+        "none of the discovered applications built successfully"
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_stack(
-    config: &Path,
+    config: Option<&Path>,
+    watch_root: &Path,
+    apps: &[DevAppSpec],
+    auto_discovered: bool,
     state: &Path,
     options: StackOptions,
     project_hash: &str,
@@ -624,16 +867,18 @@ async fn run_stack(
     // handler afterwards leaves the new node orphaned under the default Unix
     // signal action.
     let mut signals = ShutdownSignals::install()?;
-    let project = config
-        .parent()
-        .context("the Wrangler config has no project directory")?;
     let mut watcher = options
         .watch
-        .then(|| ProjectWatcher::new(project, options.watch_ignores))
+        .then(|| ProjectWatcher::new(watch_root, options.watch_ignores))
         .transpose()?;
 
     console.progress("building the application");
-    deploy_project(config, store, options.logs).await?;
+    if apps.is_empty() {
+        let cfg = config.context("single-app mode requires a Wrangler config")?;
+        deploy_project(cfg, store, options.logs).await?;
+    } else {
+        deploy_dev_apps(apps, store, options.logs, auto_discovered, console).await?;
+    }
     let mut running = start_node(
         state,
         options.listener,
@@ -660,7 +905,13 @@ async fn run_stack(
             }
             NodeEvent::Reload => {
                 console.progress("change detected; rebuilding the application");
-                if let Err(error) = deploy_project(config, store, options.logs).await {
+                let rebuild = if apps.is_empty() {
+                    let cfg = config.context("single-app mode requires a Wrangler config")?;
+                    deploy_project(cfg, store, options.logs).await
+                } else {
+                    deploy_dev_apps(apps, store, options.logs, auto_discovered, console).await
+                };
+                if let Err(error) = rebuild {
                     console.failure(&format!("reload failed: {error:#}"));
                     continue;
                 }

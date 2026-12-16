@@ -491,8 +491,10 @@ pub enum Message {
     /// older one move to it at a safe point, or by force after `max_age_ms`;
     /// cells of an eager class move at once.
     GenerationChanged {
+        app: celld_logic::AppId,
         generation: crate::generation::GenerationId,
         max_age_ms: u64,
+        media_max_age_ms: Option<u64>,
         eager_classes: Vec<String>,
     },
     /// Graceful shutdown: release every owned cell's record so peers take
@@ -586,6 +588,15 @@ pub enum Message {
     MediaSessionClosed {
         cell: String,
         session: u64,
+    },
+    UdpSocketOpened {
+        cell: String,
+        socket: u64,
+        reply: oneshot::Sender<bool>,
+    },
+    UdpSocketClosed {
+        cell: String,
+        socket: u64,
     },
     AlarmObserved {
         cell: String,
@@ -1576,20 +1587,28 @@ impl AppHandle {
             .runtime
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Worker runtime unavailable"))?;
-        // Admission happens in the runtime, against the pool that actually
-        // holds the requests. It used to be duplicated here against an empty
-        // `PoolLoad` — a snapshot with no isolates and no affiliations, which
-        // could only ever answer "yes" once pressure stopped refusing
-        // outright. A decision made against a fake reading is not a fast path.
+        self.fetch_worker_generation(runtime.generation(), url, method, body, headers, connection)
+            .await
+    }
+
+    pub async fn fetch_worker_generation(
+        &self,
+        generation: Arc<crate::generation::Generation>,
+        url: String,
+        method: String,
+        body: crate::js::RequestBody,
+        headers: Vec<(String, String)>,
+        connection: ConnectionWorkerRequests,
+    ) -> anyhow::Result<HttpResponse> {
         let cancellation = crate::runtime::RequestCancellationLifetime::stateless();
-        // The Worker entry is stateless — run it in the pool, always. Routing it
-        // to a "landing cell" existed only to make an `env.NS.get(id)` call
-        // resolve inline; but a cell runs one fetch at a time, so under any real
-        // concurrency the entry can't be on the cell it calls, and the routing
-        // round-trip is paid for nothing — on top of the DO call's own routing.
-        // A DO call reaches its owning cell (with fencing and the output gate) on
-        // the host path, so one routing round-trip per request, never two.
-        let fetching = runtime.fetch_worker_pool(url, method, body, headers, cancellation.clone());
+        let fetching = crate::runtime::RuntimeManager::fetch_generation_pool(
+            generation,
+            url,
+            method,
+            body,
+            headers,
+            cancellation.clone(),
+        );
         let mut abort = IngressAbortGuard::new(cancellation, connection);
         let result = fetching.await;
         abort.disarm();
@@ -1789,6 +1808,23 @@ impl AppHandle {
         let _ = self.tx.send(Message::MediaSessionClosed { cell, session });
     }
 
+    pub fn send_udp_socket_opened(
+        &self,
+        cell: String,
+        socket: u64,
+        reply: oneshot::Sender<bool>,
+    ) {
+        let _ = self.tx.send(Message::UdpSocketOpened {
+            cell,
+            socket,
+            reply,
+        });
+    }
+
+    pub fn udp_socket_closed(&self, cell: String, socket: u64) {
+        let _ = self.tx.send(Message::UdpSocketClosed { cell, socket });
+    }
+
     /// Try eviction now, or join the eviction already running on this node.
     /// Success confirms that operation or settled local absence; later demand
     /// can activate the cell again before the caller receives the reply.
@@ -1839,15 +1875,33 @@ impl AppHandle {
         // this is how an operator learns whether a deploy took.
         if let Some(runtime) = &self.runtime {
             let generation = runtime.generation();
+            let loaded_apps: serde_json::Map<String, serde_json::Value> = runtime
+                .all_app_generations()
+                .into_iter()
+                .map(|(app, gen)| {
+                    (
+                        app,
+                        serde_json::json!({
+                            "version": gen.version(),
+                            "prefix": gen.prefix(),
+                            "generation": gen.id(),
+                        }),
+                    )
+                })
+                .collect();
+            let media_sessions_by_app = crate::media::app_session_counts();
             state["deployment"] = serde_json::json!({
                 "version": generation.version(),
                 "prefix": generation.prefix(),
                 "generation": generation.id(),
+                "apps": loaded_apps,
+                "mediaSessionsByApp": media_sessions_by_app,
                 "draining": runtime
                     .draining_generations()
                     .into_iter()
                     .map(|generation| {
                         serde_json::json!({
+                            "app": generation.app_id(),
                             "generation": generation.id(),
                             "version": generation.version(),
                             "isolates": generation.isolate_census(),
@@ -2629,6 +2683,7 @@ impl Actor {
                         "CELLD_MAX_OUTBOUND_WEBSOCKETS",
                         DEFAULT_MAX_OUTBOUND_WEBSOCKETS,
                     )?,
+                    max_udp_sockets: Config::default().max_udp_sockets,
                     max_media_sessions: crate::env_vars::positive_or(
                         "CELLD_MAX_MEDIA_SESSIONS_PER_CELL",
                         8,
@@ -2915,14 +2970,18 @@ impl Actor {
             Message::Rebalance { .. } if self.preserving => {}
             Message::Rebalance { cells } => self.drive(Event::Rebalance { cells }, out),
             Message::GenerationChanged {
+                app,
                 generation,
                 max_age_ms,
+                media_max_age_ms,
                 eager_classes,
             } => self.drive(
                 Event::GenerationChanged {
+                    app,
                     generation,
                     now_mono_ms: crate::asyncrt::mono_ms(),
                     max_age_ms,
+                    media_max_age_ms,
                     eager_classes,
                 },
                 out,
@@ -3088,6 +3147,24 @@ impl Actor {
             }
             Message::MediaSessionClosed { cell, session } => {
                 self.drive(Event::MediaSessionClosed { cell, session }, out);
+            }
+            Message::UdpSocketOpened {
+                cell,
+                socket,
+                reply,
+            } => {
+                self.drive(
+                    Event::UdpSocketOpened {
+                        cell: cell.clone(),
+                        socket,
+                    },
+                    out,
+                );
+                let held = self.state.holds_udp_socket(&cell, socket);
+                let _ = reply.send(held);
+            }
+            Message::UdpSocketClosed { cell, socket } => {
+                self.drive(Event::UdpSocketClosed { cell, socket }, out);
             }
             Message::AlarmObserved {
                 cell,
@@ -3679,6 +3756,7 @@ impl Actor {
                 requests,
                 websockets,
                 media_sessions,
+                udp_sockets,
                 alarm,
                 keep_hibernatable,
             } => {
@@ -3728,6 +3806,13 @@ impl Actor {
                     immediate.push_back(Event::MediaSessionClosed {
                         cell: cell.clone(),
                         session,
+                    });
+                }
+                for socket in udp_sockets {
+                    crate::js::udp::free(socket);
+                    immediate.push_back(Event::UdpSocketClosed {
+                        cell: cell.clone(),
+                        socket,
                     });
                 }
                 // The arm gate can finish after the core's earlier alarm
@@ -4311,6 +4396,10 @@ impl Actor {
             Effect::CloseMediaSession { cell, session } => {
                 crate::media::close_session(session, "cell_evicted");
                 immediate.push_back(Event::MediaSessionClosed { cell, session });
+            }
+            Effect::CloseUdpSocket { cell, socket } => {
+                crate::js::udp::free(socket);
+                immediate.push_back(Event::UdpSocketClosed { cell, socket });
             }
             Effect::Halt { code, reason } => {
                 // Say why before going. Self-fencing is the most drastic thing

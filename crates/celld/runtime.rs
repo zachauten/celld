@@ -637,6 +637,8 @@ pub struct RuntimeManager {
     /// cancellation must target the firing it observed, not a later retry.
     alarm_requests: Arc<Mutex<AlarmRequestRegistry>>,
     max_cell_requests: usize,
+    bucket: Option<crate::bucket::Bucket>,
+    app_loads: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
 }
 
 /// The engine-neutral half, so a method of either reads as the manager's own.
@@ -770,7 +772,12 @@ impl RuntimeManager {
     /// on a cell, so the core's round-robin routing always returns `None`. Lets
     /// the request path skip the core round-trip entirely for stateless workers.
     pub fn has_cell_classes(&self) -> bool {
-        self.generation().has_cell_classes()
+        let generations = self.generations.read().expect("generation lock poisoned");
+        generations.manifest.is_some()
+            || generations
+                .apps
+                .values()
+                .any(|slot| slot.current.has_cell_classes())
     }
 
     /// The reserved cell carrying the current deployment's cron schedule, or
@@ -778,6 +785,16 @@ impl RuntimeManager {
     /// adoption so the schedule is armed without a request.
     pub fn cron_cell(&self) -> Option<String> {
         self.generation().cron_cell()
+    }
+
+    /// All reserved cron cells across every loaded app.
+    pub fn all_cron_cells(&self) -> Vec<String> {
+        let generations = self.generations.read().expect("generation lock poisoned");
+        generations
+            .apps
+            .values()
+            .filter_map(|slot| slot.current.cron_cell())
+            .collect()
     }
 
     /// Start the node's cell runtime around its first generation.
@@ -818,6 +835,8 @@ impl RuntimeManager {
             remote_requests: Arc::new(Mutex::new(RemoteRequestRegistry::default())),
             alarm_requests: Arc::new(Mutex::new(AlarmRequestRegistry::default())),
             max_cell_requests,
+            bucket: bucket.clone(),
+            app_loads: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         };
         manager.watch_generation(&generation);
         crate::container::configure(
@@ -829,41 +848,197 @@ impl RuntimeManager {
         Ok(manager)
     }
 
-    /// Make `generation` current: the flip.
+    /// Make `generation` current for its app (`generation.app_id()`): the flip.
     ///
     /// From the moment this returns, new stateless requests, new cell
     /// activations, ingress asset lookups, service-binding resolution, and
-    /// queue dispatch use the new generation. The previous one stops taking
-    /// new work and drains; it is dropped once every isolate it built has
-    /// been freed. Requests and cells already on it finish there.
+    /// queue dispatch for that app use the new generation. The previous one
+    /// stops taking new work and drains; it is dropped once every isolate it
+    /// built has been freed. Requests and cells already on it finish there.
     pub fn adopt(&self, generation: Generation) -> Arc<Generation> {
+        let app_id = generation.app_id().to_string();
         let next = Arc::new(generation);
         self.watch_generation(&next);
         install_container_specs(&next);
         let previous = {
             let mut generations = self.generations.write().expect("generation lock poisoned");
-            let previous = std::mem::replace(&mut generations.current, next.clone());
-            // Installed in the same instant the new one becomes current. A
-            // call from an isolate of the previous generation must never
-            // find neither, because `generation_by_id` answers "neither"
-            // with the current generation and the call would cross.
-            generations.draining.push(previous.clone());
-            previous
+            if let Some(slot) = generations.apps.get_mut(&app_id) {
+                let previous = std::mem::replace(&mut slot.current, next.clone());
+                slot.draining.push(previous.clone());
+                slot.last_used_mono_ms = asyncrt::mono_ms();
+                Some(previous)
+            } else {
+                generations.apps.insert(
+                    app_id.clone(),
+                    crate::cell_runtime::AppSlot {
+                        current: next.clone(),
+                        draining: Vec::new(),
+                        last_used_mono_ms: asyncrt::mono_ms(),
+                    },
+                );
+                None
+            }
         };
-        tracing::info!(
-            event = "deployment_generation_adopted",
-            generation = next.id,
-            version = %next.version,
-            prefix = %next.prefix,
-            previous_generation = previous.id,
-            previous_version = %previous.version,
-            "application generation adopted"
-        );
-        // After the install, never before: retiring walks every pool of the
-        // previous generation and this must not hold the generation lock,
-        // which every request reads.
-        previous.retire();
+        if let Some(previous) = previous {
+            tracing::info!(
+                event = "deployment_generation_adopted",
+                app = %app_id,
+                generation = next.id,
+                version = %next.version,
+                prefix = %next.prefix,
+                previous_generation = previous.id,
+                previous_version = %previous.version,
+                "application generation adopted"
+            );
+            // After the install, never before: retiring walks every pool of the
+            // previous generation and this must not hold the generation lock,
+            // which every request reads.
+            previous.retire();
+        } else {
+            tracing::info!(
+                event = "deployment_generation_loaded",
+                app = %app_id,
+                generation = next.id,
+                version = %next.version,
+                prefix = %next.prefix,
+                "application generation loaded"
+            );
+        }
+        self.evict_idle_apps();
         next
+    }
+
+    /// Return the current generation for `app_id`, lazily loading it from the
+    /// fleet bucket if it is declared in `deploy/apps.json` and not yet warm.
+    pub async fn get_or_load_app(&self, app_id: &str) -> anyhow::Result<Arc<Generation>> {
+        if let Some(gen) = self.touch_app_generation(app_id) {
+            return Ok(gen);
+        }
+        if app_id.is_empty() {
+            return Ok(self.generation());
+        }
+        let Some(entry) = self.app_entry(app_id) else {
+            anyhow::bail!("unknown app {app_id:?}");
+        };
+        let Some(bucket) = self.bucket.clone() else {
+            anyhow::bail!("app {app_id:?} is not loaded and no fleet bucket is configured");
+        };
+
+        // Single-flight load deduplication per app_id.
+        loop {
+            let notify = {
+                let mut loads = self.app_loads.lock().await;
+                if let Some(gen) = self.touch_app_generation(app_id) {
+                    return Ok(gen);
+                }
+                if let Some(existing) = loads.get(app_id) {
+                    Some(existing.clone())
+                } else {
+                    loads.insert(app_id.to_string(), Arc::new(tokio::sync::Notify::new()));
+                    None
+                }
+            };
+            if let Some(waiter) = notify {
+                waiter.notified().await;
+                if let Some(gen) = self.touch_app_generation(app_id) {
+                    return Ok(gen);
+                }
+                continue;
+            }
+            break;
+        }
+
+        let load_result = async {
+            let graph = crate::generation::DeploymentGraph::load_app(
+                &bucket,
+                app_id,
+                &entry,
+                self.node.to_string(),
+            )
+            .await?;
+            let id = self.next_generation_id();
+            let options = crate::generation::GenerationOptions {
+                node: self.node.to_string(),
+                region: self.region.to_string(),
+            };
+            let built = tokio::task::spawn_blocking(move || {
+                crate::generation::Generation::build(id, graph, options)
+            })
+            .await
+            .context("app generation build panicked")??;
+            Ok::<Arc<Generation>, anyhow::Error>(self.adopt(built))
+        }
+        .await;
+
+        let waiter = {
+            let mut loads = self.app_loads.lock().await;
+            loads.remove(app_id)
+        };
+        if let Some(waiter) = waiter {
+            waiter.notify_waiters();
+        }
+        load_result
+    }
+
+    fn touch_app_generation(&self, app_id: &str) -> Option<Arc<Generation>> {
+        let mut generations = self.generations.write().expect("generation lock poisoned");
+        let slot = generations.apps.get_mut(app_id)?;
+        slot.last_used_mono_ms = asyncrt::mono_ms();
+        Some(slot.current.clone())
+    }
+
+    /// Evict idle apps above `CELLD_MAX_LOADED_APPS`, never evicting the
+    /// default app, apps with draining generations, apps with cron schedules,
+    /// apps with active media sessions, or apps with resident cells.
+    fn evict_idle_apps(&self) {
+        let limit = crate::generation::max_loaded_apps();
+        let active_apps: BTreeSet<String> = {
+            let cells = self.cells.lock().expect("cell registry poisoned");
+            cells
+                .published
+                .keys()
+                .chain(cells.starting.keys())
+                .map(|cell| celld_logic::cell::cell_app(cell).to_string())
+                .collect()
+        };
+        let media_counts = crate::media::app_session_counts();
+        let mut retired = Vec::new();
+        {
+            let mut generations = self.generations.write().expect("generation lock poisoned");
+            if generations.apps.len() <= limit {
+                return;
+            }
+            let default_app = generations.default_app.clone();
+            let mut candidates: Vec<(String, u64)> = generations
+                .apps
+                .iter()
+                .filter(|(app, slot)| {
+                    *app != &default_app
+                        && slot.draining.is_empty()
+                        && slot.current.cron_cell().is_none()
+                        && !active_apps.contains(*app)
+                        && media_counts.get(*app).copied().unwrap_or(0) == 0
+                })
+                .map(|(app, slot)| (app.clone(), slot.last_used_mono_ms))
+                .collect();
+            candidates.sort_by_key(|(_, ts)| *ts);
+            let excess = generations.apps.len().saturating_sub(limit);
+            for (app, _) in candidates.into_iter().take(excess) {
+                if let Some(slot) = generations.apps.remove(&app) {
+                    retired.push((app, slot.current));
+                }
+            }
+        }
+        for (app, gen) in retired {
+            gen.retire();
+            tracing::info!(
+                event = "app_generation_evicted_lru",
+                app = %app,
+                generation = gen.id,
+                version = %gen.version,
+                "evicted idle app generation from registry"
+            );
+        }
     }
 
     /// Spawn the maintenance loop for one generation's cell pools.
@@ -896,14 +1071,22 @@ impl RuntimeManager {
                     continue;
                 }
                 let mut generations = generations.write().expect("generation lock poisoned");
-                if let Some(index) = generations
-                    .draining
-                    .iter()
-                    .position(|candidate| Arc::ptr_eq(candidate, &generation))
-                {
-                    generations.draining.remove(index);
+                let mut removed = false;
+                for slot in generations.apps.values_mut() {
+                    if let Some(index) = slot
+                        .draining
+                        .iter()
+                        .position(|candidate| Arc::ptr_eq(candidate, &generation))
+                    {
+                        slot.draining.remove(index);
+                        removed = true;
+                        break;
+                    }
+                }
+                if removed {
                     tracing::info!(
                         event = "deployment_generation_freed",
+                        app = %generation.app_id,
                         generation = generation.id,
                         version = %generation.version,
                         "application generation freed"
@@ -939,6 +1122,19 @@ impl RuntimeManager {
         cancellation: Arc<RequestCancellationLifetime>,
     ) -> impl std::future::Future<Output = anyhow::Result<HttpResponse>> + Send + 'static {
         let generation = self.generation();
+        Self::fetch_generation_pool(generation, url, method, body, headers, cancellation)
+    }
+
+    /// Dispatch a cancellable top-level Worker request to a specific app's
+    /// generation stateless pool.
+    pub fn fetch_generation_pool(
+        generation: Arc<Generation>,
+        url: String,
+        method: String,
+        body: js::RequestBody,
+        headers: Vec<(String, String)>,
+        cancellation: Arc<RequestCancellationLifetime>,
+    ) -> impl std::future::Future<Output = anyhow::Result<HttpResponse>> + Send + 'static {
         let fetching = generation
             .stateless
             .fetch(url, method, body, headers, Some(cancellation));
@@ -1260,7 +1456,20 @@ impl RuntimeManager {
             .split_once(':')
             .map(|(class, _)| class)
             .ok_or_else(|| anyhow!("cell scope has no class: {cell}"))?;
-        let generation = self.generation();
+        let app_id = celld_logic::cell::cell_app(&cell);
+        let generation = if !app_id.is_empty() {
+            self.get_or_load_app(app_id).await?
+        } else if crate::deploy::is_shared_reserved_class(class) {
+            let generations = self.generations.read().expect("generation lock poisoned");
+            generations
+                .apps
+                .values()
+                .find(|slot| slot.current.cell_config(class).is_some())
+                .map(|slot| slot.current.clone())
+                .unwrap_or_else(|| self.generation())
+        } else {
+            self.generation()
+        };
         let config = generation
             .cell_config(class)
             .ok_or_else(|| anyhow!("no Worker exports Durable Object class {class}"))?;

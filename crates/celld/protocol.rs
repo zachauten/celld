@@ -527,3 +527,171 @@ pub fn deployment_version(
     }
     format!("{:x}", hasher.finalize())[..16].to_string()
 }
+
+/// Bucket key for the multi-application manifest and route registry.
+pub const APPS_MANIFEST_KEY: &str = "deploy/apps.json";
+
+/// How an application's D1/KV/Queue bindings are scoped in multi-app mode.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceScope {
+    #[default]
+    AppScoped,
+    FleetShared,
+}
+
+/// Per-application deployment entry inside [`AppsManifest`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppEntry {
+    pub script_name: String,
+    pub pointer_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_media_sessions: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_drain_max_age_s: Option<u64>,
+    #[serde(default)]
+    pub resource_scope: ResourceScope,
+}
+
+/// HTTP host/path routing rule targeting an app in [`AppsManifest`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HttpRouteRule {
+    pub host: String,
+    pub app: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+}
+
+/// SIP domain/user-prefix routing rule targeting an app in [`AppsManifest`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SipRouteRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_prefix: Option<String>,
+    pub app: String,
+}
+
+fn default_apps_schema_version() -> u32 {
+    1
+}
+
+/// `deploy/apps.json` — multi-application registry and HTTP/SIP routing tables.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppsManifest {
+    #[serde(default = "default_apps_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub apps: BTreeMap<String, AppEntry>,
+    #[serde(default)]
+    pub http_routes: Vec<HttpRouteRule>,
+    #[serde(default)]
+    pub sip_routes: Vec<SipRouteRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_http_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_sip_app: Option<String>,
+}
+
+impl Default for AppsManifest {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            apps: BTreeMap::new(),
+            http_routes: Vec::new(),
+            sip_routes: Vec::new(),
+            default_http_app: None,
+            default_sip_app: None,
+        }
+    }
+}
+
+pub fn valid_route_host_pattern(pattern: &str) -> bool {
+    let p = pattern.trim();
+    if p.is_empty() || p.len() > 253 || p.contains(char::is_whitespace) || p.contains('/') {
+        return false;
+    }
+    let body = p.strip_prefix("*.").unwrap_or(p);
+    !body.is_empty()
+        && !body.contains('*')
+        && !body.starts_with('.')
+        && !body.ends_with('.')
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+}
+
+pub fn validate_apps_manifest(manifest: &AppsManifest) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        manifest.schema_version == 1,
+        "unsupported apps manifest schema_version {}",
+        manifest.schema_version
+    );
+    for (app_id, entry) in &manifest.apps {
+        anyhow::ensure!(
+            celld_logic::cell::valid_app_name(app_id),
+            "invalid app name {app_id:?} in apps manifest"
+        );
+        anyhow::ensure!(
+            !entry.script_name.is_empty() && !entry.pointer_key.is_empty(),
+            "app {app_id:?} must specify non-empty script_name and pointer_key"
+        );
+        if let Some(limit) = entry.max_media_sessions {
+            anyhow::ensure!(
+                limit > 0,
+                "app {app_id:?} max_media_sessions must be positive"
+            );
+        }
+    }
+    for rule in &manifest.http_routes {
+        anyhow::ensure!(
+            valid_route_host_pattern(&rule.host),
+            "invalid HTTP route host pattern {:?}",
+            rule.host
+        );
+        anyhow::ensure!(
+            manifest.apps.contains_key(&rule.app),
+            "HTTP route {:?} references unknown app {:?}",
+            rule.host,
+            rule.app
+        );
+        if let Some(prefix) = &rule.path_prefix {
+            anyhow::ensure!(
+                prefix.starts_with('/'),
+                "HTTP route path_prefix {:?} must start with '/'",
+                prefix
+            );
+        }
+    }
+    for rule in &manifest.sip_routes {
+        anyhow::ensure!(
+            rule.domain.is_some() || rule.user_prefix.is_some(),
+            "SIP route for app {:?} must specify domain or user_prefix",
+            rule.app
+        );
+        if let Some(domain) = &rule.domain {
+            anyhow::ensure!(
+                valid_route_host_pattern(domain),
+                "invalid SIP route domain pattern {domain:?}"
+            );
+        }
+        anyhow::ensure!(
+            manifest.apps.contains_key(&rule.app),
+            "SIP route references unknown app {:?}",
+            rule.app
+        );
+    }
+    if let Some(default_http) = &manifest.default_http_app {
+        anyhow::ensure!(
+            manifest.apps.contains_key(default_http),
+            "default_http_app {default_http:?} is not registered in apps"
+        );
+    }
+    if let Some(default_sip) = &manifest.default_sip_app {
+        anyhow::ensure!(
+            manifest.apps.contains_key(default_sip),
+            "default_sip_app {default_sip:?} is not registered in apps"
+        );
+    }
+    Ok(())
+}

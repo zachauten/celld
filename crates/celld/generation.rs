@@ -105,6 +105,80 @@ pub fn max_age() -> std::time::Duration {
     std::time::Duration::from_secs(seconds)
 }
 
+/// How long a resident cell holding active `celld:media` or raw UDP sockets may
+/// stay on a superseded generation before its swap is forced. Zero (the default)
+/// means wait for the media/UDP sessions to close (BYE / idle timeout).
+/// `CELLD_MEDIA_DRAIN_MAX_AGE_S`, default 0.
+pub fn media_drain_max_age_ms(override_secs: Option<u64>) -> Option<u64> {
+    let seconds = override_secs.unwrap_or_else(|| {
+        crate::env_vars::with_default("CELLD_MEDIA_DRAIN_MAX_AGE_S", 0u64)
+            .expect("validated CELLD_MEDIA_DRAIN_MAX_AGE_S")
+    });
+    (seconds > 0).then_some(seconds.saturating_mul(1_000))
+}
+
+/// Maximum number of loaded apps kept warm in the node's `AppRegistry` before
+/// idle LRU eviction kicks in. `CELLD_MAX_LOADED_APPS`, default 64.
+pub fn max_loaded_apps() -> usize {
+    crate::env_vars::positive_or("CELLD_MAX_LOADED_APPS", 64usize)
+        .expect("validated CELLD_MAX_LOADED_APPS")
+}
+
+/// HTTP host/path route matcher derived from `AppsManifest`.
+#[derive(Clone, Debug, Default)]
+pub struct HttpRouteTable {
+    pub rules: Vec<crate::protocol::HttpRouteRule>,
+    pub default_app: Option<String>,
+}
+
+impl HttpRouteTable {
+    pub fn from_manifest(manifest: &crate::protocol::AppsManifest) -> Self {
+        Self {
+            rules: manifest.http_routes.clone(),
+            default_app: manifest.default_http_app.clone(),
+        }
+    }
+
+    /// Resolve a canonical lowercase hostname (without port) and request path
+    /// to an app ID. Exact host matches beat wildcard `*.domain` matches;
+    /// longer `path_prefix` beats shorter within the same host specificity.
+    pub fn resolve(&self, host: &str, path: &str) -> Option<&str> {
+        let host = host.trim().to_ascii_lowercase();
+        let host = host.split(':').next().unwrap_or(&host);
+        let mut best: Option<(u8, usize, &str)> = None;
+        for rule in &self.rules {
+            let pattern = rule.host.to_ascii_lowercase();
+            let specificity = if pattern == host {
+                2u8
+            } else if let Some(suffix) = pattern.strip_prefix("*.") {
+                if host.ends_with(&format!(".{suffix}")) && host.len() > suffix.len() + 1 {
+                    1u8
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
+            let prefix_len = match rule.path_prefix.as_deref() {
+                Some(prefix) if !prefix.is_empty() => {
+                    if path.starts_with(prefix) {
+                        prefix.len()
+                    } else {
+                        continue;
+                    }
+                }
+                _ => 0,
+            };
+            let candidate = (specificity, prefix_len, rule.app.as_str());
+            if best.is_none_or(|b| (candidate.0, candidate.1) > (b.0, b.1)) {
+                best = Some(candidate);
+            }
+        }
+        best.map(|(_, _, app)| app)
+            .or(self.default_app.as_deref())
+    }
+}
+
 /// The scripts one deployment reaches: the primary script plus every
 /// service-binding target and queue consumer it declares, transitively.
 ///
@@ -136,6 +210,27 @@ impl DeploymentGraph {
     /// bodies in one process.
     pub async fn load(bucket: &Bucket, node: String) -> anyhow::Result<Self> {
         let primary = fleet::load_current_worker(bucket, node.clone()).await?;
+        Self::load_from_primary(bucket, primary, node, None).await
+    }
+
+    /// Load a named multi-app deployment and its transitive dependencies,
+    /// applying per-app DO class qualification and optional resource scoping.
+    pub async fn load_app(
+        bucket: &Bucket,
+        app_id: &str,
+        entry: &crate::protocol::AppEntry,
+        node: String,
+    ) -> anyhow::Result<Self> {
+        let primary = fleet::load_app_worker(bucket, app_id, entry, node.clone()).await?;
+        Self::load_from_primary(bucket, primary, node, Some((app_id, entry.resource_scope))).await
+    }
+
+    async fn load_from_primary(
+        bucket: &Bucket,
+        primary: LoadedDeployment,
+        node: String,
+        app_scoping: Option<(&str, crate::protocol::ResourceScope)>,
+    ) -> anyhow::Result<Self> {
         let primary_script = primary.script_name.clone();
         let mut loaded_scripts = BTreeMap::from([(primary_script.clone(), primary.prefix.clone())]);
         let mut loaded_consumers =
@@ -144,7 +239,7 @@ impl DeploymentGraph {
         let mut dependencies = dependencies_of(&primary);
         let mut cohosted = Vec::new();
         while let Some(dependency) = dependencies.pop_front() {
-            let loaded = match dependency {
+            let mut loaded = match dependency {
                 Dependency::Service(target) => {
                     if target == primary_script || loaded_scripts.contains_key(&target) {
                         continue;
@@ -167,8 +262,15 @@ impl DeploymentGraph {
                     let declared_by = loaded_consumers
                         .iter()
                         .find_map(|(script, queues)| queues.contains(&queue).then_some(script));
+                    let raw_queue = app_scoping
+                        .and_then(|(app_id, scope)| {
+                            (scope == crate::protocol::ResourceScope::AppScoped)
+                                .then(|| queue.strip_prefix(&format!("{app_id}.")))
+                                .flatten()
+                        })
+                        .unwrap_or(&queue);
                     let Some(consumer) =
-                        fleet::load_queue_consumer_attachment(bucket, &queue).await?
+                        fleet::load_queue_consumer_attachment(bucket, raw_queue).await?
                     else {
                         if let Some(script) = declared_by {
                             anyhow::bail!(
@@ -200,11 +302,14 @@ impl DeploymentGraph {
                         );
                         continue;
                     }
-                    fleet::load_queue_consumer_worker(bucket, &queue, &consumer, node.clone())
+                    fleet::load_queue_consumer_worker(bucket, raw_queue, &consumer, node.clone())
                         .await
                         .with_context(|| format!("load consumer for queue {queue:?}"))?
                 }
             };
+            if let Some((app_id, scope)) = app_scoping {
+                fleet::apply_app_scoping(&mut loaded, app_id, scope);
+            }
             let target = loaded.script_name.clone();
             anyhow::ensure!(
                 loaded_scripts
@@ -280,6 +385,7 @@ pub struct GenerationOptions {
 /// `RuntimeManager`, which hands out this struct only as a snapshot.
 pub struct Generation {
     pub(crate) id: GenerationId,
+    pub(crate) app_id: String,
     pub(crate) version: String,
     pub(crate) prefix: String,
     pub(crate) script_name: String,
@@ -303,6 +409,10 @@ pub struct Generation {
 impl Generation {
     pub fn id(&self) -> GenerationId {
         self.id
+    }
+
+    pub fn app_id(&self) -> &str {
+        &self.app_id
     }
 
     pub fn version(&self) -> &str {
@@ -343,9 +453,10 @@ impl Generation {
     /// registered class rather than plumbed separately, so it cannot
     /// disagree with what `start_cell` will accept.
     pub fn cron_cell(&self) -> Option<String> {
+        let class = crate::deploy::cron_class(&self.app_id);
         self.cell_configs
-            .get(celld_logic::cron::RESERVED_CLASS)
-            .map(|config| celld_logic::cron::reserved_cell(&config.script_name))
+            .get(&class)
+            .map(|config| format!("{class}:{}", config.script_name))
     }
 
     pub(crate) fn cell_config(&self, class: &str) -> Option<Arc<WorkerConfig>> {
@@ -366,8 +477,7 @@ impl Generation {
         self.cell_configs
             .keys()
             .filter(|class| {
-                crate::deploy::is_reserved_class(class)
-                    || class.as_str() == celld_logic::cron::RESERVED_CLASS
+                crate::deploy::is_reserved_class(class) || crate::deploy::is_cron_class(class)
             })
             .cloned()
             .collect()
@@ -505,6 +615,7 @@ impl Generation {
 
         let node: Arc<str> = Arc::from(node);
         let region: Arc<str> = Arc::from(region);
+        let app_id = primary.app_id.clone();
         let primary_script = primary.script_name.clone();
         let version = primary.version.clone();
         let prefix = primary.prefix.clone();
@@ -586,7 +697,8 @@ impl Generation {
                     .with_crons(if is_primary { crons } else { Vec::new() })
                     .with_inbound_listeners(inbound_listeners)
                     .with_containers(containers)
-                    .with_generation(id),
+                    .with_generation(id)
+                    .with_app_id(app_id.clone()),
             );
             let pool = crate::runtime::StatelessRuntime::start(
                 config.clone(),
@@ -610,7 +722,7 @@ impl Generation {
             // Cron is runtime-supplied, not a manifest class. Its alarm calls
             // the primary script's scheduled handler with that script's bindings.
             if !config.crons.is_empty() {
-                cell_configs.insert(celld_logic::cron::RESERVED_CLASS.to_string(), config);
+                cell_configs.insert(crate::deploy::cron_class(&app_id), config);
             }
         }
         let stateless = service_pools[&primary_script].clone();
@@ -625,6 +737,7 @@ impl Generation {
             .collect();
         Ok(Generation {
             id,
+            app_id,
             version,
             prefix,
             script_name: primary_script,
@@ -659,5 +772,57 @@ fn register_cell_class(
         }
         Entry::Occupied(slot) if crate::deploy::is_shared_reserved_class(slot.key()) => Ok(()),
         Entry::Occupied(slot) => Err(duplicate(slot.key())),
+    }
+}
+
+#[cfg(test)]
+mod multi_app_route_tests {
+    use super::*;
+    use crate::protocol::{AppsManifest, HttpRouteRule};
+
+    #[test]
+    fn http_route_table_specificity_and_fallback() {
+        let manifest = AppsManifest {
+            http_routes: vec![
+                HttpRouteRule {
+                    host: "*.voice.example.com".to_string(),
+                    path_prefix: None,
+                    app: "wildcard".to_string(),
+                },
+                HttpRouteRule {
+                    host: "app-a.voice.example.com".to_string(),
+                    path_prefix: None,
+                    app: "app-a".to_string(),
+                },
+                HttpRouteRule {
+                    host: "app-a.voice.example.com".to_string(),
+                    path_prefix: Some("/admin".to_string()),
+                    app: "app-a-admin".to_string(),
+                },
+            ],
+            default_http_app: Some("fallback".to_string()),
+            ..Default::default()
+        };
+        let table = HttpRouteTable::from_manifest(&manifest);
+
+        assert_eq!(
+            table.resolve("app-a.voice.example.com:8443", "/call"),
+            Some("app-a")
+        );
+        assert_eq!(
+            table.resolve("app-a.voice.example.com", "/admin/status"),
+            Some("app-a-admin")
+        );
+        assert_eq!(
+            table.resolve("tenant2.voice.example.com", "/"),
+            Some("wildcard")
+        );
+        assert_eq!(table.resolve("other.example.com", "/"), Some("fallback"));
+
+        let no_default = HttpRouteTable {
+            rules: manifest.http_routes,
+            default_app: None,
+        };
+        assert_eq!(no_default.resolve("other.example.com", "/"), None);
     }
 }

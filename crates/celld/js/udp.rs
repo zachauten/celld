@@ -195,6 +195,11 @@ fn registry() -> &'static Mutex<HashMap<u64, UdpEndpoint>> {
     SOCKETS.get_or_init(Default::default)
 }
 
+fn cell_owners() -> &'static Mutex<HashMap<u64, String>> {
+    static OWNERS: OnceLock<Mutex<HashMap<u64, String>>> = OnceLock::new();
+    OWNERS.get_or_init(Default::default)
+}
+
 pub(crate) fn next_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -211,11 +216,17 @@ pub(crate) fn register_inbound_flow(flow: Arc<InboundUdpFlow>) -> u64 {
 }
 
 /// Drop one UDP socket's registry entry. For an inbound flow, this also marks
-/// the flow closed and unregisters it from the listener's flow table.
+/// the flow closed and unregisters it from the listener's flow table. If the
+/// socket was pinned to a Durable Object cell, notifies the actor.
 pub(crate) fn free(id: u64) {
     let removed = registry().lock().unwrap().remove(&id);
     if let Some(UdpEndpoint::Inbound(flow)) = removed {
         flow.close();
+    }
+    if let Some(cell) = cell_owners().lock().unwrap().remove(&id) {
+        if let Some(pin_tx) = crate::host_channels::media_pin_tx() {
+            let _ = pin_tx.send(crate::host_channels::MediaPinReq::UdpClose { cell, socket: id });
+        }
     }
 }
 
@@ -251,8 +262,13 @@ pub(super) fn op_udp_connect(
         Err(error) => return loader_throw(scope, &format!("connect(): {error}")),
     };
     let id = next_id();
-    current_context().udp_sockets.lock().unwrap().push(id);
-    let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Udp);
+    let context = event_context(scope);
+    let cell_scope = current_cell_event(&context)
+        .map(|frame| frame.root.map(|r| r.cell).unwrap_or(frame.storage));
+    if cell_scope.is_none() || crate::host_channels::media_pin_tx().is_none() {
+        current_context().udp_sockets.lock().unwrap().push(id);
+    }
+    let gate = egress_gate_request(&context, celld_logic::Channel::Udp);
     let async_id = asyncrt::enqueue(async move {
         await_egress_gate(gate).await?;
         let mut resolved = tokio::net::lookup_host((request.hostname.as_str(), request.port))
@@ -288,6 +304,38 @@ pub(super) fn op_udp_connect(
             .lock()
             .unwrap()
             .insert(id, UdpEndpoint::Outbound(Arc::new(socket)));
+        if let Some(cell) = cell_scope {
+            if let Some(pin_tx) = crate::host_channels::media_pin_tx() {
+                let (reply, rx) = tokio::sync::oneshot::channel();
+                if pin_tx
+                    .send(crate::host_channels::MediaPinReq::UdpOpen {
+                        cell: cell.clone(),
+                        socket: id,
+                        reply,
+                    })
+                    .is_err()
+                {
+                    free(id);
+                    return Err("actor stopped while opening UDP socket".to_string());
+                }
+                match rx.await {
+                    Ok(true) => {
+                        cell_owners().lock().unwrap().insert(id, cell);
+                    }
+                    Ok(false) => {
+                        free(id);
+                        return Err(
+                            "UDP socket refused: the cell is leaving this node, or its UDP/pin budget is spent"
+                                .to_string(),
+                        );
+                    }
+                    Err(_) => {
+                        free(id);
+                        return Err("actor stopped while pinning UDP socket".to_string());
+                    }
+                }
+            }
+        }
         Ok::<String, String>(
             serde_json::json!({
                 "id": id,

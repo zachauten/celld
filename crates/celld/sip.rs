@@ -742,6 +742,90 @@ fn spawn_tcp_connection(
     conn_id
 }
 
+/// Metadata extracted from an incoming SIP request for multi-app routing.
+#[derive(Clone, Debug)]
+pub struct SipRouteQuery {
+    pub method: String,
+    pub uri: String,
+    pub call_id: Option<String>,
+    pub to_header: Option<String>,
+    pub route_header: Option<String>,
+}
+
+/// Resolved SIP target runtime for a request.
+pub struct ResolvedSipRuntime {
+    pub app_id: String,
+    pub multi_app: bool,
+    pub runtime: crate::runtime::StatelessRuntime,
+}
+
+/// Asynchronous resolver mapping a SIP request to the target app's stateless runtime.
+pub type SipRuntimeResolver = Arc<
+    dyn Fn(
+            SipRouteQuery,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<ResolvedSipRuntime>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Shared multi-app SIP route table and dialog-affinity tracker backed by
+/// `celld_logic::sip::SipDialogRouter`.
+pub struct MultiAppSipRouter {
+    inner: std::sync::Mutex<celld_logic::sip::SipDialogRouter>,
+}
+
+impl Default for MultiAppSipRouter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MultiAppSipRouter {
+    pub fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(celld_logic::sip::SipDialogRouter::new(
+                celld_logic::sip::SipRouteTable::default(),
+                16_384,
+                3_600_000,
+            )),
+        }
+    }
+
+    pub fn update_from_manifest(&self, manifest: &crate::protocol::AppsManifest) {
+        let rules = manifest
+            .sip_routes
+            .iter()
+            .map(|r| celld_logic::sip::SipRouteRule {
+                domain: r.domain.clone(),
+                user_prefix: r.user_prefix.clone(),
+                app: r.app.clone(),
+            })
+            .collect();
+        let table = celld_logic::sip::SipRouteTable {
+            rules,
+            default_app: manifest.default_sip_app.clone(),
+        };
+        self.inner.lock().unwrap().set_table(table);
+    }
+
+    pub fn resolve(&self, query: &SipRouteQuery) -> Option<String> {
+        let now_ms = crate::asyncrt::mono_ms();
+        self.inner.lock().unwrap().resolve_request(
+            &query.method,
+            &query.uri,
+            query.call_id.as_deref(),
+            query.to_header.as_deref(),
+            query.route_header.as_deref(),
+            now_ms,
+        )
+    }
+
+    pub fn on_bye_ok(&self, call_id: &str) {
+        self.inner.lock().unwrap().on_dialog_terminated(call_id);
+    }
+}
+
 pub async fn start_sip_server(
     udp: Arc<UdpSocket>,
     tcp: TcpListener,
@@ -756,6 +840,24 @@ pub async fn start_sip_server_multi(
     tcp: TcpListener,
     tcp_listen: SocketAddr,
     runtime_provider: Arc<dyn Fn() -> Option<crate::runtime::StatelessRuntime> + Send + Sync>,
+) -> Result<()> {
+    let resolver: SipRuntimeResolver = Arc::new(move |_query| {
+        let resolved = runtime_provider().map(|runtime| ResolvedSipRuntime {
+            app_id: String::new(),
+            multi_app: false,
+            runtime,
+        });
+        Box::pin(async move { resolved })
+    });
+    start_sip_server_routed(udps, tcp, tcp_listen, resolver, None).await
+}
+
+pub async fn start_sip_server_routed(
+    udps: Vec<Arc<UdpSocket>>,
+    tcp: TcpListener,
+    tcp_listen: SocketAddr,
+    runtime_resolver: SipRuntimeResolver,
+    dialog_router: Option<Arc<MultiAppSipRouter>>,
 ) -> Result<()> {
     anyhow::ensure!(!udps.is_empty(), "start_sip_server_multi requires at least one UDP socket");
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
@@ -910,7 +1012,8 @@ pub async fn start_sip_server_multi(
                                 &udp_sock,
                                 cancel_invite_udp.as_ref().unwrap_or(&udp_sock),
                                 &tcp_writers,
-                                &runtime_provider,
+                                &runtime_resolver,
+                                dialog_router.as_ref(),
                             );
                         }
                         Ok(ParsedSipMessage::Response(res)) => {
@@ -1000,7 +1103,8 @@ pub async fn start_sip_server_multi(
                             &fallback_udp,
                             &fallback_udp,
                             &tcp_writers,
-                            &runtime_provider,
+                            &runtime_resolver,
+                            dialog_router.as_ref(),
                         );
                     }
                     Ok(ParsedSipMessage::Response(res)) => {
@@ -1411,14 +1515,27 @@ fn handle_server_request_outcome(
     udp: &Arc<UdpSocket>,
     cancel_invite_udp: &Arc<UdpSocket>,
     writers: &TcpWriterMap,
-    runtime_provider: &Arc<dyn Fn() -> Option<crate::runtime::StatelessRuntime> + Send + Sync>,
+    runtime_resolver: &SipRuntimeResolver,
+    dialog_router: Option<&Arc<MultiAppSipRouter>>,
 ) {
+    let extract_header = |headers: &[(String, String)], names: &[&str]| -> Option<String> {
+        headers.iter().find_map(|(k, v)| {
+            names
+                .iter()
+                .any(|n| k.eq_ignore_ascii_case(n))
+                .then(|| v.clone())
+        })
+    };
+    let make_query = |req: &SipRequestWire| SipRouteQuery {
+        method: req.method.clone(),
+        uri: req.uri.clone(),
+        call_id: extract_header(&req.headers, &["Call-ID", "i"]),
+        to_header: extract_header(&req.headers, &["To", "t"]),
+        route_header: extract_header(&req.headers, &["Route"]),
+    };
     match outcome {
         ServerTxRequestOutcome::New { tx_id, kind } => {
             server_reqs.insert(tx_id, req.clone());
-            let Some(runtime) = runtime_provider() else {
-                return;
-            };
             if kind == celld_logic::sip::ServerTxKind::Invite {
                 // RFC 3261 §17.2.1: emit 100 Trying immediately on INVITE and cache it in the
                 // server transaction so retransmissions in Proceeding replay 100 Trying instead of
@@ -1445,11 +1562,55 @@ fn handle_server_request_outcome(
                 remote_address: source.to_string(),
                 local_address: listen_addr.to_string(),
             };
+            let query = make_query(req);
+            let resolver = runtime_resolver.clone();
+            let dialog_router = dialog_router.cloned();
 
             let cmd_tx_reply = cmd_tx.clone();
             crate::asyncrt::spawn(async move {
-                match runtime.sip(None, req_wire, peer_wire).await {
-                    Ok(Some(resp_wire)) => {
+                let Some(resolved) = resolver(query.clone()).await else {
+                    let resp_404 = build_wire_synthetic_response_wire(
+                        &req_fallback,
+                        404,
+                        "Not Found",
+                        true,
+                        &[],
+                    );
+                    let (reply_tx, _reply_rx) = oneshot::channel();
+                    let _ = cmd_tx_reply.send(SipCommand::Respond {
+                        tx_id,
+                        response: resp_404,
+                        reply: reply_tx,
+                    });
+                    return;
+                };
+                match resolved.runtime.sip(None, req_wire, peer_wire).await {
+                    Ok(Some(mut resp_wire)) => {
+                        if resolved.multi_app
+                            && !resolved.app_id.is_empty()
+                            && req_fallback.method.eq_ignore_ascii_case("INVITE")
+                            && (200..300).contains(&resp_wire.status)
+                        {
+                            for (name, value) in &mut resp_wire.headers {
+                                if name.eq_ignore_ascii_case("Contact")
+                                    || name.eq_ignore_ascii_case("m")
+                                {
+                                    *value = celld_logic::sip::tag_contact_header_with_app(
+                                        value,
+                                        &resolved.app_id,
+                                    );
+                                }
+                            }
+                        }
+                        if req_fallback.method.eq_ignore_ascii_case("BYE")
+                            && (200..300).contains(&resp_wire.status)
+                        {
+                            if let (Some(router), Some(call_id)) =
+                                (dialog_router.as_ref(), query.call_id.as_deref())
+                            {
+                                router.on_bye_ok(call_id);
+                            }
+                        }
                         let (reply_tx, _reply_rx) = oneshot::channel();
                         let _ = cmd_tx_reply.send(SipCommand::Respond {
                             tx_id,
@@ -1496,19 +1657,21 @@ fn handle_server_request_outcome(
                     }
                 }
             }
-            if let Some(runtime) = runtime_provider() {
-                let mut req_wire = req.clone();
-                req_wire.tx_id = 0;
-                let peer_wire = SipPeerWire {
-                    transport: transport.as_str().to_string(),
-                    remote_address: source.to_string(),
-                    local_address: listen_addr.to_string(),
-                };
-                crate::asyncrt::spawn(async move {
-                    let _ = runtime.sip(None, req_wire, peer_wire).await;
-                })
-                .detach();
-            }
+            let mut req_wire = req.clone();
+            req_wire.tx_id = 0;
+            let peer_wire = SipPeerWire {
+                transport: transport.as_str().to_string(),
+                remote_address: source.to_string(),
+                local_address: listen_addr.to_string(),
+            };
+            let query = make_query(req);
+            let resolver = runtime_resolver.clone();
+            crate::asyncrt::spawn(async move {
+                if let Some(resolved) = resolver(query).await {
+                    let _ = resolved.runtime.sip(None, req_wire, peer_wire).await;
+                }
+            })
+            .detach();
         }
         ServerTxRequestOutcome::CancelMatched { invite_tx_id } => {
             let ok_cancel = build_wire_synthetic_response(req, 200, true, &[]);
@@ -2969,6 +3132,128 @@ mod tests {
                 after_ack.is_err(),
                 "expected no 200 OK retransmissions after ACK"
             );
+        });
+    }
+
+    #[test]
+    fn test_sip_multi_app_routing_contact_tagging_and_ip_bye_affinity() {
+        test_runtime().block_on(async {
+            let _sip_guard = TEST_SIP_SERVER_LOCK.lock().await;
+            let src_a = r#"
+                import { SipResponse } from "celld:sip";
+                export default {
+                    async fetch() { return new Response("a"); },
+                    async sip(req) {
+                        if (req.method === "ACK") return;
+                        if (req.method === "INVITE") {
+                            return new SipResponse(200, "OK", {
+                                "Contact": `<sip:echo@${req.peer.localAddress}>`,
+                                "X-App": "app-a",
+                            }, "from-a");
+                        }
+                        if (req.method === "BYE") {
+                            return new SipResponse(200, "OK", { "X-App": "app-a" }, "bye-a");
+                        }
+                        return new SipResponse(405, "Method Not Allowed");
+                    }
+                };
+            "#;
+            let src_b = r#"
+                import { SipResponse } from "celld:sip";
+                export default {
+                    async fetch() { return new Response("b"); },
+                    async sip(req) {
+                        if (req.method === "ACK") return;
+                        return new SipResponse(200, "OK", { "X-App": "app-b" }, "from-b");
+                    }
+                };
+            "#;
+            let rt_a = start_stateless_worker(src_a);
+            let rt_b = start_stateless_worker(src_b);
+
+            let router = Arc::new(MultiAppSipRouter::new());
+            let manifest = crate::protocol::AppsManifest {
+                sip_routes: vec![
+                    crate::protocol::SipRouteRule {
+                        domain: Some("a.sip.local".to_string()),
+                        user_prefix: None,
+                        app: "app-a".to_string(),
+                    },
+                    crate::protocol::SipRouteRule {
+                        domain: Some("b.sip.local".to_string()),
+                        user_prefix: None,
+                        app: "app-b".to_string(),
+                    },
+                ],
+                ..Default::default()
+            };
+            router.update_from_manifest(&manifest);
+
+            let router_clone = router.clone();
+            let resolver: SipRuntimeResolver = Arc::new(move |query| {
+                let router = router_clone.clone();
+                let rt_a = rt_a.clone();
+                let rt_b = rt_b.clone();
+                Box::pin(async move {
+                    let app_id = router.resolve(&query)?;
+                    let runtime = match app_id.as_str() {
+                        "app-a" => rt_a,
+                        "app-b" => rt_b,
+                        _ => return None,
+                    };
+                    Some(ResolvedSipRuntime {
+                        app_id,
+                        multi_app: true,
+                        runtime,
+                    })
+                })
+            });
+
+            let udp = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let listen_addr = udp.local_addr().unwrap();
+            let tcp = tokio::net::TcpListener::bind(listen_addr).await.unwrap();
+            start_sip_server_routed(vec![udp], tcp, listen_addr, resolver, Some(router.clone()))
+                .await
+                .unwrap();
+
+            let uac = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let uac_addr = uac.local_addr().unwrap();
+
+            // 1. INVITE to a.sip.local -> routed to app-a, Contact tagged with ;celld-app=app-a
+            let invite_a = format!(
+                "INVITE sip:echo@a.sip.local SIP/2.0\r\nVia: SIP/2.0/UDP {uac_addr};branch=z9hG4bK-ma-1;rport\r\nFrom: <sip:uac@test>;tag=ma1\r\nTo: <sip:echo@a.sip.local>\r\nCall-ID: call-ma-a1\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n"
+            );
+            uac.send_to(invite_a.as_bytes(), listen_addr).await.unwrap();
+            let ok_a = recv_udp_final_sip_response(&uac, std::time::Duration::from_secs(3)).await;
+            assert!(ok_a.starts_with("SIP/2.0 200"), "expected 200 OK, got: {ok_a}");
+            assert!(ok_a.contains("X-App: app-a"), "expected X-App: app-a, got: {ok_a}");
+            assert!(
+                ok_a.contains(";celld-app=app-a"),
+                "expected Contact header tagged with ;celld-app=app-a, got: {ok_a}"
+            );
+
+            // 2. ACK stops 200 OK retransmission
+            let ack_a = format!(
+                "ACK sip:echo@{listen_addr};celld-app=app-a SIP/2.0\r\nVia: SIP/2.0/UDP {uac_addr};branch=z9hG4bK-ma-ack1;rport\r\nFrom: <sip:uac@test>;tag=ma1\r\nTo: <sip:echo@a.sip.local>;tag=uas1\r\nCall-ID: call-ma-a1\r\nCSeq: 1 ACK\r\nContent-Length: 0\r\n\r\n"
+            );
+            uac.send_to(ack_a.as_bytes(), listen_addr).await.unwrap();
+
+            // 3. In-dialog BYE with IP-only URI (no ;celld-app=) still routes to app-a via Call-ID affinity
+            let bye_a = format!(
+                "BYE sip:echo@{listen_addr} SIP/2.0\r\nVia: SIP/2.0/UDP {uac_addr};branch=z9hG4bK-ma-bye1;rport\r\nFrom: <sip:uac@test>;tag=ma1\r\nTo: <sip:echo@127.0.0.1>;tag=uas1\r\nCall-ID: call-ma-a1\r\nCSeq: 2 BYE\r\nContent-Length: 0\r\n\r\n"
+            );
+            uac.send_to(bye_a.as_bytes(), listen_addr).await.unwrap();
+            let bye_ok = recv_udp_final_sip_response(&uac, std::time::Duration::from_secs(3)).await;
+            assert!(bye_ok.starts_with("SIP/2.0 200"), "expected 200 OK for BYE, got: {bye_ok}");
+            assert!(bye_ok.contains("X-App: app-a"), "expected BYE routed to app-a, got: {bye_ok}");
+
+            // 4. Unmatched domain -> 404 Not Found
+            let invite_unknown = format!(
+                "INVITE sip:echo@unknown.sip.local SIP/2.0\r\nVia: SIP/2.0/UDP {uac_addr};branch=z9hG4bK-ma-404;rport\r\nFrom: <sip:uac@test>;tag=ma2\r\nTo: <sip:echo@unknown.sip.local>\r\nCall-ID: call-ma-404\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n"
+            );
+            uac.send_to(invite_unknown.as_bytes(), listen_addr).await.unwrap();
+            let resp_404 = recv_udp_final_sip_response(&uac, std::time::Duration::from_secs(3)).await;
+            assert!(resp_404.starts_with("SIP/2.0 404"), "expected 404 Not Found, got: {resp_404}");
         });
     }
 }

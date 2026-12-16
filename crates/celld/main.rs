@@ -786,36 +786,41 @@ async fn arm_cron_schedule(app: AppHandle, cell: String) -> anyhow::Result<()> {
 /// cron trigger fire once too. Boot and adoption both come through here, so
 /// a schedule change arrives with the deployment that carries it.
 fn spawn_cron_arm(app: AppHandle) {
-    let Some(cell) = app.runtime.as_ref().and_then(|runtime| runtime.cron_cell()) else {
-        return;
-    };
-    tokio::spawn(async move {
-        // Routing needs node authority, exactly as the wake scan does.
-        let deadline = Instant::now() + std::time::Duration::from_secs(30);
-        while !app.healthy().await {
-            if Instant::now() >= deadline {
-                tracing::warn!(cell, "cron schedule not armed: no node authority");
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        // A failed arm leaves the schedule silent until the next adoption,
-        // so retry rather than log once. The backoff is bounded because a
-        // fleet that cannot route for a minute has a larger problem.
-        for attempt in 0..5 {
-            match arm_cron_schedule(app.clone(), cell.clone()).await {
-                Ok(()) => return,
-                Err(error) if attempt == 4 => {
-                    tracing::error!(cell, %error, "cron schedule not armed");
+    let cells = app
+        .runtime
+        .as_ref()
+        .map(|runtime| runtime.all_cron_cells())
+        .unwrap_or_default();
+    for cell in cells {
+        let app = app.clone();
+        tokio::spawn(async move {
+            // Routing needs node authority, exactly as the wake scan does.
+            let deadline = Instant::now() + std::time::Duration::from_secs(30);
+            while !app.healthy().await {
+                if Instant::now() >= deadline {
+                    tracing::warn!(cell, "cron schedule not armed: no node authority");
+                    return;
                 }
-                Err(error) => {
-                    tracing::warn!(cell, %error, attempt, "cron arm failed, retrying");
-                    tokio::time::sleep(std::time::Duration::from_millis(500 << attempt.min(5)))
-                        .await;
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            // A failed arm leaves the schedule silent until the next adoption,
+            // so retry rather than log once. The backoff is bounded because a
+            // fleet that cannot route for a minute has a larger problem.
+            for attempt in 0..5 {
+                match arm_cron_schedule(app.clone(), cell.clone()).await {
+                    Ok(()) => return,
+                    Err(error) if attempt == 4 => {
+                        tracing::error!(cell, %error, "cron schedule not armed");
+                    }
+                    Err(error) => {
+                        tracing::warn!(cell, %error, attempt, "cron arm failed, retrying");
+                        tokio::time::sleep(std::time::Duration::from_millis(500 << attempt.min(5)))
+                            .await;
+                    }
                 }
             }
-        }
-    });
+        });
+    }
 }
 
 /// Adopt the deployment `pointer` names.
@@ -871,8 +876,10 @@ async fn adopt_deployment(
     // safe points. The reserved cells move at once, ahead of the cron arm
     // below, which must reach a cron cell already running the new schedule.
     let _ = app.tx.send(Message::GenerationChanged {
+        app: adopted.app_id().to_string(),
         generation: adopted.id(),
         max_age_ms: celld::generation::max_age().as_millis() as u64,
+        media_max_age_ms: runtime.media_drain_max_age_ms(adopted.app_id()),
         eager_classes: adopted.reserved_classes(),
     });
     spawn_cron_arm(app.clone());
@@ -880,6 +887,127 @@ async fn adopt_deployment(
         generation: adopted.id(),
         version: adopted.version().to_string(),
         prefix: adopted.prefix().to_string(),
+    }
+}
+
+async fn adopt_apps_manifest(
+    app: &AppHandle,
+    bucket: &Bucket,
+    node: &str,
+    region: &str,
+    manifest: celld::protocol::AppsManifest,
+    sip_router: &celld::sip::MultiAppSipRouter,
+    force: bool,
+) -> ReloadOutcome {
+    let Some(runtime) = app.runtime.as_ref() else {
+        return ReloadOutcome::Failed {
+            version: String::new(),
+            prefix: String::new(),
+            error: "this node has no Worker runtime".to_string(),
+        };
+    };
+    runtime.set_apps_manifest(manifest.clone());
+    celld::media::apply_app_session_limits(&manifest);
+    sip_router.update_from_manifest(&manifest);
+
+    let loaded_apps: std::collections::HashMap<String, Arc<Generation>> =
+        runtime.all_app_generations().into_iter().collect();
+    let mut last_adopted: Option<ReloadOutcome> = None;
+    let mut last_error: Option<ReloadOutcome> = None;
+
+    for (app_id, current) in loaded_apps {
+        let Some(entry) = manifest.apps.get(&app_id) else {
+            continue;
+        };
+        let pointer = match fleet::read_pointer(bucket, &entry.pointer_key).await {
+            Ok(p) => p,
+            Err(error) => {
+                tracing::warn!(
+                    event = "app_pointer_unreadable",
+                    app = %app_id,
+                    pointer = %entry.pointer_key,
+                    %error
+                );
+                last_error = Some(ReloadOutcome::Failed {
+                    version: String::new(),
+                    prefix: String::new(),
+                    error: format!("read pointer for app {app_id}: {error:#}"),
+                });
+                continue;
+            }
+        };
+        if !force && pointer.version == current.version() && pointer.prefix == current.prefix() {
+            continue;
+        }
+        let graph = match DeploymentGraph::load_app(bucket, &app_id, entry, node.to_string()).await {
+            Ok(graph) => graph,
+            Err(error) => {
+                tracing::error!(
+                    event = "app_adoption_failed",
+                    app = %app_id,
+                    version = %pointer.version,
+                    %error
+                );
+                last_error = Some(ReloadOutcome::Failed {
+                    version: pointer.version,
+                    prefix: pointer.prefix,
+                    error: format!("{error:#}"),
+                });
+                continue;
+            }
+        };
+        let id = runtime.next_generation_id();
+        let options = GenerationOptions {
+            node: node.to_string(),
+            region: region.to_string(),
+        };
+        let built = tokio::task::spawn_blocking(move || Generation::build(id, graph, options)).await;
+        let generation = match built {
+            Ok(Ok(g)) => g,
+            Ok(Err(error)) => {
+                last_error = Some(ReloadOutcome::Failed {
+                    version: pointer.version,
+                    prefix: pointer.prefix,
+                    error: format!("{error:#}"),
+                });
+                continue;
+            }
+            Err(error) => {
+                last_error = Some(ReloadOutcome::Failed {
+                    version: pointer.version,
+                    prefix: pointer.prefix,
+                    error: format!("generation build panicked: {error}"),
+                });
+                continue;
+            }
+        };
+        let adopted = runtime.adopt(generation);
+        let _ = app.tx.send(Message::GenerationChanged {
+            app: adopted.app_id().to_string(),
+            generation: adopted.id(),
+            max_age_ms: celld::generation::max_age().as_millis() as u64,
+            media_max_age_ms: runtime.media_drain_max_age_ms(adopted.app_id()),
+            eager_classes: adopted.reserved_classes(),
+        });
+        last_adopted = Some(ReloadOutcome::Adopted {
+            generation: adopted.id(),
+            version: adopted.version().to_string(),
+            prefix: adopted.prefix().to_string(),
+        });
+    }
+    if last_adopted.is_some() {
+        spawn_cron_arm(app.clone());
+    }
+    if let Some(err) = last_error {
+        return err;
+    }
+    if let Some(adopted) = last_adopted {
+        return adopted;
+    }
+    let current = runtime.generation();
+    ReloadOutcome::Unchanged {
+        generation: current.id(),
+        version: current.version().to_string(),
     }
 }
 
@@ -898,6 +1026,7 @@ fn start_pointer_watcher(
     node: String,
     region: String,
     mut requests: celld::generation::ReloadReceiver,
+    sip_router: Arc<celld::sip::MultiAppSipRouter>,
 ) {
     tokio::spawn(async move {
         let period = celld::generation::poll_interval();
@@ -912,29 +1041,51 @@ fn start_pointer_watcher(
                     None => return,
                 },
             };
-            let outcome = match fleet::read_current_pointer(&bucket).await {
+            let outcome = match fleet::load_apps_manifest(&bucket).await {
+                Ok(Some((manifest, _))) => {
+                    adopt_apps_manifest(
+                        &app,
+                        &bucket,
+                        &node,
+                        &region,
+                        manifest,
+                        &sip_router,
+                        request.force,
+                    )
+                    .await
+                }
+                Ok(None) => match fleet::read_current_pointer(&bucket).await {
+                    Err(error) => {
+                        tracing::warn!(event = "deployment_pointer_unreadable", %error);
+                        ReloadOutcome::Failed {
+                            version: String::new(),
+                            prefix: String::new(),
+                            error: format!("{error:#}"),
+                        }
+                    }
+                    Ok(pointer) => match &failed {
+                        Some(ReloadOutcome::Failed {
+                            version, prefix, ..
+                        }) if !request.force
+                            && version == &pointer.version
+                            && prefix == &pointer.prefix =>
+                        {
+                            failed.clone().expect("matched above")
+                        }
+                        _ => {
+                            adopt_deployment(&app, &bucket, &node, &region, pointer, request.force)
+                                .await
+                        }
+                    },
+                },
                 Err(error) => {
-                    tracing::warn!(event = "deployment_pointer_unreadable", %error);
+                    tracing::warn!(event = "apps_manifest_unreadable", %error);
                     ReloadOutcome::Failed {
                         version: String::new(),
                         prefix: String::new(),
                         error: format!("{error:#}"),
                     }
                 }
-                Ok(pointer) => match &failed {
-                    Some(ReloadOutcome::Failed {
-                        version, prefix, ..
-                    }) if !request.force
-                        && version == &pointer.version
-                        && prefix == &pointer.prefix =>
-                    {
-                        failed.clone().expect("matched above")
-                    }
-                    _ => {
-                        adopt_deployment(&app, &bucket, &node, &region, pointer, request.force)
-                            .await
-                    }
-                },
             };
             match &outcome {
                 ReloadOutcome::Adopted {
@@ -2325,16 +2476,83 @@ mod peer_tunnel;
 mod websocket;
 use websocket::{handle_websocket, outbound_websocket_task, reply_without_upgrade};
 
+fn extract_url_host_and_path(url: &str) -> (&str, &str) {
+    let after_scheme = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url);
+    let (authority, path_and_query) = match after_scheme.find('/') {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, "/"),
+    };
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split_once(']').map(|(h, _)| h).unwrap_or(authority)
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    let path = path_and_query
+        .split('?')
+        .next()
+        .unwrap_or(path_and_query);
+    (host, path)
+}
+
+async fn resolve_http_generation_from_url(
+    runtime: &RuntimeManager,
+    url: &str,
+) -> Result<Arc<Generation>, HttpReply> {
+    if !runtime.is_multi_app() {
+        return Ok(runtime.generation());
+    }
+    let (host, path) = extract_url_host_and_path(url);
+    let Some(app_id) = runtime.resolve_http_route(host, path) else {
+        return Err(response(
+            StatusCode::NOT_FOUND,
+            format!("No application matched host {host}"),
+        ));
+    };
+    runtime.get_or_load_app(&app_id).await.map_err(|error| {
+        response(
+            StatusCode::BAD_GATEWAY,
+            format!("Failed to load application {app_id}: {error:#}"),
+        )
+    })
+}
+
 async fn handle_ingress(
     request: Request<Incoming>,
     app: AppHandle,
     connection: ConnectionWorkerRequests,
 ) -> HttpReply {
+    let resolved_generation = if let Some(runtime) = app.runtime.as_ref() {
+        if runtime.is_multi_app() {
+            let (parts, body) = request.into_parts();
+            let req_url = request_url(&parts, app.trust_forwarded_headers);
+            let generation = match resolve_http_generation_from_url(runtime, &req_url).await {
+                Ok(gen) => gen,
+                Err(reply) => return reply,
+            };
+            let request = Request::from_parts(parts, body);
+            return handle_ingress_with_generation(request, app, connection, Some(generation))
+                .await;
+        }
+        Some(runtime.generation())
+    } else {
+        None
+    };
+    handle_ingress_with_generation(request, app, connection, resolved_generation).await
+}
+
+async fn handle_ingress_with_generation(
+    request: Request<Incoming>,
+    app: AppHandle,
+    connection: ConnectionWorkerRequests,
+    generation: Option<Arc<Generation>>,
+) -> HttpReply {
     if matches!(*request.method(), hyper::Method::GET | hyper::Method::HEAD) {
         // One snapshot for the asset decision and the Worker it may fall
         // into, so a deployment adopted mid-request cannot serve the new
         // generation's index with the old generation's Worker.
-        let generation = app.runtime.as_ref().map(|runtime| runtime.generation());
         if let Some(resolver) = generation.as_deref().and_then(Generation::ingress_assets) {
             let path = request.uri().path();
             if !resolver.should_run_worker_first(path) {
@@ -2371,10 +2589,17 @@ async fn handle_ingress(
         Err(response) => return *response,
     };
     let preserve_representation_length = method.eq_ignore_ascii_case("HEAD");
-    match app
-        .fetch_worker(url, method, body, headers, connection)
-        .await
-    {
+    let worker_result = match generation {
+        Some(gen) => {
+            app.fetch_worker_generation(gen, url, method, body, headers, connection)
+                .await
+        }
+        None => {
+            app.fetch_worker(url, method, body, headers, connection)
+                .await
+        }
+    };
+    match worker_result {
         Ok(worker_response) => {
             reply_without_upgrade(&app, worker_response, preserve_representation_length).await
         }
@@ -3550,6 +3775,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     celld::memory::tune_allocator();
     let mut settings = match action {
         Action::Deploy(arguments) => return fleet::run_deploy(arguments).await,
+        Action::Apps(arguments) => return fleet::run_apps_cli(arguments).await,
+        Action::Routes(arguments) => return fleet::run_routes_cli(arguments).await,
         Action::Dev(arguments) => return celld::dev::run(arguments).await,
         Action::Cell(arguments) => return celld::cell_cli::run(arguments).await,
         Action::D1(arguments) => return celld::d1_cli::run(arguments).await,
@@ -3884,7 +4111,19 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 fleet::wait_for_deployment_pointer(&client).await?;
             }
             let peer_key = peer_auth::load_or_create(&client).await?;
-            let graph = DeploymentGraph::load(&client, node.clone()).await?;
+            let apps_manifest = fleet::load_apps_manifest(&client).await?.map(|(m, _)| m);
+            let graph = if let Some(manifest) = &apps_manifest {
+                let boot_app = manifest
+                    .default_http_app
+                    .as_deref()
+                    .or(manifest.default_sip_app.as_deref())
+                    .or_else(|| manifest.apps.keys().next().map(String::as_str))
+                    .ok_or_else(|| anyhow::anyhow!("deploy/apps.json declares no apps"))?;
+                let entry = &manifest.apps[boot_app];
+                DeploymentGraph::load_app(&client, boot_app, entry, node.clone()).await?
+            } else {
+                DeploymentGraph::load(&client, node.clone()).await?
+            };
             let wake = Arc::new(celld::wake::WakeFlusher::new());
             celld::js::set_arm_gate(ArmGate {
                 bucket: client.clone(),
@@ -3928,6 +4167,10 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     bucket: Some(client.clone()),
                 },
             )?;
+            if let Some(manifest) = apps_manifest {
+                runtime.set_apps_manifest(manifest.clone());
+                celld::media::apply_app_session_limits(&manifest);
+            }
             let deploy_bucket = Some(client.clone());
             let bucket_ownership = Arc::new(
                 BucketOwnership::new(
@@ -4110,6 +4353,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             let generation = Generation::build(
                 FIRST_GENERATION,
                 DeploymentGraph::single(fleet::LoadedDeployment {
+                    app_id: String::new(),
                     options,
                     script_name,
                     version: "local".to_string(),
@@ -4458,6 +4702,16 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     celld::host_channels::MediaPinReq::Close { cell, session } => {
                         app.media_session_closed(cell, session);
                     }
+                    celld::host_channels::MediaPinReq::UdpOpen {
+                        cell,
+                        socket,
+                        reply,
+                    } => {
+                        app.send_udp_socket_opened(cell, socket, reply);
+                    }
+                    celld::host_channels::MediaPinReq::UdpClose { cell, socket } => {
+                        app.udp_socket_closed(cell, socket);
+                    }
                 }
             }
         });
@@ -4782,6 +5036,15 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         .detach();
     }
 
+    let sip_router = Arc::new(celld::sip::MultiAppSipRouter::new());
+    if let Some(manifest) = app
+        .runtime
+        .as_ref()
+        .and_then(|runtime| runtime.apps_manifest())
+    {
+        sip_router.update_from_manifest(&manifest);
+    }
+
     // Arm the schedule, then watch the pointer. Adoption arms it again, so
     // a cron change travels with the deployment that carries it.
     spawn_cron_arm(app.clone());
@@ -4792,6 +5055,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             node.clone(),
             settings.region.clone(),
             reload_rx,
+            sip_router.clone(),
         );
     }
     if let Some(client) = deploy_agent {
@@ -4836,10 +5100,37 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     }
     if let Some(sip) = sip_listener {
         let sip_app = app.clone();
-        let runtime_provider: Arc<dyn Fn() -> Option<celld::runtime::StatelessRuntime> + Send + Sync> =
-            Arc::new(move || sip_app.runtime.as_ref().map(|r| r.generation().stateless()));
+        let sip_router_resolver = sip_router.clone();
+        let runtime_resolver: celld::sip::SipRuntimeResolver = Arc::new(move |query| {
+            let sip_app = sip_app.clone();
+            let sip_router = sip_router_resolver.clone();
+            Box::pin(async move {
+                let runtime = sip_app.runtime.as_ref()?;
+                if !runtime.is_multi_app() {
+                    return Some(celld::sip::ResolvedSipRuntime {
+                        app_id: String::new(),
+                        multi_app: false,
+                        runtime: runtime.generation().stateless(),
+                    });
+                }
+                let app_id = sip_router.resolve(&query)?;
+                let gen = runtime.get_or_load_app(&app_id).await.ok()?;
+                Some(celld::sip::ResolvedSipRuntime {
+                    app_id,
+                    multi_app: true,
+                    runtime: gen.stateless(),
+                })
+            })
+        });
         let udps = sip.udps.into_iter().map(Arc::new).collect();
-        celld::sip::start_sip_server_multi(udps, sip.tcp, sip.tcp_listen, runtime_provider).await?;
+        celld::sip::start_sip_server_routed(
+            udps,
+            sip.tcp,
+            sip.tcp_listen,
+            runtime_resolver,
+            Some(sip_router.clone()),
+        )
+        .await?;
     }
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel();
     #[cfg(all(test, celld_internal_tests))]
