@@ -553,6 +553,7 @@ fn readonly_gate_cells_and_deltas_track_barriers_proofs_eviction_and_fencing() {
         Event::GenerationChanged {
             generation: 2,
             max_age_ms: 100,
+            media_max_age_ms: None,
             eager_classes: Vec::new(),
             now_mono_ms: 500,
         },

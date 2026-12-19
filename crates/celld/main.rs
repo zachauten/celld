@@ -873,6 +873,7 @@ async fn adopt_deployment(
     let _ = app.tx.send(Message::GenerationChanged {
         generation: adopted.id(),
         max_age_ms: celld::generation::max_age().as_millis() as u64,
+        media_max_age_ms: celld::generation::media_drain_max_age_ms(),
         eager_classes: adopted.reserved_classes(),
     });
     spawn_cron_arm(app.clone());
@@ -4457,6 +4458,16 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     }
                     celld::host_channels::MediaPinReq::Close { cell, session } => {
                         app.media_session_closed(cell, session);
+                    }
+                    celld::host_channels::MediaPinReq::UdpOpen {
+                        cell,
+                        socket,
+                        reply,
+                    } => {
+                        app.send_udp_socket_opened(cell, socket, reply);
+                    }
+                    celld::host_channels::MediaPinReq::UdpClose { cell, socket } => {
+                        app.udp_socket_closed(cell, socket);
                     }
                 }
             }

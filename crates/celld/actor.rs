@@ -493,6 +493,7 @@ pub enum Message {
     GenerationChanged {
         generation: crate::generation::GenerationId,
         max_age_ms: u64,
+        media_max_age_ms: Option<u64>,
         eager_classes: Vec<String>,
     },
     /// Graceful shutdown: release every owned cell's record so peers take
@@ -586,6 +587,15 @@ pub enum Message {
     MediaSessionClosed {
         cell: String,
         session: u64,
+    },
+    UdpSocketOpened {
+        cell: String,
+        socket: u64,
+        reply: oneshot::Sender<bool>,
+    },
+    UdpSocketClosed {
+        cell: String,
+        socket: u64,
     },
     AlarmObserved {
         cell: String,
@@ -1789,6 +1799,23 @@ impl AppHandle {
         let _ = self.tx.send(Message::MediaSessionClosed { cell, session });
     }
 
+    pub fn send_udp_socket_opened(
+        &self,
+        cell: String,
+        socket: u64,
+        reply: oneshot::Sender<bool>,
+    ) {
+        let _ = self.tx.send(Message::UdpSocketOpened {
+            cell,
+            socket,
+            reply,
+        });
+    }
+
+    pub fn udp_socket_closed(&self, cell: String, socket: u64) {
+        let _ = self.tx.send(Message::UdpSocketClosed { cell, socket });
+    }
+
     /// Try eviction now, or join the eviction already running on this node.
     /// Success confirms that operation or settled local absence; later demand
     /// can activate the cell again before the caller receives the reply.
@@ -2629,6 +2656,7 @@ impl Actor {
                         "CELLD_MAX_OUTBOUND_WEBSOCKETS",
                         DEFAULT_MAX_OUTBOUND_WEBSOCKETS,
                     )?,
+                    max_udp_sockets: Config::default().max_udp_sockets,
                     max_media_sessions: crate::env_vars::positive_or(
                         "CELLD_MAX_MEDIA_SESSIONS_PER_CELL",
                         8,
@@ -2917,12 +2945,14 @@ impl Actor {
             Message::GenerationChanged {
                 generation,
                 max_age_ms,
+                media_max_age_ms,
                 eager_classes,
             } => self.drive(
                 Event::GenerationChanged {
                     generation,
                     now_mono_ms: crate::asyncrt::mono_ms(),
                     max_age_ms,
+                    media_max_age_ms,
                     eager_classes,
                 },
                 out,
@@ -3088,6 +3118,24 @@ impl Actor {
             }
             Message::MediaSessionClosed { cell, session } => {
                 self.drive(Event::MediaSessionClosed { cell, session }, out);
+            }
+            Message::UdpSocketOpened {
+                cell,
+                socket,
+                reply,
+            } => {
+                self.drive(
+                    Event::UdpSocketOpened {
+                        cell: cell.clone(),
+                        socket,
+                    },
+                    out,
+                );
+                let held = self.state.holds_udp_socket(&cell, socket);
+                let _ = reply.send(held);
+            }
+            Message::UdpSocketClosed { cell, socket } => {
+                self.drive(Event::UdpSocketClosed { cell, socket }, out);
             }
             Message::AlarmObserved {
                 cell,
@@ -3679,6 +3727,7 @@ impl Actor {
                 requests,
                 websockets,
                 media_sessions,
+                udp_sockets,
                 alarm,
                 keep_hibernatable,
             } => {
@@ -3728,6 +3777,13 @@ impl Actor {
                     immediate.push_back(Event::MediaSessionClosed {
                         cell: cell.clone(),
                         session,
+                    });
+                }
+                for socket in udp_sockets {
+                    crate::js::udp::free(socket);
+                    immediate.push_back(Event::UdpSocketClosed {
+                        cell: cell.clone(),
+                        socket,
                     });
                 }
                 // The arm gate can finish after the core's earlier alarm
@@ -4311,6 +4367,10 @@ impl Actor {
             Effect::CloseMediaSession { cell, session } => {
                 crate::media::close_session(session, "cell_evicted");
                 immediate.push_back(Event::MediaSessionClosed { cell, session });
+            }
+            Effect::CloseUdpSocket { cell, socket } => {
+                crate::js::udp::free(socket);
+                immediate.push_back(Event::UdpSocketClosed { cell, socket });
             }
             Effect::Halt { code, reason } => {
                 // Say why before going. Self-fencing is the most drastic thing

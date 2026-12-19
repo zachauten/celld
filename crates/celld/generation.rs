@@ -105,6 +105,16 @@ pub fn max_age() -> std::time::Duration {
     std::time::Duration::from_secs(seconds)
 }
 
+/// How long a resident cell holding active `celld:media` or raw UDP sockets may
+/// stay on a superseded generation before its swap is forced. Zero (the default)
+/// means wait for the media/UDP sessions to close (BYE / idle timeout).
+/// `CELLD_MEDIA_DRAIN_MAX_AGE_S`, default 0.
+pub fn media_drain_max_age_ms() -> Option<u64> {
+    let seconds = crate::env_vars::with_default("CELLD_MEDIA_DRAIN_MAX_AGE_S", 0u64)
+        .expect("validated CELLD_MEDIA_DRAIN_MAX_AGE_S");
+    (seconds > 0).then_some(seconds.saturating_mul(1_000))
+}
+
 /// The scripts one deployment reaches: the primary script plus every
 /// service-binding target and queue consumer it declares, transitively.
 ///
