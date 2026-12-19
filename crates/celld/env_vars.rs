@@ -252,8 +252,6 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_LTX_DURABILITY_TIMEOUT_SECS",
         "CELLD_MAX_CELL_REQUESTS",
         "CELLD_MAX_ASSET_FILE_BYTES",
-        "CELLD_DEFAULT_MAX_MEDIA_SESSIONS_PER_APP",
-        "CELLD_MAX_LOADED_APPS",
         "CELLD_MAX_MEDIA_SESSIONS_PER_CELL",
         "CELLD_MAX_MEDIA_SESSIONS_PER_NODE",
         "CELLD_MAX_OUTBOUND_WEBSOCKETS",
@@ -285,7 +283,6 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_LOG_WINDOW_BYTES",
         "CELLD_MAX_RESIDENT_CELLS",
         "CELLD_MAX_RSS_MB",
-        "CELLD_MEDIA_DRAIN_MAX_AGE_S",
         "CELLD_READY_FLEET_GATE_MS",
         "CELLD_REBALANCE_INTERVAL_MS",
     ] {

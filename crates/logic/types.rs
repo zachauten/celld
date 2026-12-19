@@ -11,12 +11,10 @@ use super::*;
 pub type Ms = i64;
 
 pub type CellId = String;
-pub type AppId = String;
 pub type NodeId = String;
 pub type RequestId = u64;
 pub type WebSocketId = u64;
 pub type MediaSessionId = u64;
-pub type UdpSocketId = u64;
 pub type OpId = u64;
 pub type Epoch = u64;
 
@@ -106,8 +104,6 @@ pub struct Config {
     pub max_outbound_websockets: usize,
     /// Concurrent RTP/SRTP media sessions one cell may hold.
     pub max_media_sessions: usize,
-    /// Concurrent raw UDP sockets (`cloudflare:sockets` / `node:dgram`) one cell may hold.
-    pub max_udp_sockets: usize,
     /// What an evicted cell's ownership record should say.
     ///
     /// Releasing it lets any node take the cell next, which is what makes a
@@ -177,7 +173,6 @@ impl Default for Config {
             max_releases: 4,
             max_outbound_websockets: 16,
             max_media_sessions: 8,
-            max_udp_sockets: 16,
             ownership_on_evict: OwnershipOnEvict::Release,
             require_node_lease: false,
             peer_protocol: 1,
@@ -760,14 +755,6 @@ pub enum Event {
         cell: CellId,
         session: MediaSessionId,
     },
-    UdpSocketOpened {
-        cell: CellId,
-        socket: UdpSocketId,
-    },
-    UdpSocketClosed {
-        cell: CellId,
-        socket: UdpSocketId,
-    },
     AlarmObserved {
         cell: CellId,
         alarm: wake::AlarmSnapshot,
@@ -868,19 +855,15 @@ pub enum Event {
         generation: u64,
         result: Result<(), Failure>,
     },
-    /// The node adopted a new application generation for `app` (empty string
-    /// for legacy single-app mode). Every resident cell belonging to that app
-    /// on an older generation moves to it at a safe point, or by force once
-    /// `max_age_ms` has passed since this event (or `media_max_age_ms` for cells
-    /// holding active media/UDP sessions). A resident cell whose class is in
-    /// `eager_classes` — the engine's reserved classes, which hold no application
-    /// state worth waiting for — is forced at once.
+    /// The node adopted a new application generation. Every resident cell on
+    /// an older generation moves to it at a safe point, or by force once
+    /// `max_age_ms` has passed since this event. A resident cell whose class
+    /// is in `eager_classes` — the engine's reserved classes, which hold no
+    /// application state worth waiting for — is forced at once.
     GenerationChanged {
-        app: AppId,
         generation: u64,
         now_mono_ms: u64,
         max_age_ms: u64,
-        media_max_age_ms: Option<u64>,
         eager_classes: Vec<String>,
     },
     Published {
@@ -1183,7 +1166,6 @@ pub enum Effect {
         requests: Vec<RequestId>,
         websockets: Vec<WebSocketId>,
         media_sessions: Vec<MediaSessionId>,
-        udp_sockets: Vec<UdpSocketId>,
         /// A firing alarm is a handler without a routed request id. Its exact
         /// operation identifies the shell task to cancel, so a late cancel
         /// cannot affect the next alarm firing for this cell.
@@ -1323,11 +1305,6 @@ pub enum Effect {
     CloseMediaSession {
         cell: CellId,
         session: MediaSessionId,
-    },
-    /// Refuse or evict a raw UDP socket the node cannot afford to hold.
-    CloseUdpSocket {
-        cell: CellId,
-        socket: UdpSocketId,
     },
     Halt {
         code: i32,

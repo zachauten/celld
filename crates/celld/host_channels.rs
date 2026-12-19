@@ -38,7 +38,7 @@ pub struct GateReq {
 }
 pub(crate) static GATE_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<GateReq>> = OnceLock::new();
 
-/// Pin/unpin requests from Durable Object media sessions and raw UDP sockets to the cell actor.
+/// Pin/unpin requests from Durable Object media sessions to the cell actor.
 pub enum MediaPinReq {
     Open {
         cell: String,
@@ -48,15 +48,6 @@ pub enum MediaPinReq {
     Close {
         cell: String,
         session: u64,
-    },
-    UdpOpen {
-        cell: String,
-        socket: u64,
-        reply: tokio::sync::oneshot::Sender<bool>,
-    },
-    UdpClose {
-        cell: String,
-        socket: u64,
     },
 }
 

@@ -1088,20 +1088,10 @@ pub(crate) async fn handle_websocket(mut request: Request<Incoming>, app: AppHan
         Err(response) => return *response,
     };
     let body_read_us = body_started.elapsed().as_micros() as u64;
-    let generation = match resolve_http_generation_from_url(runtime, &url).await {
-        Ok(generation) => generation,
-        Err(reply) => return reply,
-    };
     let worker_started = Instant::now();
-    let mut worker_response = match celld::runtime::RuntimeManager::fetch_generation_pool(
-        generation,
-        url,
-        method,
-        body.into(),
-        headers,
-        cancellation,
-    )
-    .await
+    let mut worker_response = match runtime
+        .fetch_worker_pool(url, method, body.into(), headers, cancellation)
+        .await
     {
         Ok(response) => response,
         Err(error) => {

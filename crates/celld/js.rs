@@ -1904,8 +1904,6 @@ pub struct WorkerConfig {
     /// caller's `mainModule` path so relative imports use its directory.
     main_module_name: String,
     pub script_name: String,
-    /// Multi-app identifier (`""` in legacy single-app mode).
-    pub app_id: String,
     /// The construction path that grants Dynamic Worker load semantics.
     /// A script name is caller-controlled, so it cannot prove this origin.
     origin: WorkerOrigin,
@@ -2074,7 +2072,6 @@ impl WorkerConfig {
             src,
             main_module_name: ENTRY_MODULE_NAME.to_string(),
             script_name,
-            app_id: String::new(),
             origin: WorkerOrigin::Deployment,
             do_classes,
             bindings,
@@ -2118,12 +2115,6 @@ impl WorkerConfig {
     /// Stamp this Worker with the application generation it serves.
     pub fn with_generation(mut self, generation: crate::generation::GenerationId) -> Self {
         self.generation = generation;
-        self
-    }
-
-    /// Stamp this Worker with the multi-app identifier it belongs to.
-    pub fn with_app_id(mut self, app_id: String) -> Self {
-        self.app_id = app_id;
         self
     }
 
@@ -6184,25 +6175,24 @@ impl Worker {
                 // export. It is in `do_classes` so that it gets a namespace
                 // key; reading it off the module namespace would find
                 // `undefined` and overwrite the harness's registration.
-                if crate::deploy::is_reserved_class(cn) || crate::deploy::is_cron_class(cn) {
+                if crate::deploy::is_reserved_class(cn) {
                     continue;
                 }
-                let export_name = crate::deploy::unqualified_do_class(&config.app_id, cn);
-                let key = v8::String::new(scope, export_name).unwrap();
+                let key = v8::String::new(scope, cn).unwrap();
                 let cls = ns
                     .get(scope, key.into())
-                    .ok_or_else(|| anyhow!("DO class {export_name} not exported"))?;
+                    .ok_or_else(|| anyhow!("DO class {cn} not exported"))?;
                 register_class(scope, cn, cls)?;
             }
             inject_namespace_keys(scope, script_name, do_classes)?;
-            inject_crons(scope, &config.app_id, &config.crons)?;
+            inject_crons(scope, &config.crons)?;
             inject_inbound_listeners(scope, &config.inbound_listeners)?;
             inject_workflows(scope, script_name, &config.workflow_bindings)?;
             inject_containers(scope, &config.containers)?;
             inject_kv_limits(scope)?;
             inject_queue_config(scope, &config)?;
-            populate_cf_exports(scope, ns, &config.app_id, do_classes)?;
-            register_entrypoints(scope, ns, &config.app_id)?;
+            populate_cf_exports(scope, ns, do_classes)?;
+            register_entrypoints(scope, ns)?;
             validate_workflow_classes(scope, ns, &config.workflow_bindings)?;
             // build env from bindings and stash it in the harness
             build_env(scope, &config)?;

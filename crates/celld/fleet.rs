@@ -600,12 +600,12 @@ pub async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {
         return out.finish();
     }
 
-    let bucket = options.bucket.as_deref().expect("validated deployment bucket");
-    let store = bucket_client(bucket, options.endpoint.as_deref(), &region)?;
+    let bucket = options.bucket.expect("validated deployment bucket");
+    let store = bucket_client(&bucket, options.endpoint.as_deref(), &region)?;
     validate_bucket(&store).await?;
     crate::wake_format::ensure_ready(&store).await?;
     let started = std::time::Instant::now();
-    deploy::write_for_options(&store, &built, &options).await?;
+    deploy::write(&store, &built).await?;
     let location = format!(
         "{}://{}/{}{}",
         store.scheme(),
@@ -667,9 +667,7 @@ pub async fn load_current_worker(
 pub async fn wait_for_deployment_pointer(bucket: &Bucket) -> anyhow::Result<()> {
     let mut waited = false;
     loop {
-        if bucket.get(CURRENT_POINTER_KEY).await?.is_some()
-            || bucket.get(crate::protocol::APPS_MANIFEST_KEY).await?.is_some()
-        {
+        if bucket.get(CURRENT_POINTER_KEY).await?.is_some() {
             if waited {
                 tracing::info!(event = "initial_deployment_found");
             }
@@ -687,94 +685,11 @@ pub async fn wait_for_deployment_pointer(bucket: &Bucket) -> anyhow::Result<()> 
     }
 }
 
-/// Read `deploy/apps.json` if present, returning the decoded manifest and its ETag.
-pub async fn load_apps_manifest(
-    bucket: &Bucket,
-) -> anyhow::Result<Option<(crate::protocol::AppsManifest, String)>> {
-    let Some((bytes, etag)) = bucket.get(crate::protocol::APPS_MANIFEST_KEY).await? else {
-        return Ok(None);
-    };
-    let manifest: crate::protocol::AppsManifest = serde_json::from_slice(&bytes)
-        .with_context(|| format!("decode {}", crate::protocol::APPS_MANIFEST_KEY))?;
-    crate::protocol::validate_apps_manifest(&manifest)?;
-    Ok(Some((manifest, etag)))
-}
-
-/// Load a multi-app Worker deployment and apply per-app DO class qualification
-/// and optional D1/KV/Queue resource scoping.
-pub async fn load_app_worker(
-    bucket: &Bucket,
-    app_id: &str,
-    entry: &crate::protocol::AppEntry,
-    node: String,
-) -> anyhow::Result<LoadedDeployment> {
-    let mut loaded = load_worker_from_pointer(bucket, &entry.pointer_key, node).await?;
-    apply_app_scoping(&mut loaded, app_id, entry.resource_scope);
-    Ok(loaded)
-}
-
-/// Apply per-app DO class qualification (`<app>.<Class>`) and resource scoping
-/// (`<app>.<id>` for D1/KV/Queues when `ResourceScope::AppScoped`) to a loaded
-/// deployment. Shared across bucket loads and local `celld dev` multi-app builds.
-pub fn apply_app_scoping(
-    loaded: &mut LoadedDeployment,
-    app_id: &str,
-    resource_scope: crate::protocol::ResourceScope,
-) {
-    loaded.app_id = app_id.to_string();
-    if app_id.is_empty() {
-        return;
-    }
-    let scope_class = |class: &str| {
-        if crate::deploy::is_reserved_class(class) {
-            class.to_string()
-        } else if crate::deploy::is_cron_class(class) {
-            crate::deploy::cron_class(app_id)
-        } else {
-            crate::deploy::qualified_do_class(app_id, class)
-        }
-    };
-    loaded.options.do_classes = loaded
-        .options
-        .do_classes
-        .iter()
-        .map(|c| scope_class(c))
-        .collect();
-    for (_, class) in &mut loaded.options.bindings {
-        *class = scope_class(class);
-    }
-    for container in &mut loaded.containers {
-        container.class_name = scope_class(&container.class_name);
-    }
-    if resource_scope == crate::protocol::ResourceScope::AppScoped {
-        for (_, db_id) in &mut loaded.options.d1_bindings {
-            *db_id = format!("{app_id}.{db_id}");
-        }
-        for (_, kv_id) in &mut loaded.options.kv_bindings {
-            *kv_id = format!("{app_id}.{kv_id}");
-        }
-        for q in &mut loaded.options.queue_bindings {
-            q.queue = format!("{app_id}.{}", q.queue);
-        }
-        for c in &mut loaded.options.queue_consumers {
-            c.queue = format!("{app_id}.{}", c.queue);
-            if let Some(dlq) = &mut c.dead_letter_queue {
-                *dlq = format!("{app_id}.{dlq}");
-            }
-        }
-    }
-}
-
-/// Read a deployment pointer at `key` without loading what it names.
-pub async fn read_pointer(bucket: &Bucket, key: &str) -> anyhow::Result<DeployPointer> {
-    serde_json::from_str(&get_string(bucket, key).await?)
-        .with_context(|| format!("decode {key}"))
-}
-
 /// Read the fleet-wide pointer without loading what it names. The watcher
 /// compares it with the serving generation before it loads anything.
 pub async fn read_current_pointer(bucket: &Bucket) -> anyhow::Result<DeployPointer> {
-    read_pointer(bucket, CURRENT_POINTER_KEY).await
+    serde_json::from_str(&get_string(bucket, CURRENT_POINTER_KEY).await?)
+        .with_context(|| format!("decode {CURRENT_POINTER_KEY}"))
 }
 
 pub async fn load_named_worker(
@@ -1033,7 +948,6 @@ async fn load_worker_at_pointer(
             modules,
             compat,
         },
-        app_id: String::new(),
         script_name,
         version,
         prefix,
@@ -1049,7 +963,6 @@ async fn load_worker_at_pointer(
 }
 
 pub struct LoadedDeployment {
-    pub app_id: String,
     pub options: WorkerConfigOptions,
     pub script_name: String,
     pub version: String,
@@ -1111,250 +1024,4 @@ fn worker_vars(manifest: &Manifest) -> Vec<(String, String)> {
             ))
         })
         .collect()
-}
-
-struct AppRow {
-    app: String,
-    script: String,
-    pointer: String,
-    http_routes: Vec<String>,
-    sip_routes: Vec<String>,
-    max_media_sessions: Option<usize>,
-    media_drain_max_age_s: Option<u64>,
-    resource_scope: crate::protocol::ResourceScope,
-}
-
-impl Record for AppRow {
-    fn json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "app": self.app,
-            "script_name": self.script,
-            "pointer_key": self.pointer,
-            "http_routes": self.http_routes,
-            "sip_routes": self.sip_routes,
-            "max_media_sessions": self.max_media_sessions,
-            "media_drain_max_age_s": self.media_drain_max_age_s,
-            "resource_scope": self.resource_scope,
-        })
-    }
-
-    fn text(&self) -> Cow<'_, str> {
-        let http = if self.http_routes.is_empty() {
-            "-".to_string()
-        } else {
-            self.http_routes.join(",")
-        };
-        let sip = if self.sip_routes.is_empty() {
-            "-".to_string()
-        } else {
-            self.sip_routes.join(",")
-        };
-        Cow::Owned(format!(
-            "{}\tscript={}\thttp=[{http}]\tsip=[{sip}]",
-            self.app, self.script
-        ))
-    }
-}
-
-struct RouteRow {
-    kind: &'static str,
-    pattern: String,
-    app: String,
-}
-
-impl Record for RouteRow {
-    fn json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "kind": self.kind,
-            "pattern": self.pattern,
-            "app": self.app,
-        })
-    }
-
-    fn text(&self) -> Cow<'_, str> {
-        Cow::Owned(format!("{}\t{}\t->\t{}", self.kind, self.pattern, self.app))
-    }
-}
-
-struct BucketCliFlags {
-    bucket: String,
-    endpoint: Option<String>,
-    region: String,
-    json: bool,
-    rest: Vec<String>,
-}
-
-fn parse_bucket_cli_flags(arguments: &[String]) -> anyhow::Result<BucketCliFlags> {
-    let mut bucket = std::env::var("CELLD_BUCKET")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
-    let mut endpoint = std::env::var("S3_ENDPOINT")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
-    let mut region = None;
-    let mut json = false;
-    let mut rest = Vec::new();
-    let mut iter = arguments.iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--bucket" => {
-                bucket = Some(iter.next().context("--bucket requires a value")?.clone());
-            }
-            "--endpoint" => {
-                endpoint = Some(iter.next().context("--endpoint requires a value")?.clone());
-            }
-            "--region" => {
-                region = Some(iter.next().context("--region requires a value")?.clone());
-            }
-            "--json" => json = true,
-            other => rest.push(other.to_string()),
-        }
-    }
-    let resolved_region = resolve_storage_location(&mut bucket, &mut endpoint, region.as_deref());
-    let bucket = bucket.context("requires --bucket s3://NAME, gs://NAME or az://CONTAINER (or CELLD_BUCKET)")?;
-    Ok(BucketCliFlags {
-        bucket,
-        endpoint,
-        region: resolved_region,
-        json,
-        rest,
-    })
-}
-
-pub async fn run_apps_cli(arguments: Vec<String>) -> anyhow::Result<()> {
-    if arguments.first().map(String::as_str).is_some_and(|s| s == "--help" || s == "-h") {
-        let out = Output::new(Format::Text);
-        return out.help(
-            "celld apps — inspect and manage multi-app deployments\n\n\
-             USAGE:\n  celld apps list [--bucket ...] [--json]\n  celld apps remove <APP> [--bucket ...] [--json]",
-        );
-    }
-    let BucketCliFlags {
-        bucket,
-        endpoint,
-        region,
-        json,
-        rest,
-    } = parse_bucket_cli_flags(&arguments)?;
-    let store = bucket_client(&bucket, endpoint.as_deref(), &region)?;
-    let mut out = Output::new(if json { Format::Json } else { Format::Text });
-    match rest.first().map(String::as_str) {
-        None | Some("list") => {
-            let Some((manifest, _)) = load_apps_manifest(&store).await? else {
-                return out.finish();
-            };
-            for (app_id, entry) in &manifest.apps {
-                let http_routes = manifest
-                    .http_routes
-                    .iter()
-                    .filter(|r| r.app == *app_id)
-                    .map(|r| r.host.clone())
-                    .collect();
-                let sip_routes = manifest
-                    .sip_routes
-                    .iter()
-                    .filter(|r| r.app == *app_id)
-                    .map(|r| match (&r.domain, &r.user_prefix) {
-                        (Some(d), Some(p)) => format!("{p}@{d}"),
-                        (Some(d), None) => d.clone(),
-                        (None, Some(p)) => format!("{p}@*"),
-                        (None, None) => "*".to_string(),
-                    })
-                    .collect();
-                out.row(&AppRow {
-                    app: app_id.clone(),
-                    script: entry.script_name.clone(),
-                    pointer: entry.pointer_key.clone(),
-                    http_routes,
-                    sip_routes,
-                    max_media_sessions: entry.max_media_sessions,
-                    media_drain_max_age_s: entry.media_drain_max_age_s,
-                    resource_scope: entry.resource_scope,
-                })?;
-            }
-            out.finish()
-        }
-        Some("remove") => {
-            let app_id = rest.get(1).context("celld apps remove <APP> requires an app name")?;
-            for attempt in 0..8 {
-                let Some((mut manifest, etag)) = load_apps_manifest(&store).await? else {
-                    bail!("no deploy/apps.json found in bucket");
-                };
-                if manifest.apps.remove(app_id).is_none() {
-                    bail!("app {app_id:?} is not registered in deploy/apps.json");
-                }
-                manifest.http_routes.retain(|r| r.app != *app_id);
-                manifest.sip_routes.retain(|r| r.app != *app_id);
-                if manifest.default_http_app.as_deref() == Some(app_id) {
-                    manifest.default_http_app = None;
-                }
-                if manifest.default_sip_app.as_deref() == Some(app_id) {
-                    manifest.default_sip_app = None;
-                }
-                crate::protocol::validate_apps_manifest(&manifest)?;
-                let encoded = serde_json::to_vec_pretty(&manifest)?;
-                if store
-                    .put_cas(crate::protocol::APPS_MANIFEST_KEY, encoded, Some(&etag))
-                    .await?
-                    .is_some()
-                {
-                    note!("Removed app {app_id}");
-                    return out.finish();
-                }
-                if attempt == 7 {
-                    bail!("removing app {app_id} lost CAS race after retries");
-                }
-            }
-            out.finish()
-        }
-        Some(other) => bail!("unknown `celld apps` subcommand {other:?}; expected `list` or `remove`"),
-    }
-}
-
-pub async fn run_routes_cli(arguments: Vec<String>) -> anyhow::Result<()> {
-    if arguments.first().map(String::as_str).is_some_and(|s| s == "--help" || s == "-h") {
-        let out = Output::new(Format::Text);
-        return out.help(
-            "celld routes — inspect HTTP and SIP routes in deploy/apps.json\n\n\
-             USAGE:\n  celld routes list [--bucket ...] [--json]",
-        );
-    }
-    let BucketCliFlags {
-        bucket,
-        endpoint,
-        region,
-        json,
-        rest,
-    } = parse_bucket_cli_flags(&arguments)?;
-    let store = bucket_client(&bucket, endpoint.as_deref(), &region)?;
-    let mut out = Output::new(if json { Format::Json } else { Format::Text });
-    match rest.first().map(String::as_str) {
-        None | Some("list") => {
-            let Some((manifest, _)) = load_apps_manifest(&store).await? else {
-                return out.finish();
-            };
-            for r in &manifest.http_routes {
-                out.row(&RouteRow {
-                    kind: "http",
-                    pattern: r.host.clone(),
-                    app: r.app.clone(),
-                })?;
-            }
-            for r in &manifest.sip_routes {
-                let pattern = match (&r.domain, &r.user_prefix) {
-                    (Some(d), Some(p)) => format!("{p}@{d}"),
-                    (Some(d), None) => d.clone(),
-                    (None, Some(p)) => format!("{p}@*"),
-                    (None, None) => "*".to_string(),
-                };
-                out.row(&RouteRow {
-                    kind: "sip",
-                    pattern,
-                    app: r.app.clone(),
-                })?;
-            }
-            out.finish()
-        }
-        Some(other) => bail!("unknown `celld routes` subcommand {other:?}; expected `list`"),
-    }
 }

@@ -5,7 +5,6 @@
 //! wake discovery and facet streams. Each engine's `RuntimeManager` wraps one
 //! and adds what only its engine knows: cells, isolates, requests.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,33 +14,21 @@ use anyhow::Context;
 
 use crate::asyncrt;
 use crate::engine_api::AlarmObserver;
-use crate::generation::{Generation, GenerationId, HttpRouteTable};
+use crate::generation::Generation;
+use crate::generation::GenerationId;
 use crate::ltx_replication::Replication;
-use crate::protocol::{AppEntry, AppsManifest};
 use crate::wake::WakeFlusher;
 
-/// Per-app generation state: the currently serving generation and any
-/// superseded generations whose isolates (e.g. active SIP/UDP media DOs) are
-/// still draining.
-pub(crate) struct AppSlot {
-    pub(crate) current: Arc<Generation>,
-    pub(crate) draining: Vec<Arc<Generation>>,
-    pub(crate) last_used_mono_ms: u64,
-}
-
-/// The generations a node can resolve a call against across all loaded apps:
-/// the current generation of each app and any superseded ones still draining.
+/// The generations a node can resolve a call against: the one it serves and
+/// the superseded ones whose isolates are still draining.
 ///
 /// One value under one lock, because installing the new generation and
 /// keeping the previous one resolvable are the same instant. Held apart,
 /// the window between them resolved an in-flight call from the previous
 /// generation against the new deployment graph.
 pub(crate) struct Generations {
-    pub(crate) default_app: String,
-    pub(crate) apps: HashMap<String, AppSlot>,
-    pub(crate) next_id: GenerationId,
-    pub(crate) manifest: Option<AppsManifest>,
-    pub(crate) http_router: HttpRouteTable,
+    pub(crate) current: Arc<Generation>,
+    pub(crate) draining: Vec<Arc<Generation>>,
 }
 
 #[derive(Clone)]
@@ -70,24 +57,10 @@ impl CellRuntime {
         region: String,
     ) -> anyhow::Result<Self> {
         require_cell_scope_capacity(&data_dir)?;
-        let default_app = generation.app_id().to_string();
-        let next_id = generation.id.saturating_add(1);
-        let mut apps = HashMap::new();
-        apps.insert(
-            default_app.clone(),
-            AppSlot {
-                current: generation,
-                draining: Vec::new(),
-                last_used_mono_ms: asyncrt::mono_ms(),
-            },
-        );
         Ok(Self {
             generations: Arc::new(std::sync::RwLock::new(Generations {
-                default_app,
-                apps,
-                next_id,
-                manifest: None,
-                http_router: HttpRouteTable::default(),
+                current: generation,
+                draining: Vec::new(),
             })),
             data_dir: Arc::new(data_dir),
             replication,
@@ -99,146 +72,63 @@ impl CellRuntime {
         })
     }
 
-    /// The generation this node serves now (for the default app).
+    /// The generation this node serves now.
     ///
     /// A caller that makes more than one decision from it takes the snapshot
     /// once and uses it throughout: the current generation can change between
     /// two reads, and a request must see one deployment graph, not two.
     pub fn generation(&self) -> Arc<Generation> {
-        let generations = self.generations.read().expect("generation lock poisoned");
-        generations
-            .apps
-            .get(&generations.default_app)
-            .or_else(|| generations.apps.values().next())
-            .expect("at least one generation is always installed")
+        self.generations
+            .read()
+            .expect("generation lock poisoned")
             .current
             .clone()
-    }
-
-    /// The currently serving generation for `app_id`, if loaded.
-    pub fn app_generation(&self, app_id: &str) -> Option<Arc<Generation>> {
-        let generations = self.generations.read().expect("generation lock poisoned");
-        generations
-            .apps
-            .get(app_id)
-            .map(|slot| slot.current.clone())
-    }
-
-    /// Snapshot of all loaded `(app_id, current_generation)` pairs.
-    pub fn all_app_generations(&self) -> Vec<(String, Arc<Generation>)> {
-        let generations = self.generations.read().expect("generation lock poisoned");
-        generations
-            .apps
-            .iter()
-            .map(|(app, slot)| (app.clone(), slot.current.clone()))
-            .collect()
-    }
-
-    /// Whether this runtime has a multi-app manifest (`deploy/apps.json`) installed.
-    pub fn is_multi_app(&self) -> bool {
-        self.generations
-            .read()
-            .expect("generation lock poisoned")
-            .manifest
-            .is_some()
-    }
-
-    /// Snapshot of the latest `AppsManifest`, if operating in multi-app mode.
-    pub fn apps_manifest(&self) -> Option<AppsManifest> {
-        self.generations
-            .read()
-            .expect("generation lock poisoned")
-            .manifest
-            .clone()
-    }
-
-    /// Update the installed `AppsManifest` and rebuild the HTTP route table.
-    pub fn set_apps_manifest(&self, manifest: AppsManifest) {
-        let mut generations = self.generations.write().expect("generation lock poisoned");
-        generations.http_router = HttpRouteTable::from_manifest(&manifest);
-        if let Some(default_app) = &manifest.default_http_app {
-            if generations.apps.contains_key(default_app) {
-                generations.default_app = default_app.clone();
-            }
-        }
-        generations.manifest = Some(manifest);
-    }
-
-    /// Look up an app's manifest entry if present.
-    pub fn app_entry(&self, app_id: &str) -> Option<AppEntry> {
-        self.generations
-            .read()
-            .expect("generation lock poisoned")
-            .manifest
-            .as_ref()
-            .and_then(|m| m.apps.get(app_id).cloned())
-    }
-
-    /// Resolve an HTTP `(host, path)` to an app ID using the installed route table.
-    pub fn resolve_http_route(&self, host: &str, path: &str) -> Option<String> {
-        let generations = self.generations.read().expect("generation lock poisoned");
-        if generations.manifest.is_none() {
-            return Some(generations.default_app.clone());
-        }
-        generations
-            .http_router
-            .resolve(host, path)
-            .map(str::to_string)
-    }
-
-    /// Configured media drain ceiling (ms) for `app_id`, falling back to
-    /// `CELLD_MEDIA_DRAIN_MAX_AGE_S`.
-    pub fn media_drain_max_age_ms(&self, app_id: &str) -> Option<u64> {
-        let override_secs = self
-            .app_entry(app_id)
-            .and_then(|entry| entry.media_drain_max_age_s);
-        crate::generation::media_drain_max_age_ms(override_secs)
     }
 
     /// The generation an isolate was built for: the current one when the id
     /// matches, otherwise a superseded generation still draining. Zero — the
     /// tag of an isolate built outside any generation — and an id whose
-    /// generation has finished draining both resolve to the default current one.
+    /// generation has finished draining both resolve to the current one.
     pub fn generation_by_id(&self, id: GenerationId) -> Arc<Generation> {
+        // One lock over both halves: read separately, a caller from the
+        // previous generation could observe the new one as current before
+        // the previous one was resolvable, find neither, and fall through to
+        // the new graph -- the cross-generation call this exists to prevent.
         let generations = self.generations.read().expect("generation lock poisoned");
-        if id != 0 {
-            for slot in generations.apps.values() {
-                if slot.current.id == id {
-                    return slot.current.clone();
-                }
-                if let Some(found) = slot.draining.iter().find(|g| g.id == id) {
-                    return found.clone();
-                }
-            }
+        if id == 0 || generations.current.id == id {
+            return generations.current.clone();
         }
         generations
-            .apps
-            .get(&generations.default_app)
-            .or_else(|| generations.apps.values().next())
-            .expect("at least one generation is always installed")
-            .current
-            .clone()
+            .draining
+            .iter()
+            .find(|generation| generation.id == id)
+            .cloned()
+            .unwrap_or_else(|| generations.current.clone())
     }
 
-    /// The id the next generation takes: monotonic across all apps on this
-    /// node, so an id is never reused while an isolate still carries it.
+    /// The id the next generation takes: one past the newest this node has
+    /// built, draining generations included, so an id is never reused while
+    /// an isolate still carries it.
     pub fn next_generation_id(&self) -> GenerationId {
-        let mut generations = self.generations.write().expect("generation lock poisoned");
-        let id = generations.next_id;
-        generations.next_id = id.saturating_add(1);
-        id
+        let generations = self.generations.read().expect("generation lock poisoned");
+        let draining = generations
+            .draining
+            .iter()
+            .map(|generation| generation.id)
+            .max()
+            .unwrap_or(0);
+        generations.current.id.max(draining) + 1
     }
 
-    /// The generations still draining across all apps, for `/state`. Each one
-    /// holds its isolates until the last cell in them moves, so the caller
-    /// reads the census from the generation and not only its version.
+    /// The generations still draining, for `/state`. Each one holds its
+    /// isolates until the last cell in them moves, so the caller reads the
+    /// census from the generation and not only its version.
     pub fn draining_generations(&self) -> Vec<Arc<Generation>> {
-        let generations = self.generations.read().expect("generation lock poisoned");
-        generations
-            .apps
-            .values()
-            .flat_map(|slot| slot.draining.iter().cloned())
-            .collect()
+        self.generations
+            .read()
+            .expect("generation lock poisoned")
+            .draining
+            .clone()
     }
 
     /// Resolve a client-supplied cell id to a scope.

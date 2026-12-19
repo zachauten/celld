@@ -139,44 +139,6 @@ pub fn is_reserved_class(class: &str) -> bool {
     RESERVED_CLASSES.contains(&class) || is_workflow_class(class)
 }
 
-/// The reserved class a script's cron schedule runs as (`.cron` in legacy
-/// single-app mode, `.cron.<app>` in multi-app mode).
-pub fn cron_class(app: &str) -> String {
-    if app.is_empty() {
-        celld_logic::cron::RESERVED_CLASS.to_string()
-    } else {
-        format!("{}.{app}", celld_logic::cron::RESERVED_CLASS)
-    }
-}
-
-pub fn is_cron_class(class: &str) -> bool {
-    class == celld_logic::cron::RESERVED_CLASS
-        || class
-            .strip_prefix(celld_logic::cron::RESERVED_CLASS)
-            .is_some_and(|rest| rest.starts_with('.'))
-}
-
-/// Qualify a user Durable Object class name with `app` in multi-app mode.
-pub fn qualified_do_class(app: &str, class: &str) -> String {
-    if app.is_empty() {
-        class.to_string()
-    } else {
-        format!("{app}.{class}")
-    }
-}
-
-/// Strip `<app>.` from a qualified Durable Object class name, returning the JS export name.
-pub fn unqualified_do_class<'a>(app: &str, class: &'a str) -> &'a str {
-    if app.is_empty() {
-        class
-    } else {
-        class
-            .strip_prefix(app)
-            .and_then(|rest| rest.strip_prefix('.'))
-            .unwrap_or(class)
-    }
-}
-
 /// The reserved class a cell scope names, or `None` for an ordinary Durable
 /// Object.
 ///
@@ -247,40 +209,6 @@ pub struct Options {
     /// the bucket. `celld dev` runs its node on the same engine that built
     /// them; a fleet needs the tar.
     pub local_images: bool,
-    /// Multi-app identifier (`--app`). When set (or when `deploy/apps.json`
-    /// already exists), deployment updates `deploy/apps.json` via CAS instead
-    /// of overwriting `deploy/current.json`.
-    pub app: Option<String>,
-    /// HTTP host/subdomain patterns (`--route`).
-    pub routes: Vec<String>,
-    /// SIP domain patterns (`--sip-domain`).
-    pub sip_domains: Vec<String>,
-    /// SIP user/DID prefixes (`--sip-user-prefix`).
-    pub sip_user_prefixes: Vec<String>,
-    /// Per-app active media session limit (`--max-media-sessions`).
-    pub max_media_sessions: Option<usize>,
-    /// Max seconds to wait for active media/UDP DOs on redeploy (`--media-drain-max-age-s`).
-    pub media_drain_max_age_s: Option<u64>,
-    /// Share D1/KV/Queues fleet-wide instead of app-scoping (`--shared-resources`).
-    pub shared_resources: bool,
-    /// Mark this app as the default HTTP fallback (`--default-http`).
-    pub default_http: bool,
-    /// Mark this app as the default SIP fallback (`--default-sip`).
-    pub default_sip: bool,
-}
-
-impl Options {
-    pub fn has_multi_app_flags(&self) -> bool {
-        self.app.is_some()
-            || !self.routes.is_empty()
-            || !self.sip_domains.is_empty()
-            || !self.sip_user_prefixes.is_empty()
-            || self.max_media_sessions.is_some()
-            || self.media_drain_max_age_s.is_some()
-            || self.shared_resources
-            || self.default_http
-            || self.default_sip
-    }
 }
 
 /// Local Worker variables, tagged with the kind of file that supplied them.
@@ -306,7 +234,7 @@ pub fn print_help() {
 USAGE:\n  celld deploy [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]\n\n\
 PROJECT is a directory or a Wrangler config; it defaults to the working\n\
 directory, where celld looks for wrangler.jsonc or wrangler.json.\n\n\
-OPTIONS:\n  --config PATH          Same as passing PROJECT positionally\n  --bucket [s3://|gs://|az://]NAME[/PREFIX]\n                         Fleet bucket and prefix; defaults to CELLD_BUCKET.\n                         gs:// selects a Google Cloud Storage bucket, az://\n                         an Azure Blob Storage container with its account in\n                         AZURE_STORAGE_ACCOUNT_NAME; celld then rejects\n                         --endpoint and ignores --region\n  --endpoint URL         S3-compatible endpoint; defaults to S3_ENDPOINT\n  --region REGION        Storage region; defaults to AWS_REGION\n  --dry-run              Bundle and print the version without writing\n  --json                 Print the deployment as one JSON object\n  --app NAME             Register/update this deployment as an independent app in deploy/apps.json\n  --route HOST           Bind HTTP host or *.subdomain pattern to this app (repeatable)\n  --sip-domain DOMAIN    Bind SIP domain or *.subdomain pattern to this app (repeatable)\n  --sip-user-prefix PFX  Bind SIP user/DID prefix to this app (repeatable)\n  --max-media-sessions N Per-node concurrent media session cap for this app\n  --media-drain-max-age-s N  Max seconds active media DOs may stay on an old generation (0 = wait)\n  --shared-resources     Keep D1/KV/Queue identities fleet-shared instead of app-scoped\n  --default-http         Set as default HTTP fallback app\n  --default-sip          Set as default SIP fallback app\n  -h, --help             Show this help\n\n\
+OPTIONS:\n  --config PATH          Same as passing PROJECT positionally\n  --bucket [s3://|gs://|az://]NAME[/PREFIX]\n                         Fleet bucket and prefix; defaults to CELLD_BUCKET.\n                         gs:// selects a Google Cloud Storage bucket, az://\n                         an Azure Blob Storage container with its account in\n                         AZURE_STORAGE_ACCOUNT_NAME; celld then rejects\n                         --endpoint and ignores --region\n  --endpoint URL         S3-compatible endpoint; defaults to S3_ENDPOINT\n  --region REGION        Storage region; defaults to AWS_REGION\n  --dry-run              Bundle and print the version without writing\n  --json                 Print the deployment as one JSON object\n  -h, --help             Show this help\n\n\
 Credentials come from the standard AWS credential chain, from Google\n\
 Application Default Credentials for a gs:// bucket, or from an Azure storage\n\
 account key, managed identity, or workload identity for an az:// bucket.\n\n\
@@ -335,15 +263,6 @@ pub fn options_from_arguments(
         local_images: false,
         json: false,
         vars: VarOverrides::None,
-        app: None,
-        routes: Vec::new(),
-        sip_domains: Vec::new(),
-        sip_user_prefixes: Vec::new(),
-        max_media_sessions: None,
-        media_drain_max_age_s: None,
-        shared_resources: false,
-        default_http: false,
-        default_sip: false,
     };
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
@@ -351,50 +270,6 @@ pub fn options_from_arguments(
             "--help" | "-h" => return Ok(None),
             "--dry-run" => options.dry_run = true,
             "--json" => options.json = true,
-            "--shared-resources" => options.shared_resources = true,
-            "--default-http" => options.default_http = true,
-            "--default-sip" => options.default_sip = true,
-            "--app" => {
-                let value = arguments.next().context("--app requires a value")?;
-                anyhow::ensure!(
-                    celld_logic::cell::valid_app_name(&value),
-                    "--app {value:?} must be 1..={} lowercase ASCII letters, digits, '-' or '_'",
-                    celld_logic::cell::MAX_APP_NAME
-                );
-                options.app = Some(value);
-            }
-            "--route" => {
-                let value = arguments.next().context("--route requires a value")?;
-                anyhow::ensure!(
-                    crate::protocol::valid_route_host_pattern(&value),
-                    "--route {value:?} is not a valid host or *.subdomain pattern"
-                );
-                options.routes.push(value);
-            }
-            "--sip-domain" => {
-                let value = arguments.next().context("--sip-domain requires a value")?;
-                anyhow::ensure!(
-                    crate::protocol::valid_route_host_pattern(&value),
-                    "--sip-domain {value:?} is not a valid domain or *.subdomain pattern"
-                );
-                options.sip_domains.push(value);
-            }
-            "--sip-user-prefix" => {
-                let value = arguments.next().context("--sip-user-prefix requires a value")?;
-                anyhow::ensure!(!value.is_empty(), "--sip-user-prefix cannot be empty");
-                options.sip_user_prefixes.push(value);
-            }
-            "--max-media-sessions" => {
-                let raw = arguments.next().context("--max-media-sessions requires a value")?;
-                let parsed: usize = raw.parse().with_context(|| format!("invalid --max-media-sessions {raw:?}"))?;
-                anyhow::ensure!(parsed > 0, "--max-media-sessions must be positive");
-                options.max_media_sessions = Some(parsed);
-            }
-            "--media-drain-max-age-s" => {
-                let raw = arguments.next().context("--media-drain-max-age-s requires a value")?;
-                let parsed: u64 = raw.parse().with_context(|| format!("invalid --media-drain-max-age-s {raw:?}"))?;
-                options.media_drain_max_age_s = Some(parsed);
-            }
             "--config" => {
                 options.config = Some(PathBuf::from(
                     arguments.next().context("--config requires a value")?,
@@ -1006,33 +881,6 @@ async fn ensure_image_tar(bucket: &Bucket, image: &str) -> anyhow::Result<()> {
 }
 
 pub async fn write(bucket: &Bucket, built: &Built) -> anyhow::Result<()> {
-    let default_opts = Options {
-        config: None,
-        bucket: None,
-        endpoint: None,
-        region: None,
-        dry_run: false,
-        json: false,
-        vars: VarOverrides::None,
-        local_images: false,
-        app: None,
-        routes: Vec::new(),
-        sip_domains: Vec::new(),
-        sip_user_prefixes: Vec::new(),
-        max_media_sessions: None,
-        media_drain_max_age_s: None,
-        shared_resources: false,
-        default_http: false,
-        default_sip: false,
-    };
-    write_for_options(bucket, built, &default_opts).await
-}
-
-pub async fn write_for_options(
-    bucket: &Bucket,
-    built: &Built,
-    options: &Options,
-) -> anyhow::Result<()> {
     // Read every attachment before uploading immutable deployment objects.
     // A competing consumer is a deploy refusal, so it must not leave a new
     // version in the bucket that an operator can mistake for a published one.
@@ -1089,132 +937,15 @@ pub async fn write_for_options(
     };
     let encoded = serde_json::to_vec_pretty(&pointer)?;
     // The named pointer resolves service-binding components; the fleet-wide
-    // or multi-app manifest moves last. A concurrent deploy must produce a
-    // loser, not a lost write.
-    let pointer_key = format!("deploy/{}/current.json", built.script_name);
-    put_pointer(bucket, &pointer_key, encoded.clone()).await?;
-    let apps_exists = bucket
-        .head(crate::protocol::APPS_MANIFEST_KEY)
-        .await
-        .ok()
-        .flatten()
-        .is_some();
-    if options.has_multi_app_flags() || apps_exists {
-        let app_id = options
-            .app
-            .as_deref()
-            .unwrap_or(&built.script_name)
-            .to_string();
-        anyhow::ensure!(
-            celld_logic::cell::valid_app_name(&app_id),
-            "app name {app_id:?} is invalid for multi-app deployment"
-        );
-        upsert_apps_manifest(bucket, &app_id, &built.script_name, &pointer_key, options).await?;
-    } else {
-        put_pointer(bucket, "deploy/current.json", encoded).await?;
-    }
-    Ok(())
-}
-
-async fn upsert_apps_manifest(
-    bucket: &Bucket,
-    app_id: &str,
-    script_name: &str,
-    pointer_key: &str,
-    options: &Options,
-) -> anyhow::Result<()> {
-    use crate::protocol::{
-        validate_apps_manifest, AppEntry, AppsManifest, HttpRouteRule, ResourceScope, SipRouteRule,
-        APPS_MANIFEST_KEY,
-    };
-    for attempt in 0..8 {
-        let (mut manifest, etag) = match bucket.get(APPS_MANIFEST_KEY).await? {
-            Some((bytes, etag)) => {
-                let parsed: AppsManifest = serde_json::from_slice(&bytes)
-                    .with_context(|| format!("decode {APPS_MANIFEST_KEY}"))?;
-                (parsed, Some(etag))
-            }
-            None => (AppsManifest::default(), None),
-        };
-        let previous = manifest.apps.get(app_id).cloned();
-        let resource_scope = if options.shared_resources {
-            ResourceScope::FleetShared
-        } else if let Some(prev) = &previous {
-            prev.resource_scope
-        } else {
-            ResourceScope::AppScoped
-        };
-        let entry = AppEntry {
-            script_name: script_name.to_string(),
-            pointer_key: pointer_key.to_string(),
-            max_media_sessions: options
-                .max_media_sessions
-                .or_else(|| previous.as_ref().and_then(|p| p.max_media_sessions)),
-            media_drain_max_age_s: options
-                .media_drain_max_age_s
-                .or_else(|| previous.as_ref().and_then(|p| p.media_drain_max_age_s)),
-            resource_scope,
-        };
-        manifest.apps.insert(app_id.to_string(), entry);
-        if !options.routes.is_empty() {
-            manifest.http_routes.retain(|r| r.app != app_id);
-            for host in &options.routes {
-                manifest.http_routes.push(HttpRouteRule {
-                    host: host.clone(),
-                    app: app_id.to_string(),
-                    path_prefix: None,
-                });
-            }
-        }
-        if !options.sip_domains.is_empty() || !options.sip_user_prefixes.is_empty() {
-            manifest.sip_routes.retain(|r| r.app != app_id);
-            if options.sip_domains.is_empty() {
-                for prefix in &options.sip_user_prefixes {
-                    manifest.sip_routes.push(SipRouteRule {
-                        domain: None,
-                        user_prefix: Some(prefix.clone()),
-                        app: app_id.to_string(),
-                    });
-                }
-            } else if options.sip_user_prefixes.is_empty() {
-                for domain in &options.sip_domains {
-                    manifest.sip_routes.push(SipRouteRule {
-                        domain: Some(domain.clone()),
-                        user_prefix: None,
-                        app: app_id.to_string(),
-                    });
-                }
-            } else {
-                for domain in &options.sip_domains {
-                    for prefix in &options.sip_user_prefixes {
-                        manifest.sip_routes.push(SipRouteRule {
-                            domain: Some(domain.clone()),
-                            user_prefix: Some(prefix.clone()),
-                            app: app_id.to_string(),
-                        });
-                    }
-                }
-            }
-        }
-        if options.default_http {
-            manifest.default_http_app = Some(app_id.to_string());
-        }
-        if options.default_sip {
-            manifest.default_sip_app = Some(app_id.to_string());
-        }
-        validate_apps_manifest(&manifest)?;
-        let encoded = serde_json::to_vec_pretty(&manifest)?;
-        if bucket
-            .put_cas(APPS_MANIFEST_KEY, encoded, etag.as_deref())
-            .await?
-            .is_some()
-        {
-            return Ok(());
-        }
-        if attempt == 7 {
-            bail!("updating {APPS_MANIFEST_KEY} lost CAS race after retries");
-        }
-    }
+    // one is the sole application selector, so it moves last. A concurrent
+    // deploy must produce a loser, not a lost write.
+    put_pointer(
+        bucket,
+        &format!("deploy/{}/current.json", built.script_name),
+        encoded.clone(),
+    )
+    .await?;
+    put_pointer(bucket, "deploy/current.json", encoded).await?;
     Ok(())
 }
 
@@ -1553,28 +1284,6 @@ pub(crate) fn resolve_config(given: Option<PathBuf>) -> anyhow::Result<PathBuf> 
         "no wrangler.jsonc or wrangler.json in {}",
         directory.display()
     )
-}
-
-/// Read the `name` field from a `wrangler.jsonc` / `wrangler.json` config file
-/// without performing a full bundle build.
-pub(crate) fn read_config_name(path: &Path) -> anyhow::Result<String> {
-    let source =
-        std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    let config: Value = serde_json::from_str(&strip_jsonc(&source))
-        .with_context(|| format!("parse {}", path.display()))?;
-    let name = config
-        .as_object()
-        .ok_or_else(|| anyhow!("{} is not a JSON object", path.display()))?
-        .get("name")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("{} has no `name`", path.display()))?
-        .to_string();
-    anyhow::ensure!(
-        celld_logic::cell::valid_app_name(&name),
-        "config `name` {name:?} in {} is not a valid app/subdomain name",
-        path.display()
-    );
-    Ok(name)
 }
 
 fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::Result<Project> {

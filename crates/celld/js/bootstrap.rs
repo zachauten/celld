@@ -356,7 +356,6 @@ pub(super) fn register_class(
 pub(super) fn populate_cf_exports(
     scope: &mut v8::PinScope,
     ns: v8::Local<v8::Object>,
-    app_id: &str,
     do_classes: &[String],
 ) -> Result<()> {
     let cf = internal_object(scope, "__cf")?;
@@ -372,10 +371,7 @@ pub(super) fn populate_cf_exports(
         )
         .and_then(|value| value.try_into().ok())
         .ok_or_else(|| anyhow!("missing __cell.makeNamespace"))?;
-    let do_map: std::collections::HashMap<&str, &str> = do_classes
-        .iter()
-        .map(|cn| (crate::deploy::unqualified_do_class(app_id, cn), cn.as_str()))
-        .collect();
+    let do_set: std::collections::HashSet<&str> = do_classes.iter().map(String::as_str).collect();
     let names = ns
         .get_own_property_names(scope, Default::default())
         .ok_or_else(|| anyhow!("no module export names"))?;
@@ -385,11 +381,11 @@ pub(super) fn populate_cf_exports(
         if name == "default" {
             continue;
         }
-        let export_value = if let Some(&qualified_cn) = do_map.get(name.as_str()) {
-            let arg = v8::String::new(scope, qualified_cn).unwrap().into();
+        let export_value = if do_set.contains(name.as_str()) {
+            let arg = v8::String::new(scope, &name).unwrap().into();
             make_ns
                 .call(scope, cell.into(), &[arg])
-                .ok_or_else(|| anyhow!("makeNamespace({qualified_cn}) failed"))?
+                .ok_or_else(|| anyhow!("makeNamespace({name}) failed"))?
         } else {
             ns.get(scope, name_value)
                 .ok_or_else(|| anyhow!("export {name}"))?
@@ -433,11 +429,7 @@ pub(super) fn inject_namespace_keys(
 /// so a schedule change arrives with the deployment and needs no migration of
 /// an alarm the previous deployment armed. Absent `triggers.crons`, the list
 /// is empty and the cron cell retires itself.
-pub(super) fn inject_crons(
-    scope: &mut v8::PinScope,
-    app_id: &str,
-    crons: &[String],
-) -> Result<()> {
+pub(super) fn inject_crons(scope: &mut v8::PinScope, crons: &[String]) -> Result<()> {
     let cell = cell_state(scope)?;
     let list = v8::Array::new(scope, crons.len() as i32);
     for (index, cron) in crons.iter().enumerate() {
@@ -446,33 +438,6 @@ pub(super) fn inject_crons(
     }
     let key = v8::String::new(scope, "crons").unwrap();
     cell.set(scope, key.into(), list.into());
-    if !app_id.is_empty() && !crons.is_empty() {
-        alias_cron_class(scope, cell, app_id)?;
-    }
-    Ok(())
-}
-
-fn alias_cron_class(
-    scope: &mut v8::PinScope,
-    cell: v8::Local<v8::Object>,
-    app_id: &str,
-) -> Result<()> {
-    let alias = crate::deploy::cron_class(app_id);
-    let alias = v8::String::new(scope, &alias).ok_or_else(|| anyhow!("cron class name"))?;
-    let base = v8::String::new(scope, celld_logic::cron::RESERVED_CLASS).unwrap();
-    for registry in ["classes", "doExports"] {
-        let key = v8::String::new(scope, registry).unwrap();
-        if let Some(table) = cell
-            .get(scope, key.into())
-            .and_then(|value| value.to_object(scope))
-        {
-            if let Some(value) = table.get(scope, base.into()) {
-                if !value.is_undefined() {
-                    table.set(scope, alias.into(), value);
-                }
-            }
-        }
-    }
     Ok(())
 }
 
@@ -793,7 +758,6 @@ pub(super) fn inject_queue_config(scope: &mut v8::PinScope, config: &WorkerConfi
 pub(super) fn register_entrypoints(
     scope: &mut v8::PinScope,
     ns: v8::Local<v8::Object>,
-    app_id: &str,
 ) -> Result<()> {
     let cell = cell_state(scope)?;
     let key = v8::String::new(scope, "entrypoints").unwrap();
@@ -858,14 +822,6 @@ pub(super) fn register_entrypoints(
         } else if call_extends(scope, extends, value, durable_base)? {
             do_exports.set(scope, name, yes.into());
             classes.set(scope, name, value);
-            if !app_id.is_empty() {
-                let raw_name = name.to_rust_string_lossy(scope);
-                let qualified = crate::deploy::qualified_do_class(app_id, &raw_name);
-                if let Some(qname) = v8::String::new(scope, &qualified) {
-                    do_exports.set(scope, qname.into(), yes.into());
-                    classes.set(scope, qname.into(), value);
-                }
-            }
         } else if !call_extends(scope, extends, value, workflow_base)? {
             // Workerd processEntrypointClass(): a class that extends none of
             // the runtime bases is a Durable Object class (missingSuperclass).
@@ -874,13 +830,6 @@ pub(super) fn register_entrypoints(
             // class". It stays out of `doExports`: that entry grants RPC
             // without the js_rpc flag, which workerd gives only a subclass.
             classes.set(scope, name, value);
-            if !app_id.is_empty() {
-                let raw_name = name.to_rust_string_lossy(scope);
-                let qualified = crate::deploy::qualified_do_class(app_id, &raw_name);
-                if let Some(qname) = v8::String::new(scope, &qualified) {
-                    classes.set(scope, qname.into(), value);
-                }
-            }
         }
     }
     Ok(())
