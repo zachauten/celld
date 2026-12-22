@@ -22,9 +22,12 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "../..");
 const HOST = "127.0.0.1";
 
-type Context = { name: string; callId: string; dir: string };
+type Server = { sipPort: number; httpPort: number };
+type Context = Server & { name: string; callId: string; dir: string };
 type Case = {
   name: string;
+  /** The example under test, when it is not conformance/. */
+  worker?: "../sip-call-forward";
   /** Absent when the case must pass now. */
   expectFail?: { task: string; error: RegExp };
   run: (ctx: Context) => Promise<void>;
@@ -49,9 +52,6 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-let sipPort = 0;
-let httpPort = 0;
-
 function findCelld(explicit?: string): string {
   const candidates = explicit
     ? [explicit]
@@ -67,12 +67,17 @@ function findCelld(explicit?: string): string {
   return found;
 }
 
-async function startCelld(bin: string, logPath: string) {
+async function startCelld(
+  bin: string,
+  worker: string,
+  logPath: string,
+): Promise<Server & { stop: () => Promise<void> }> {
+  const [sipPort, httpPort] = [await freePort(), await freePort()];
   const log = await Deno.open(logPath, { create: true, write: true });
   const child = new Deno.Command(bin, {
     args: [
       "dev",
-      path.join(HERE, "conformance"),
+      path.join(HERE, worker),
       "--host",
       HOST,
       "--port",
@@ -103,7 +108,7 @@ async function startCelld(bin: string, logPath: string) {
     }
     await sleep(100);
   }
-  return async () => {
+  const stop = async () => {
     try {
       child.kill("SIGTERM");
     } catch {
@@ -114,6 +119,7 @@ async function startCelld(bin: string, logPath: string) {
     await copied;
     log.close();
   };
+  return { sipPort, httpPort, stop };
 }
 
 // ---------------------------------------------------------------------------
@@ -243,7 +249,7 @@ async function sipp(
   );
   const { code, stderr } = await new Deno.Command("sipp", {
     args: [
-      ...(server ? [] : [`${HOST}:${sipPort}`]),
+      ...(server ? [] : [`${HOST}:${ctx.sipPort}`]),
       "-sf",
       `${base}.xml`,
       "-i",
@@ -298,7 +304,7 @@ async function waitForLog(
   predicate: (entry: LogEntry) => boolean,
   timeoutMs = 5_000,
 ) {
-  const url = `http://${HOST}:${httpPort}/log?callId=${
+  const url = `http://${HOST}:${ctx.httpPort}/log?callId=${
     encodeURIComponent(ctx.callId)
   }`;
   const deadline = Date.now() + timeoutMs;
@@ -360,7 +366,7 @@ class MediaCaller {
   idleMs = 60_000;
   readonly ssrc = 0x1111_1111;
   constructor(readonly ctx: Context, readonly sip: Udp, readonly rtp: Udp) {
-    this.to = `<sip:media@${HOST}:${sipPort}>`;
+    this.to = `<sip:media@${HOST}:${ctx.sipPort}>`;
   }
 
   static async open(ctx: Context) {
@@ -369,7 +375,7 @@ class MediaCaller {
 
   private request(method: string, cseq: number, body = "") {
     return [
-      `${method} sip:media@${HOST}:${sipPort} SIP/2.0`,
+      `${method} sip:media@${HOST}:${this.ctx.sipPort} SIP/2.0`,
       `Via: SIP/2.0/UDP ${HOST}:${this.sip.port};branch=z9hG4bK${this.ctx.callId}${method}${cseq};rport`,
       `From: <sip:probe@${HOST}:${this.sip.port}>;tag=probe`,
       `To: ${this.to}`,
@@ -409,11 +415,11 @@ class MediaCaller {
       ...mediaLines,
       "",
     ].join("\r\n");
-    this.sip.send(this.request("INVITE", cseq, sdp), sipPort);
+    this.sip.send(this.request("INVITE", cseq, sdp), this.ctx.sipPort);
     const response = await this.final(`${cseq} INVITE`);
     const status = Number(response.slice(8, 11));
     this.to = /^To: (.*)$/mi.exec(response)?.[1].trim() ?? this.to;
-    this.sip.send(this.request("ACK", cseq), sipPort);
+    this.sip.send(this.request("ACK", cseq), this.ctx.sipPort);
     const answer = response.split("\r\n\r\n")[1] ?? "";
     const port = Number(/^m=audio (\d+)/m.exec(answer)?.[1] ?? 0);
     if (status === 200 && port) this.remoteRtp = port;
@@ -445,7 +451,7 @@ class MediaCaller {
   }
 
   async hangUp() {
-    this.sip.send(this.request("BYE", ++this.cseq), sipPort);
+    this.sip.send(this.request("BYE", ++this.cseq), this.ctx.sipPort);
     await sleep(100);
     this.sip.close();
     this.rtp.close();
@@ -485,6 +491,39 @@ async function bridged(ctx: Context, a: string[], b: string[], port: number) {
     r.status === "rejected" ? [String(r.reason?.message ?? r.reason)] : []
   );
   if (errors.length) throw new Error(errors.join("; "));
+}
+
+/** The called side of a bridged call hangs up, using the ACK's From and To. */
+const calleeHangsUp = [
+  `<recv request="ACK" timeout="15000"><action>
+    <ereg regexp="<.*" search_in="hdr" header="From:" assign_to="from" />
+    <ereg regexp="<.*" search_in="hdr" header="To:" assign_to="to" />
+  </action></recv>`.replaceAll('"<.*"', '"&lt;.*"'),
+  send([
+    "BYE sip:b2bua@[remote_ip]:[remote_port] SIP/2.0",
+    "Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch];rport",
+    "From: [$to]",
+    "To: [$from]",
+    "Call-ID: [call_id]",
+    "CSeq: 1 BYE",
+    "Max-Forwards: 70",
+    "Content-Length: 0",
+    "",
+  ], 'retrans="500"'),
+  recv(200),
+];
+
+/** Wait until sip-call-forward has stored this outcome for the call. */
+async function forwarded(ctx: Context, status: string) {
+  const url = `http://${HOST}:${ctx.httpPort}/calls/${ctx.callId}`;
+  const deadline = Date.now() + 5_000;
+  let last = "";
+  do {
+    last = await (await fetch(url)).text();
+    if (JSON.parse(last).call?.status === status) return;
+    await sleep(100);
+  } while (Date.now() < deadline);
+  throw new Error(`the call never became ${status}: ${last}`);
 }
 
 const basicCall = (transport: "u1" | "t1") => async (ctx: Context) => {
@@ -667,6 +706,73 @@ const cases: Case[] = [
     },
   },
   {
+    name: "forward-call",
+    worker: "../sip-call-forward",
+    run: async (ctx) => {
+      const port = await freePort();
+      const a = caller("601", `z9hG4bK${ctx.callId}`);
+      await bridged(ctx, [
+        a.invite([`X-Forward-Target: ${HOST}:${port}`]),
+        recvOptional(100),
+        recv(183, "m=audio 10002"),
+        recv(200, "m=audio 10002"),
+        a.ack(),
+        recvRequest("BYE"),
+        respond("200 OK"),
+      ], [
+        // The dialled number is kept.
+        recvRequest("INVITE", 15_000, "INVITE sip:601@.*m=audio 10002"),
+        respond("183 Session Progress", { tag: "callee", body: sdpLines }),
+        pause(200),
+        respond("200 OK", { tag: "callee", body: sdpLines }),
+        ...calleeHangsUp,
+      ], port);
+      await forwarded(ctx, "ENDED");
+    },
+  },
+  {
+    name: "forward-cancel",
+    worker: "../sip-call-forward",
+    run: async (ctx) => {
+      const port = await freePort();
+      const a = caller("601", `z9hG4bK${ctx.callId}`);
+      await bridged(ctx, [
+        a.invite([`X-Forward-Target: ${HOST}:${port}`]),
+        recvOptional(100),
+        recv(180),
+        a.cancel(),
+        recvOptional(200),
+        recv(487),
+        a.ackFailure(),
+      ], [
+        recvRequest("INVITE"),
+        respond("180 Ringing", { tag: "callee" }),
+        recvRequest("CANCEL", 5_000),
+        respond("200 OK", { tag: "callee" }),
+      ], port);
+      await forwarded(ctx, "CANCELLED");
+    },
+  },
+  {
+    name: "forward-busy",
+    worker: "../sip-call-forward",
+    run: async (ctx) => {
+      const port = await freePort();
+      const a = caller("601", `z9hG4bK${ctx.callId}`);
+      await bridged(ctx, [
+        a.invite([`X-Forward-Target: ${HOST}:${port}`]),
+        recvOptional(100),
+        recv(486),
+        a.ackFailure(),
+      ], [
+        recvRequest("INVITE"),
+        respond("486 Busy Here", { tag: "callee" }),
+        recvRequest("ACK"),
+      ], port);
+      await forwarded(ctx, "FAILED_486");
+    },
+  },
+  {
     name: "media-echo",
     run: withMediaCall(answeredMediaCall),
   },
@@ -751,7 +857,7 @@ const cases: Case[] = [
   {
     name: "sips-never-plaintext",
     expectFail: { task: "3.1", error: /sent over UDP/ },
-    run: async () => {
+    run: async (ctx) => {
       const udp = await Udp.open();
       const first: Buffer[] = [];
       const tcp = net.createServer((socket) => {
@@ -766,7 +872,7 @@ const cases: Case[] = [
         const uri = encodeURIComponent(`sips:probe@${HOST}:${udp.port}`);
         // Only what reaches the wire matters, so don't wait out the timeout.
         const sent = fetch(
-          `http://${HOST}:${httpPort}/options?uri=${uri}`,
+          `http://${HOST}:${ctx.httpPort}/options?uri=${uri}`,
           { signal: AbortSignal.timeout(3_000) },
         ).then((r) => r.text()).catch(() => {});
         await sent;
@@ -805,13 +911,17 @@ async function main(): Promise<number> {
   const selected = cases.filter((c) => !only || only.includes(c.name));
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "celld-conformance-"));
-  sipPort = await freePort();
-  httpPort = await freePort();
   const bin = findCelld(option("--celld-bin"));
   console.log(
     `celld ${path.relative(REPO_ROOT, bin)}, ${selected.length} cases`,
   );
-  const stop = await startCelld(bin, path.join(dir, "celld.log"));
+  const workers = [...new Set(selected.map((c) => c.worker ?? "conformance"))];
+  const servers = new Map(
+    await Promise.all(workers.map(async (worker) => {
+      const log = path.join(dir, `celld-${path.basename(worker)}.log`);
+      return [worker, await startCelld(bin, worker, log)] as const;
+    })),
+  );
 
   let bad = 0;
   try {
@@ -819,7 +929,9 @@ async function main(): Promise<number> {
       const started = Date.now();
       let error: string | undefined;
       try {
-        await c.run({ name: c.name, callId: `${c.name}-${started}`, dir });
+        const { sipPort, httpPort } = servers.get(c.worker ?? "conformance")!;
+        const callId = `${c.name}-${started}`;
+        await c.run({ name: c.name, callId, dir, sipPort, httpPort });
       } catch (e) {
         error = e instanceof Error ? e.message : String(e);
       }
@@ -838,7 +950,7 @@ async function main(): Promise<number> {
       );
     }));
   } finally {
-    await stop();
+    await Promise.all([...servers.values()].map((s) => s.stop()));
   }
   const keep = bad > 0 || Deno.args.includes("--keep");
   if (keep) console.log(`logs: ${dir}`);

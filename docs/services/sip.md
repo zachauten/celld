@@ -66,6 +66,8 @@ Represents an inbound or outbound SIP request.
 - `request.body`: string or `null`.
 - `request.respond(response)`: sends a `SipResponse` for this request asynchronously.
 - `request.reply(status, reason, headers, body)`: shorthand helper to construct and send a `SipResponse`.
+- `request.createResponse(status, reason, headers, body)`: builds a response that carries the request's `Via`, `From`, `To`, `Call-ID` and `CSeq`. Every response to one request gets the same `To` tag. A 101-299 response to an `INVITE` also copies its `Record-Route` headers, so later requests in the call pass through the same proxies.
+- `request.synthetic`: `true` when celld itself reports the end of a call. See [Calls that end early](#calls-that-end-early).
 
 #### `SipResponse`
 
@@ -111,8 +113,27 @@ console.log("Remote PBX status:", response.status);
   - `destination`: optional `"host:port"` override for transport routing.
   - `transport`: optional `"udp"` or `"tcp"`.
   - `auth`: optional `{ username, password }` (or `{ user, password }`) for automatic RFC 2617 / RFC 3261 §22.2 Digest authentication. On `401 Unauthorized` (`WWW-Authenticate`) or `407 Proxy Authentication Required` (`Proxy-Authenticate`), `send()` automatically computes the Digest response (`MD5`, `SHA-256`, `-sess`, `qop=auth`), increments `CSeq`, and retries once.
+  - `onProvisional`: called with each 101-199 `SipResponse`, such as `180 Ringing` or `183 Session Progress`. celld waits for the promise it returns before it delivers the next one. If it throws, `send()` cancels the call and rejects with that error.
+  - `signal`: an `AbortSignal`. Aborting it cancels an `INVITE` (RFC 3261 `CANCEL`), and `send()` rejects with the abort reason at once. Another event can abort it, for example the one that handles the caller's own `CANCEL`.
+  - `ringTimeoutMs`: how long an `INVITE` may go without a final response. The default is 32 seconds until the first provisional response, then 180 seconds after each one.
+- Rejects with a `DOMException` named `TimeoutError` when no final response arrives in time.
+- When `send()` ends without a final response, or its event ends first, celld cancels the `INVITE`. If the peer had already answered, celld acknowledges the answer and hangs up, so no call is left open.
 - On UDP, automatically executes RFC 3261 client transaction timers (Timer A retransmissions and Timer B timeout).
 - On TCP, writes to the target connection or establishes an outbound TCP connection.
+
+To pass ringing through a call forwarder:
+
+```js
+const response = await send(invite, {
+  onProvisional: (r) =>
+    request.reply(r.status, r.reason, {
+      Contact: contact,
+      "Content-Type": r.headers.get("Content-Type") ?? "application/sdp",
+    }, r.body),
+  signal: abort.signal, // aborted when the caller sends CANCEL
+  ringTimeoutMs: 120_000,
+});
+```
 
 #### `SipUri`
 
@@ -162,6 +183,8 @@ const restored = SipDialog.fromJSON(await ctx.storage.get("dialog"));
 - `SipDialog.fromServerTransaction(inviteRequest, response)`
 - `SipDialog.fromClientTransaction(inviteRequest, response, sendOptions?)`
 - `SipDialog.generateTag(prefix?)`
+- `dialog.routeSet`: the proxies that asked to stay on the path (`Record-Route`). Requests go to the first one. A dialog saved without this field loads with an empty route set.
+- `dialog.remoteCSeq`: the `CSeq` number of the peer's `INVITE`, or `null` when celld started the call.
 - `SipDialog.fromJSON(obj)` / `dialog.toJSON()`
 - `dialog.createRequest(method, init?)`
 - `dialog.send(method, init?, sendOptions?)`
@@ -179,6 +202,22 @@ Workers and Durable Objects can export a `sip` handler:
 - Return value:
   - A `SipResponse` object (sends immediate response).
   - `null` or `undefined` (if the request was answered via `request.respond()` or `request.reply()`).
+
+#### Calls that end early
+
+celld answers a `CANCEL` with `200` and the `INVITE` with `487`, and then passes the `CANCEL` to `sip()` so the application can stop its work. When a call ends without a request from the peer, celld passes a request of its own, with `request.synthetic` set and a `Reason` header:
+
+| Event | Peer receives | `sip()` receives |
+| --- | --- | --- |
+| The caller cancels | `200`, and `487` for the `INVITE` | the `CANCEL` |
+| The call rings for too long | `408` | a synthetic `CANCEL` |
+| No `ACK` arrives within 32 seconds of a 2xx | `BYE` | a synthetic `BYE` |
+
+Return values for these requests are ignored. The same cleanup code can serve real and synthetic requests.
+
+An inbound `INVITE` has 32 seconds to get its first 101-199 response from the application. After that it may ring for 180 seconds, restarted by each further one, up to `CELLD_SIP_MAX_RING_S` in total. celld repeats the last one every 60 seconds so that proxies on the path keep the call. A handler that waits longer than `CELLD_HANDLER_BUDGET_S` for the call to be answered is stopped, so raise that limit too for longer ringing.
+
+celld answers some requests without calling `sip()`: `420` when `Require` names an extension celld does not have, such as `100rel`, and `503` when no application is ready.
 
 #### Durable Object RPC (`stub.sip`)
 
@@ -235,6 +274,8 @@ For long-running or asynchronous operations (e.g., ringing, database lookups, or
 | CLI Flag | Environment Variable | Purpose |
 | --- | --- | --- |
 | `--sip-listen IP:PORT` | `CELLD_SIP_ADDR` | SIP listener address for TCP and UDP (default: `0.0.0.0:5060`) |
+| `--sip-advertise HOST[:PORT]` | `CELLD_SIP_ADVERTISE_ADDR` | Address given to peers in `Via` and `request.peer.localAddress`. Set it when peers reach celld through a different address than the bound one. Without it, a wildcard listener uses the local address that reaches each peer |
+| | `CELLD_SIP_MAX_RING_S` | Longest time an inbound call may ring, in seconds (default: `600`) |
 | `--no-sip` | `CELLD_NO_SIP=1` | Disable SIP listener |
 
 ## Real-Time Media (RTP / SRTP)
