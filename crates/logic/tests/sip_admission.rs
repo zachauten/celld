@@ -150,7 +150,7 @@ fn strangers_cannot_use_the_reserved_capacity() {
 #[test]
 fn a_large_request_takes_more_slots() {
     assert_eq!(transaction_slots(600), 1);
-    assert_eq!(transaction_slots(65_535), 16);
+    assert_eq!(transaction_slots(65_535), 64);
 }
 
 #[test]

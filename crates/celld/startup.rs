@@ -112,8 +112,22 @@ pub struct BoundInternalListener {
 pub struct BoundSipListener {
     pub udps: Vec<tokio::net::UdpSocket>,
     pub tcp: TcpListener,
+    pub tls: Option<TcpListener>,
     pub udp_listens: Vec<SocketAddr>,
     pub tcp_listen: SocketAddr,
+    pub tls_listen: Option<SocketAddr>,
+}
+
+impl BoundSipListener {
+    /// The addresses, for people to read.
+    pub fn describe(&self) -> String {
+        let udps: Vec<_> = self.udp_listens.iter().map(ToString::to_string).collect();
+        let mut text = format!("udp=[{}] tcp={}", udps.join(", "), self.tcp_listen);
+        if let Some(tls) = self.tls_listen {
+            text.push_str(&format!(" tls={tls}"));
+        }
+        text
+    }
 }
 
 /// Descriptors one resident cell holds: its SQLite database, WAL, and shared-
@@ -327,6 +341,7 @@ async fn resolve_sip_socket_addr(spec: &str, option: &str) -> anyhow::Result<Soc
 pub async fn bind_sip_listeners(
     udp_specs: &[String],
     tcp_spec: &str,
+    tls_spec: Option<&str>,
 ) -> anyhow::Result<BoundSipListener> {
     anyhow::ensure!(
         !udp_specs.is_empty(),
@@ -359,17 +374,23 @@ pub async fn bind_sip_listeners(
     let tcp_listen = tcp
         .local_addr()
         .context("read bound SIP TCP listener address")?;
+    let (mut tls, mut tls_listen) = (None, None);
+    if let Some(spec) = tls_spec {
+        let address = resolve_sip_socket_addr(spec, "CELLD_SIP_TLS_ADDR").await?;
+        let listener = bind_tcp_listener(address)
+            .with_context(|| format!("bind SIP TLS listener {address} (from {spec})"))?;
+        tls_listen = Some(listener.local_addr().context("read bound SIP TLS listener address")?);
+        tls = Some(listener);
+    }
 
     Ok(BoundSipListener {
         udps,
         tcp,
+        tls,
         udp_listens,
         tcp_listen,
+        tls_listen,
     })
-}
-
-pub async fn bind_sip_listener(address_str: &str) -> anyhow::Result<BoundSipListener> {
-    bind_sip_listeners(&[address_str.to_string()], address_str).await
 }
 
 fn parse_socket_address(value: &str, option: &str) -> anyhow::Result<SocketAddr> {
@@ -697,6 +718,7 @@ mod tests {
             let bound = bind_sip_listeners(
                 &["127.0.0.1:0".to_string(), "127.0.0.1:0".to_string()],
                 "127.0.0.1:0",
+                Some("127.0.0.1:0"),
             )
             .await
             .unwrap();
@@ -704,6 +726,7 @@ mod tests {
             assert_eq!(bound.udp_listens.len(), 2);
             assert_ne!(bound.udp_listens[0], bound.udp_listens[1]);
             assert_ne!(bound.tcp_listen.port(), 0);
+            assert_ne!(bound.tls_listen.unwrap(), bound.tcp_listen);
         });
     }
 

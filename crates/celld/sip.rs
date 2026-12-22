@@ -2,26 +2,38 @@
 
 //! SIP service: public API, server start, and the transaction actor.
 //!
+//! - `config` holds the settings of the service.
 //! - `codec` parses and serializes messages.
 //! - `net` owns sockets, connections, and writes.
+//! - `tls` loads certificates, and `resolve` asks DNS where a request goes.
 //! - `outbound` carries responses to whoever sent a request.
-//! - Transaction decisions and timers live in `celld_logic::sip`.
+//! - Transaction decisions and timers live in `celld_logic::sip`, and limits in
+//!   `celld_logic::sip_admission`.
 
 mod codec;
+mod config;
 mod net;
 mod outbound;
+mod resolve;
+mod tls;
 
 use anyhow::{anyhow, Context, Result};
 use celld_logic::sip::{
-    self, ClientRequest, ClientTransactions, ClientTxEffect, ClientTxResponseOutcome,
-    DatagramDecision, RequestTarget, ResponseTarget, ServerTransactions, ServerTxEffect,
-    ServerTxKind, ServerTxRequestOutcome, ServerTxResponseOutcome, SipTransport,
+    self, ClientRequest, ClientTransactions, ClientTxEffect, ClientTxResponseOutcome, Hop,
+    ResponseTarget, ServerTransactions, ServerTxEffect, ServerTxRequestOutcome,
+    ServerTxResponseOutcome, SipTransport,
 };
+use celld_logic::sip_admission::{
+    transaction_slots, ActiveCalls, Admission, AdmissionStats, DropReason, SourceClass,
+};
+use celld_logic::sip_dns;
 use codec::*;
 use net::*;
 use rand::RngCore;
-use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use resolve::SipResolver;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{mpsc, oneshot};
@@ -34,6 +46,7 @@ pub(crate) use outbound::{
     cancel_outbound, finish_outbound, next_outbound_response, start_outbound, OutboundGuard,
     OutboundStart,
 };
+pub use config::{SipAdvertise, SipCertificate, SipConfig};
 
 /// Request shape transferred across isolate boundaries and network hops.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -74,98 +87,24 @@ pub struct SipPeerWire {
     pub transport: String,
     pub remote_address: String,
     pub local_address: String,
+    /// The operator listed the peer's network as trusted.
+    #[serde(default)]
+    pub trusted: bool,
 }
 
-/// The address peers are told to use, when it is not the one a socket is bound to.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SipAdvertise {
-    /// A DNS name or an IP address, with brackets around IPv6.
-    host: String,
-    port: Option<u16>,
-}
-
-impl std::str::FromStr for SipAdvertise {
-    type Err = anyhow::Error;
-
-    /// Accepts `HOST` or `HOST:PORT`, with brackets around an IPv6 address.
-    fn from_str(value: &str) -> Result<Self> {
-        let value = value.trim();
-        let invalid = || anyhow!("invalid SIP advertise address {value:?}: expected HOST[:PORT]");
-        if let Ok(address) = value.parse::<SocketAddr>() {
-            anyhow::ensure!(
-                !address.ip().is_unspecified() && address.port() != 0,
-                "SIP advertise address {value:?} is not reachable by a peer"
-            );
-            let host = match address.ip() {
-                IpAddr::V4(ip) => ip.to_string(),
-                IpAddr::V6(ip) => format!("[{ip}]"),
-            };
-            return Ok(Self {
-                host,
-                port: Some(address.port()),
-            });
-        }
-        if let Ok(ip) = value.trim_matches(['[', ']']).parse::<IpAddr>() {
-            return SocketAddr::new(ip, 5060).to_string().parse().map(|with_port: Self| Self {
-                port: None,
-                ..with_port
-            });
-        }
-        let (host, port) = match value.split_once(':') {
-            Some((host, port)) => (host, Some(port.parse().map_err(|_| invalid())?)),
-            None => (value, None),
-        };
-        anyhow::ensure!(crate::startup::is_dns_name(host) && port != Some(0), invalid());
-        Ok(Self {
-            host: host.to_string(),
-            port,
-        })
-    }
-}
-
-impl SipAdvertise {
-    fn ip(&self) -> Option<IpAddr> {
-        self.host.trim_matches(['[', ']']).parse().ok()
-    }
-
-    fn host_port(&self, bound_port: u16) -> String {
-        format!("{}:{}", self.host, self.port.unwrap_or(bound_port))
-    }
-}
-
-/// Settings of the SIP service.
-#[derive(Clone, Debug)]
-pub struct SipConfig {
-    pub advertise: Option<SipAdvertise>,
-    /// How long an inbound INVITE may go without a final response.
-    pub max_ring_ms: u64,
-}
-
-impl Default for SipConfig {
-    fn default() -> Self {
-        Self {
-            advertise: None,
-            max_ring_ms: sip::DEFAULT_MAX_RING_MS,
-        }
-    }
+/// The sockets that the service answers on.
+pub struct SipListeners {
+    pub udps: Vec<Arc<UdpSocket>>,
+    pub tcp: TcpListener,
+    pub tls: Option<TcpListener>,
 }
 
 // ---------------------------------------------------------------------------
 // Server & Client Transaction Host State
 // ---------------------------------------------------------------------------
 
+/// Everything the actor reacts to besides messages from the network.
 pub(crate) enum SipCommand {
-    InboundUdp {
-        sock_idx: usize,
-        bytes: Vec<u8>,
-        source: SocketAddr,
-    },
-    InboundTcp {
-        conn_id: u64,
-        bytes: Vec<u8>,
-        source: SocketAddr,
-        local_ip: Option<IpAddr>,
-    },
     Respond {
         tx_id: u64,
         response: SipResponseWire,
@@ -177,23 +116,96 @@ pub(crate) enum SipCommand {
         tx_id: u64,
         response: Option<SipResponseWire>,
     },
+    /// The Worker's handler for a message that has no response has ended.
+    Notified {
+        class: SourceClass,
+    },
     /// The host name of a waiting request was looked up.
     Resolved {
         id: u64,
-        address: Result<IpAddr>,
+        hops: Result<Vec<Hop>>,
+    },
+    /// A request could not be written, or its connection failed.
+    SendFailed {
+        tx_id: u64,
+        error: String,
     },
     /// The caller of an outbound request no longer wants it.
     Cancel {
         id: u64,
     },
+    /// The Worker checked the credentials of a request.
+    AuthResult {
+        tx_id: u64,
+        source: String,
+        passed: bool,
+    },
     Tick,
 }
 
-static SIP_CMD_TX: RwLock<Option<mpsc::UnboundedSender<SipCommand>>> = RwLock::new(None);
+/// The running service, as the rest of the process sees it.
+struct SipService {
+    cmd_tx: mpsc::UnboundedSender<SipCommand>,
+    admission: Arc<Mutex<Admission>>,
+    active_calls: Arc<AtomicUsize>,
+}
+
+static SERVICE: RwLock<Option<SipService>> = RwLock::new(None);
 
 /// Channel to submit outbound requests or server transaction responses.
 pub(crate) fn sip_cmd_sender() -> Option<mpsc::UnboundedSender<SipCommand>> {
-    SIP_CMD_TX.read().unwrap().clone()
+    SERVICE.read().unwrap().as_ref().map(|service| service.cmd_tx.clone())
+}
+
+/// Numbers for operators.
+#[derive(Debug)]
+pub struct SipStats {
+    /// Answered calls. One that this node passes on counts twice, once per side.
+    pub active_calls: usize,
+    pub admission: AdmissionStats,
+}
+
+impl SipStats {
+    /// The `sip` part of `/state`.
+    pub fn to_json(&self) -> serde_json::Value {
+        let dropped: serde_json::Map<_, _> = self
+            .admission
+            .dropped
+            .iter()
+            .map(|(reason, count)| (reason.as_str().to_string(), (*count).into()))
+            .collect();
+        serde_json::json!({
+            "activeCalls": self.active_calls,
+            "transactions": self.admission.transactions,
+            "dispatches": self.admission.dispatches,
+            "connections": self.admission.connections,
+            "sources": self.admission.sources,
+            "dropped": dropped,
+        })
+    }
+}
+
+/// `None` while the SIP service does not run.
+pub fn stats() -> Option<SipStats> {
+    let service = SERVICE.read().unwrap();
+    let service = service.as_ref()?;
+    let admission = service.admission.lock().unwrap().stats();
+    Some(SipStats {
+        active_calls: service.active_calls.load(Ordering::Relaxed),
+        admission,
+    })
+}
+
+/// Tell the limits whether `source` gave the right credentials for a request.
+pub(crate) fn report_auth_result(tx_id: u64, source: &str, passed: bool) {
+    if let Some(actor) = sip_cmd_sender() {
+        let source = source.to_string();
+        let _ = actor.send(SipCommand::AuthResult {
+            tx_id,
+            source,
+            passed,
+        });
+    }
 }
 
 pub async fn respond_to_transaction(tx_id: u64, response: SipResponseWire) -> Result<()> {
@@ -220,56 +232,101 @@ type RuntimeProvider = Arc<dyn Fn() -> Option<crate::runtime::StatelessRuntime> 
 pub async fn start_sip_server(
     udp: Arc<UdpSocket>,
     tcp: TcpListener,
-    listen_addr: SocketAddr,
     runtime_provider: RuntimeProvider,
 ) -> Result<()> {
-    let config = SipConfig::default();
-    start_sip_server_multi(vec![udp], tcp, listen_addr, config, runtime_provider).await
+    let listeners = SipListeners {
+        udps: vec![udp],
+        tcp,
+        tls: None,
+    };
+    start_sip_server_multi(listeners, SipConfig::default(), runtime_provider).await
 }
 
 pub async fn start_sip_server_multi(
-    udps: Vec<Arc<UdpSocket>>,
-    tcp: TcpListener,
-    tcp_listen: SocketAddr,
+    listeners: SipListeners,
     config: SipConfig,
     runtime_provider: RuntimeProvider,
 ) -> Result<()> {
+    let SipListeners { udps, tcp, tls } = listeners;
     anyhow::ensure!(!udps.is_empty(), "start_sip_server_multi requires at least one UDP socket");
+    let tls = match (tls, config.certificate) {
+        (Some(listener), Some(certificate)) => Some((listener, tls::acceptor(certificate)?)),
+        (Some(_), None) => anyhow::bail!("a SIP TLS listener needs a certificate"),
+        (None, _) => None,
+    };
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-    *SIP_CMD_TX.write().unwrap() = Some(cmd_tx.clone());
+    let (inbound, mut queues) = inbound_queues();
+    let max_transactions = config.admission.max_transactions;
+    let admission = Arc::new(Mutex::new(Admission::new(config.admission)));
+    let active_calls = Arc::new(AtomicUsize::new(0));
 
-    let mut initial_pool = Vec::with_capacity(udps.len());
+    let mut udp_pool = Vec::with_capacity(udps.len());
     for sock in udps {
         let addr = sock.local_addr().context("read SIP UDP local_addr")?;
-        initial_pool.push((addr, sock));
+        udp_pool.push((addr, sock));
     }
-    for (sock_idx, (_, udp_recv)) in initial_pool.iter().enumerate() {
-        spawn_udp_recv_loop(sock_idx, udp_recv.clone(), cmd_tx.clone());
-    }
-    let mut actor = SipActor {
-        net: SipNet {
-            cmd_tx: cmd_tx.clone(),
-            udp_pool: Arc::new(Mutex::new(initial_pool)),
-            tcp_writers: Arc::new(Mutex::new(HashMap::new())),
-            peer_conns: Arc::new(Mutex::new(HashMap::new())),
-            advertise: config.advertise,
+    let net = SipNet {
+        cmd_tx: cmd_tx.clone(),
+        inbound,
+        admission: admission.clone(),
+        udp_pool: Arc::new(Mutex::new(udp_pool.clone())),
+        connections: Arc::default(),
+        advertise: config.advertise,
+        tcp_listen: tcp.local_addr().context("read SIP TCP local_addr")?,
+        tls_listen: match &tls {
+            Some((listener, _)) => Some(listener.local_addr().context("read SIP TLS local_addr")?),
+            None => None,
         },
-        tcp_listen,
+        tls_connector: tls::connector(config.extra_ca.as_deref())?,
+    };
+    *SERVICE.write().unwrap() = Some(SipService {
+        cmd_tx: cmd_tx.clone(),
+        admission,
+        active_calls: active_calls.clone(),
+    });
+
+    for (sock_idx, (_, udp)) in udp_pool.into_iter().enumerate() {
+        net.spawn_udp_recv_loop(sock_idx, udp);
+    }
+    net.spawn_accept_loop(tcp, None);
+    if let Some((listener, acceptor)) = tls {
+        net.spawn_accept_loop(listener, Some(acceptor));
+    }
+    spawn_tick_loop(cmd_tx);
+
+    let mut actor = SipActor {
+        net,
         runtime_provider,
-        server_txs: ServerTransactions::new(65_536, 32_000).with_max_ring_ms(config.max_ring_ms),
+        resolver: Arc::new(SipResolver::new(config.dns_server)),
+        server_txs: ServerTransactions::new(max_transactions, 32_000)
+            .with_max_ring_ms(config.max_ring_ms),
         calls: HashMap::new(),
         accepted_invite_by_dialog: HashMap::new(),
         ended_early: HashMap::new(),
+        dispatches: HashMap::new(),
+        active_calls: ActiveCalls::new(MAX_ACTIVE_CALLS),
         client_txs: ClientTransactions::new(65_536),
         resolving: HashMap::new(),
-        explicit_destinations: HashMap::new(),
+        attempts: HashMap::new(),
+        attempt_by_tx: HashMap::new(),
+        explicitly_routed: HashSet::new(),
     };
-
-    spawn_tcp_accept_loop(tcp, actor.net.clone());
-    spawn_tick_loop(cmd_tx);
     crate::asyncrt::spawn(async move {
-        while let Some(cmd) = cmd_rx.recv().await {
-            actor.handle(cmd, crate::asyncrt::mono_ms());
+        loop {
+            crate::asyncrt::select_biased! {
+                "a flood from strangers must not hold up timers, responses or known peers";
+                cmd = cmd_rx.recv() => match cmd {
+                    Some(cmd) => actor.on_command(cmd, crate::asyncrt::mono_ms()),
+                    None => break,
+                },
+                Some(message) = queues.known.recv() => {
+                    actor.on_message(message, crate::asyncrt::mono_ms());
+                }
+                Some(message) = queues.unknown.recv() => {
+                    actor.on_message(message, crate::asyncrt::mono_ms());
+                }
+            }
+            active_calls.store(actor.active_calls.len(), Ordering::Relaxed);
         }
     })
     .detach();
@@ -291,23 +348,15 @@ fn spawn_tick_loop(cmd_tx: mpsc::UnboundedSender<SipCommand>) {
     .detach();
 }
 
-/// Where one inbound message came from.
-struct Inbound {
-    transport: SipTransport,
-    source: SocketAddr,
-    /// The address of ours that it reached.
-    local: SocketAddr,
-    conn_id: Option<u64>,
-    /// Index of the receiving UDP socket. TCP messages have none.
-    sock_idx: Option<usize>,
-}
-
 /// A request whose server transaction is still open.
 struct ServerCall {
     request: SipRequestWire,
     peer: SipPeerWire,
     /// Index of the UDP socket to answer from.
     sock_idx: usize,
+    /// What the transaction takes from the node's capacity, and as whom.
+    class: SourceClass,
+    slots: usize,
     /// Set once an INVITE got a 2xx, to find it again by the ACK.
     accepted_dialog: Option<AckKey>,
 }
@@ -321,69 +370,77 @@ fn ack_key(headers: &[(String, String)], our_tag: &str) -> Option<AckKey> {
     Some((call_id, cseq, our_tag.to_string()))
 }
 
-/// Where the application asked an INVITE to go, for the requests the runtime may
-/// have to send inside the resulting call.
-struct ExplicitDestination {
-    destination: Option<String>,
-    forced_transport: Option<SipTransport>,
+/// How long a server gets to react before the next one is tried.
+const FAILOVER_MS: u64 = 8_000;
+
+/// More calls than one node can carry. It only bounds what a leak could cost.
+const MAX_ACTIVE_CALLS: usize = 65_536;
+
+/// An outbound request and the servers it can go to. Each try is a client
+/// transaction of its own.
+struct Attempt {
+    start: OutboundStart,
+    /// Not tried yet, best first. Emptied once a server reacted to the request.
+    hops: VecDeque<Hop>,
+    /// The transaction of the current try.
+    tx_id: u64,
+    started_ms: u64,
+}
+
+enum Sent {
+    /// A client transaction waits for the response.
+    Started,
+    /// An ACK, which gets no response.
+    Done,
+}
+
+/// Where to send a request that the runtime makes itself.
+enum OwnRoute {
+    Hop(Hop),
+    /// A URI, or else the one in the request.
+    Uri(Option<String>),
+}
+
+/// Index of the UDP socket to answer a message from.
+fn sock_idx(message: &InboundMessage) -> usize {
+    match message.arrival {
+        Arrival::Udp { sock_idx } => sock_idx,
+        Arrival::Connection { .. } => 0,
+    }
 }
 
 /// The single owner of every SIP transaction on this node.
 struct SipActor {
     net: SipNet,
-    tcp_listen: SocketAddr,
     runtime_provider: RuntimeProvider,
+    resolver: Arc<SipResolver>,
     server_txs: ServerTransactions,
     calls: HashMap<u64, ServerCall>,
     accepted_invite_by_dialog: HashMap<AckKey, u64>,
     /// New calls that ended while the Worker's INVITE handler still ran. If it
     /// answers after all, it has to learn that there is no call.
     ended_early: HashMap<u64, (SipRequestWire, SipPeerWire)>,
+    /// The running handlers of server transactions, and whose capacity they use.
+    dispatches: HashMap<u64, SourceClass>,
+    active_calls: ActiveCalls,
     client_txs: ClientTransactions,
     /// Requests that wait for a DNS answer.
-    resolving: HashMap<u64, (OutboundStart, RequestTarget)>,
-    explicit_destinations: HashMap<u64, ExplicitDestination>,
+    resolving: HashMap<u64, OutboundStart>,
+    /// By the id that the application knows the request by.
+    attempts: HashMap<u64, Attempt>,
+    attempt_by_tx: HashMap<u64, u64>,
+    /// INVITE transactions whose destination the application chose. Requests that
+    /// the runtime sends inside the resulting call go the same way.
+    explicitly_routed: HashSet<u64>,
 }
 
 impl SipActor {
-    fn handle(&mut self, cmd: SipCommand, now_ms: u64) {
+    fn admission(&self) -> std::sync::MutexGuard<'_, Admission> {
+        self.net.admission.lock().unwrap()
+    }
+
+    fn on_command(&mut self, cmd: SipCommand, now_ms: u64) {
         match cmd {
-            SipCommand::InboundUdp {
-                sock_idx,
-                bytes,
-                source,
-            } => {
-                if !matches!(sip::datagram(&bytes, 65535), DatagramDecision::Accept) {
-                    return;
-                }
-                let from = Inbound {
-                    transport: SipTransport::Udp,
-                    source,
-                    local: self.net.udp_socket(sock_idx).0,
-                    conn_id: None,
-                    sock_idx: Some(sock_idx),
-                };
-                self.on_message(bytes, from, now_ms);
-            }
-            SipCommand::InboundTcp {
-                conn_id,
-                bytes,
-                source,
-                local_ip,
-            } => {
-                let from = Inbound {
-                    transport: SipTransport::Tcp,
-                    source,
-                    // The port peers can connect to, even on a connection we opened.
-                    local: SocketAddr::new(
-                        local_ip.unwrap_or(self.tcp_listen.ip()),
-                        self.tcp_listen.port(),
-                    ),
-                    conn_id: Some(conn_id),
-                    sock_idx: None,
-                };
-                self.on_message(bytes, from, now_ms);
-            }
             SipCommand::Respond {
                 tx_id,
                 response,
@@ -391,60 +448,106 @@ impl SipActor {
             } => {
                 let _ = reply.send(self.respond(tx_id, response, now_ms));
             }
-            SipCommand::Returned { tx_id, response } => self.on_returned(tx_id, response, now_ms),
+            SipCommand::Returned { tx_id, response } => {
+                if let Some(class) = self.dispatches.remove(&tx_id) {
+                    self.admission().close_dispatch(class);
+                }
+                self.on_returned(tx_id, response, now_ms);
+            }
+            SipCommand::Notified { class } => self.admission().close_dispatch(class),
             SipCommand::SendRequest(start) => self.send_request(start, now_ms),
-            SipCommand::Resolved { id, address } => {
-                let Some((start, mut target)) = self.resolving.remove(&id) else {
+            SipCommand::Resolved { id, hops } => {
+                let Some(start) = self.resolving.remove(&id) else {
                     return;
                 };
-                match address {
-                    Ok(ip) => {
-                        target.host = ip.to_string();
-                        self.start_request(start, target, now_ms);
-                    }
+                match hops {
+                    Ok(hops) => self.start_request(start, hops, now_ms),
                     Err(err) => {
                         outbound::deliver(id, Err(format!("{err:#}")));
                     }
                 }
             }
+            SipCommand::SendFailed { tx_id, error } => {
+                if self.client_txs.is_unanswered(tx_id) {
+                    self.try_next_hop(tx_id, error, now_ms);
+                }
+            }
             SipCommand::Cancel { id } => {
                 // Only an INVITE can be cancelled. Any other request still goes out.
-                if let Some((start, _)) = self.resolving.get(&id) {
+                if let Some(start) = self.resolving.get(&id) {
                     if start.request.method.eq_ignore_ascii_case("INVITE") {
                         self.resolving.remove(&id);
                     }
                 }
-                self.cancel(id, now_ms);
+                if let Some(attempt) = self.attempts.get_mut(&id) {
+                    attempt.hops.clear();
+                    let tx_id = attempt.tx_id;
+                    self.cancel(tx_id, now_ms);
+                }
             }
+            SipCommand::AuthResult {
+                tx_id,
+                source,
+                passed,
+            } => self.on_auth_result(tx_id, &source, passed, now_ms),
             SipCommand::Tick => self.on_tick(now_ms),
         }
     }
 
-    fn on_message(&mut self, bytes: Vec<u8>, from: Inbound, now_ms: u64) {
-        match parse_wire_message(&bytes) {
-            Ok(ParsedSipMessage::Request(req)) => self.on_request(req, from, now_ms),
+    fn on_auth_result(&mut self, tx_id: u64, source: &str, passed: bool, now_ms: u64) {
+        let Some(call) = self.calls.get_mut(&tx_id) else {
+            return;
+        };
+        let Some(address) = source
+            .parse::<SocketAddr>()
+            .ok()
+            .filter(|_| call.peer.remote_address == source)
+        else {
+            return;
+        };
+        let mut admission = self.net.admission.lock().unwrap();
+        admission.on_auth_result(address.ip(), passed, now_ms);
+        if !passed || call.class != SourceClass::Unknown {
+            return;
+        }
+        // A caller who may ring for minutes should not take a stranger's place.
+        admission.close_transaction(call.class, call.slots);
+        call.class = SourceClass::Authenticated;
+        admission.open_transaction(call.class, call.slots);
+        if let Some(class) = self.dispatches.get_mut(&tx_id) {
+            admission.close_dispatch(*class);
+            *class = SourceClass::Authenticated;
+            admission.open_dispatch(*class);
+        }
+    }
+
+    fn on_message(&mut self, message: InboundMessage, now_ms: u64) {
+        match parse_wire_message(&message.bytes) {
+            Ok(ParsedSipMessage::Request(req)) => self.on_request(req, message, now_ms),
             Ok(ParsedSipMessage::Response(mut res)) => {
-                res.peer = Some(self.peer(&from));
-                self.on_response(res, bytes, now_ms);
+                res.peer = Some(self.peer(&message));
+                self.on_response(res, message.bytes, now_ms);
             }
             Err(err) => {
-                tracing::debug!(
-                    %err,
-                    source = %from.source,
-                    transport = from.transport.as_str(),
-                    "ignoring unparseable SIP message"
-                );
+                self.admission().count(DropReason::Malformed);
+                tracing::debug!(%err, source = %message.source, "ignoring unparseable SIP message");
             }
         }
     }
 
-    fn on_request(&mut self, mut req: SipRequestWire, from: Inbound, now_ms: u64) {
+    fn on_request(&mut self, mut req: SipRequestWire, mut from: InboundMessage, now_ms: u64) {
         let via = top_via(&req.headers);
         let fixup = sip::via_fixup(&via.host, via.has_rport, from.source);
         apply_wire_via_fixup(&mut req.headers, &fixup);
+        let (transport, conn_id) = match from.arrival {
+            Arrival::Udp { .. } => (SipTransport::Udp, None),
+            Arrival::Connection {
+                transport, conn_id, ..
+            } => (transport, Some(conn_id)),
+        };
         let target = sip::response_target(
-            from.transport,
-            from.conn_id,
+            transport,
+            conn_id,
             None,
             fixup.received,
             fixup.rport,
@@ -454,6 +557,7 @@ impl SipActor {
         let (call_id, cseq) =
             extract_wire_call_id_and_cseq_num(&req.headers).unwrap_or_default();
         let from_tag = header(&req.headers, "from").and_then(tag_param);
+        let our_tag = header(&req.headers, "to").and_then(tag_param);
         let branch = sip::transaction_branch(
             &via.branch,
             &req.uri,
@@ -465,47 +569,73 @@ impl SipActor {
             Some(port) => format!("{}:{port}", via.host),
             None => via.host,
         };
+        if from.class == SourceClass::Unknown
+            && our_tag.is_some_and(|tag| self.active_calls.contains(&call_id, tag))
+        {
+            from.class = SourceClass::InCall;
+        }
+        if self.server_txs.is_new_request(&branch, &sent_by, &req.method) {
+            let slots = transaction_slots(from.bytes.len());
+            let refused = self.admission().check_request(from.class, slots);
+            if let Err(reason) = refused {
+                self.admission().count(reason);
+                // A flood over UDP invents its sources. Answers would hit bystanders.
+                if transport.is_reliable() || from.class != SourceClass::Unknown {
+                    self.refuse_busy(&req, target, &from);
+                }
+                return;
+            }
+        }
         let outcome = self.server_txs.on_request(
             &branch,
             &sent_by,
             &req.method,
-            from.transport,
+            transport,
             target.clone(),
             now_ms,
         );
         self.on_request_outcome(outcome, req, from, target, now_ms);
     }
 
+    /// Answer `503` without keeping anything about the request.
+    fn refuse_busy(&self, req: &SipRequestWire, target: ResponseTarget, from: &InboundMessage) {
+        let busy = build_wire_synthetic_response(req, 503, &[("Retry-After", "5")]);
+        self.net.send_response(target, busy, sock_idx(from));
+    }
+
     fn on_request_outcome(
         &mut self,
         outcome: ServerTxRequestOutcome,
         mut req: SipRequestWire,
-        from: Inbound,
+        from: InboundMessage,
         target: ResponseTarget,
         now_ms: u64,
     ) {
-        let udp = self.net.udp_socket(from.sock_idx.unwrap_or(0)).1;
         match outcome {
-            ServerTxRequestOutcome::New { tx_id, kind } => {
+            ServerTxRequestOutcome::New { tx_id, .. } => {
                 if header(&req.headers, "to").and_then(tag_param).is_none() {
                     let mut entropy = [0u8; 8];
                     crate::asyncrt::rng("sip.totag").fill_bytes(&mut entropy);
                     req.to_tag = Some(sip::format_tag(entropy));
                 }
                 req.tx_id = tx_id;
+                let slots = transaction_slots(from.bytes.len());
+                self.admission().open_transaction(from.class, slots);
                 self.calls.insert(
                     tx_id,
                     ServerCall {
                         request: req,
                         peer: self.peer(&from),
-                        sock_idx: from.sock_idx.unwrap_or(0),
+                        sock_idx: sock_idx(&from),
+                        class: from.class,
+                        slots,
                         accepted_dialog: None,
                     },
                 );
-                self.on_new_request(tx_id, kind, now_ms);
+                self.on_new_request(tx_id, now_ms);
             }
             ServerTxRequestOutcome::Replay(bytes) => {
-                self.net.send_response(target, bytes, udp);
+                self.net.send_response(target, bytes, sock_idx(&from));
             }
             ServerTxRequestOutcome::AckAbsorbed => {}
             ServerTxRequestOutcome::AckToCore => {
@@ -515,13 +645,18 @@ impl SipActor {
                         self.server_txs.on_ack(invite_tx_id);
                     }
                 }
-                self.notify_worker(req, self.peer(&from));
+                // An ACK opens no transaction, so nothing else limits these.
+                let refused = self.admission().check_request(from.class, 0);
+                match refused {
+                    Ok(()) => self.notify_worker(req, self.peer(&from), from.class),
+                    Err(reason) => self.admission().count(reason),
+                }
             }
             ServerTxRequestOutcome::CancelMatched { invite_tx_id } => {
                 let invite = self.calls.get(&invite_tx_id).map(|call| call.request.clone());
                 req.to_tag = invite.as_ref().and_then(|invite| invite.to_tag.clone());
                 let ok = build_wire_synthetic_response(&req, 200, &[]);
-                self.net.send_response(target, ok, udp);
+                self.net.send_response(target, ok, sock_idx(&from));
                 let Some(invite) = invite else {
                     return;
                 };
@@ -530,18 +665,15 @@ impl SipActor {
                 // came too late, or is a repeat, and the Worker must not see it.
                 if self.submit_response(invite_tx_id, 487, terminated, now_ms) {
                     self.note_early_end(invite_tx_id);
-                    self.notify_worker(req, self.peer(&from));
+                    self.notify_worker(req, self.peer(&from), from.class);
                 }
             }
-            ServerTxRequestOutcome::TableFull => {
-                let busy = build_wire_synthetic_response(&req, 503, &[("Retry-After", "5")]);
-                self.net.send_response(target, busy, udp);
-            }
+            ServerTxRequestOutcome::TableFull => self.refuse_busy(&req, target, &from),
         }
     }
 
     /// Answer a new request, or hand it to the Worker.
-    fn on_new_request(&mut self, tx_id: u64, kind: ServerTxKind, now_ms: u64) {
+    fn on_new_request(&mut self, tx_id: u64, now_ms: u64) {
         let Some(call) = self.calls.get(&tx_id) else {
             return;
         };
@@ -567,21 +699,24 @@ impl SipActor {
             self.submit_response(tx_id, 503, busy, now_ms);
             return;
         };
-        let (request, peer) = (request.clone(), call.peer.clone());
-        if kind == ServerTxKind::Invite {
-            // RFC 3261 §17.2.1: emit 100 Trying at once and cache it in the server
-            // transaction, so a retransmitted INVITE replays it.
-            let trying = build_wire_synthetic_response(&request, 100, &[]);
-            self.submit_response(tx_id, 100, trying, now_ms);
-        }
+        // An INVITE gets its 100 Trying from a timer, if the Worker takes longer than
+        // 200 ms. A flood that is turned away at once thus gets one answer, not two.
+        let (request, peer, class) = (request.clone(), call.peer.clone(), call.class);
+        self.dispatches.insert(tx_id, class);
+        self.admission().open_dispatch(class);
         self.dispatch(runtime, tx_id, request, peer);
     }
 
-    fn peer(&self, from: &Inbound) -> SipPeerWire {
+    fn peer(&self, from: &InboundMessage) -> SipPeerWire {
+        let transport = match from.arrival {
+            Arrival::Udp { .. } => SipTransport::Udp,
+            Arrival::Connection { transport, .. } => transport,
+        };
         SipPeerWire {
-            transport: from.transport.as_str().to_string(),
+            transport: transport.as_str().to_string(),
             remote_address: from.source.to_string(),
-            local_address: self.net.advertised(from.local, from.source.ip()),
+            local_address: self.net.local_address(&from.arrival, from.source.ip()),
+            trusted: from.class == SourceClass::Trusted,
         }
     }
 
@@ -613,16 +748,20 @@ impl SipActor {
     }
 
     /// Run the Worker's `sip()` handler for a request that gets no response from it:
-    /// an ACK, a CANCEL, or the end of a call that the runtime reports.
-    fn notify_worker(&self, req: SipRequestWire, peer: SipPeerWire) {
+    /// an ACK, a CANCEL, or the end of a call that the runtime reports. It uses the
+    /// capacity of `class`.
+    fn notify_worker(&self, req: SipRequestWire, peer: SipPeerWire, class: SourceClass) {
         let Some(runtime) = (self.runtime_provider)() else {
             return;
         };
+        self.admission().open_dispatch(class);
+        let cmd_tx = self.net.cmd_tx.clone();
         crate::asyncrt::spawn(async move {
             let method = req.method.clone();
             if let Err(err) = runtime.sip(None, req, peer).await {
                 tracing::warn!(%method, %err, "SIP handler failed");
             }
+            let _ = cmd_tx.send(SipCommand::Notified { class });
         })
         .detach();
     }
@@ -636,19 +775,47 @@ impl SipActor {
         if let Some(effect) = effect {
             self.on_client_effect(effect, now_ms);
         }
-        match outcome {
+        let (ClientTxResponseOutcome::Provisional { tx_id, .. }
+        | ClientTxResponseOutcome::Final { tx_id, .. }) = outcome
+        else {
+            return;
+        };
+        let Some((id, attempt)) = self.current_attempt(tx_id) else {
+            // The answer of a server that was given up on.
+            self.cancel(tx_id, now_ms);
+            return;
+        };
+        match res.status {
             // A 100 comes from the next hop and says nothing about the call.
-            ClientTxResponseOutcome::Provisional { tx_id, .. } if res.status > 100 => {
-                outbound::deliver(tx_id, Ok(res));
+            100 => {}
+            503 if !attempt.hops.is_empty() => {
+                self.try_next_hop(tx_id, "503 Service Unavailable".to_string(), now_ms);
             }
-            ClientTxResponseOutcome::Final { tx_id, .. } => {
-                if !outbound::deliver(tx_id, Ok(res)) {
-                    // Nobody is left to take the call.
-                    self.cancel(tx_id, now_ms);
+            status => {
+                // Another server would ring the same phone again.
+                attempt.hops.clear();
+                if !(200..300).contains(&status) || cseq_method != "INVITE" {
+                    outbound::deliver(id, Ok(res));
+                } else {
+                    let call_id = extract_wire_call_id_and_cseq_num(&res.headers);
+                    let our_tag = header(&res.headers, "from").and_then(tag_param);
+                    if let (Some((call_id, _)), Some(our_tag)) = (call_id, our_tag) {
+                        self.active_calls.insert(&call_id, our_tag, now_ms);
+                    }
+                    if !outbound::deliver(id, Ok(res)) {
+                        // Nobody is left to take the call.
+                        self.cancel(tx_id, now_ms);
+                    }
                 }
             }
-            ClientTxResponseOutcome::Provisional { .. } | ClientTxResponseOutcome::Absorbed => {}
         }
+    }
+
+    /// The request that `tx_id` is the latest try of.
+    fn current_attempt(&mut self, tx_id: u64) -> Option<(u64, &mut Attempt)> {
+        let id = *self.attempt_by_tx.get(&tx_id)?;
+        let attempt = self.attempts.get_mut(&id)?;
+        (attempt.tx_id == tx_id).then_some((id, attempt))
     }
 
     fn cancel(&mut self, tx_id: u64, now_ms: u64) {
@@ -677,7 +844,8 @@ impl SipActor {
         if let Some((invite, peer)) = ended_early.filter(|_| answered) {
             // The CANCEL overtook the INVITE on its way to the Worker, or the
             // Worker did not act on it. It now believes that the call is up.
-            self.notify_worker(build_synthetic_ending(&invite, Ending::AnsweredTooLate), peer);
+            let ending = build_synthetic_ending(&invite, Ending::AnsweredTooLate);
+            self.notify_worker(ending, peer, SourceClass::InCall);
             return;
         }
         if let Err(err) = self.respond(tx_id, response, now_ms) {
@@ -704,12 +872,18 @@ impl SipActor {
                 call.request.to_tag = Some(tag.to_string());
             }
         }
-        if (200..300).contains(&response.status) && call.request.method == "INVITE" {
-            let our_tag = header(&response.headers, "to").and_then(tag_param).unwrap_or_default();
-            call.accepted_dialog = ack_key(&call.request.headers, our_tag);
-            if let Some(dialog) = &call.accepted_dialog {
-                self.accepted_invite_by_dialog.insert(dialog.clone(), tx_id);
+        let our_tag = header(&response.headers, "to").and_then(tag_param).unwrap_or_default();
+        let call_id = header(&call.request.headers, "call-id").unwrap_or_default();
+        match (call.request.method.as_str(), response.status) {
+            ("INVITE", 200..=299) => {
+                self.active_calls.insert(call_id, our_tag, now_ms);
+                call.accepted_dialog = ack_key(&call.request.headers, our_tag);
+                if let Some(dialog) = &call.accepted_dialog {
+                    self.accepted_invite_by_dialog.insert(dialog.clone(), tx_id);
+                }
             }
+            ("BYE", 200..=299 | 481) => self.active_calls.remove(call_id, our_tag),
+            _ => {}
         }
         Ok(())
     }
@@ -728,12 +902,12 @@ impl SipActor {
 
     fn send_tx_response(&self, tx_id: u64, target: ResponseTarget, bytes: Vec<u8>) {
         let sock_idx = self.calls.get(&tx_id).map_or(0, |call| call.sock_idx);
-        self.net
-            .send_response(target, bytes, self.net.udp_socket(sock_idx).1);
+        self.net.send_response(target, bytes, sock_idx);
     }
 
     /// Work out where a request goes, and start it once that is an address.
     fn send_request(&mut self, start: OutboundStart, now_ms: u64) {
+        let id = start.id;
         let target = sip::request_target(
             start.destination.as_deref(),
             header(&start.request.headers, "route"),
@@ -741,69 +915,118 @@ impl SipActor {
             start.forced_transport,
             estimate_wire_request_len(&start.request),
         );
-        if target_addr(&target).is_some() {
-            self.start_request(start, target, now_ms);
+        let target = match target {
+            Ok(target) => target,
+            Err(err) => {
+                outbound::deliver(id, Err(err.to_string()));
+                return;
+            }
+        };
+        if let Some(hops) = sip_dns::literal_hops(&target) {
+            self.start_request(start, hops, now_ms);
             return;
         }
         // DNS can take seconds, and every call on this node waits for the actor.
-        let (id, host, port) = (start.id, target.host.clone(), target.port);
-        self.resolving.insert(id, (start, target));
-        let cmd_tx = self.net.cmd_tx.clone();
+        self.resolving.insert(id, start);
+        let (cmd_tx, resolver) = (self.net.cmd_tx.clone(), self.resolver.clone());
         crate::asyncrt::spawn(async move {
-            let address = resolve_host(&host, port).await;
-            let _ = cmd_tx.send(SipCommand::Resolved { id, address });
+            let hops = resolver.hops(&target).await;
+            let _ = cmd_tx.send(SipCommand::Resolved { id, hops });
         })
         .detach();
     }
 
-    fn start_request(&mut self, start: OutboundStart, target: RequestTarget, now_ms: u64) {
-        let id = start.id;
-        if let Err(err) = self.try_start_request(start, target, now_ms) {
-            outbound::deliver(id, Err(format!("{err:#}")));
+    fn start_request(&mut self, start: OutboundStart, hops: Vec<Hop>, now_ms: u64) {
+        let attempt = Attempt {
+            tx_id: start.id,
+            start,
+            hops: hops.into(),
+            started_ms: now_ms,
+        };
+        self.try_hops(attempt, "no address to send to".to_string(), now_ms);
+    }
+
+    /// Give up on the server of `tx_id`, and try the next one.
+    fn try_next_hop(&mut self, tx_id: u64, error: String, now_ms: u64) {
+        let Some((id, _)) = self.current_attempt(tx_id) else {
+            return;
+        };
+        let attempt = self.attempts.remove(&id);
+        if let Some(effect) = self.client_txs.abandon(tx_id, now_ms) {
+            self.on_client_effect(effect, now_ms);
+        }
+        if let Some(mut attempt) = attempt {
+            attempt.tx_id = outbound::next_id();
+            self.try_hops(attempt, error, now_ms);
         }
     }
 
-    fn try_start_request(
-        &mut self,
-        start: OutboundStart,
-        target: RequestTarget,
-        now_ms: u64,
-    ) -> Result<()> {
-        let OutboundStart {
-            id,
-            mut request,
-            destination,
-            forced_transport,
-            ring_timeout_ms,
-        } = start;
-        let dest = target_addr(&target).context("SIP request target is not an address")?;
-
-        // Ensure a valid RFC 3261 Via header with a unique z9hG4bK branch is present.
-        let branch = match extract_wire_via_branch(&request.headers) {
-            Some(branch) => branch,
-            None => {
-                let mut entropy = [0u8; 16];
-                crate::asyncrt::rng("sip.branch").fill_bytes(&mut entropy);
-                let branch = sip::format_branch(entropy);
-                let (proto, bound) = match target.transport {
-                    SipTransport::Udp => ("UDP", self.net.outbound_udp(dest.is_ipv6())?.0),
-                    SipTransport::Tcp => ("TCP", self.tcp_listen),
-                };
-                let sent_by = self.net.advertised(bound, dest.ip());
-                let via = format!("SIP/2.0/{proto} {sent_by};branch={branch};rport");
-                request.headers.insert(0, ("Via".to_string(), via));
-                branch
+    /// Start the request at the first hop that works. `error` is why the hop before
+    /// did not, and what the caller gets if none is left.
+    fn try_hops(&mut self, mut attempt: Attempt, mut error: String, now_ms: u64) {
+        let id = attempt.start.id;
+        while let Some(hop) = attempt.hops.pop_front() {
+            // The IPv6 half of the answers is no use to a node without IPv6.
+            let sent_by = match self.net.sent_by(&hop) {
+                Ok(sent_by) => sent_by,
+                Err(err) => {
+                    error = format!("{err:#}");
+                    continue;
+                }
+            };
+            match self.start_on(&attempt, hop, &sent_by, now_ms) {
+                Ok(Sent::Started) => {
+                    self.attempt_by_tx.insert(attempt.tx_id, id);
+                    self.attempts.insert(id, attempt);
+                    return;
+                }
+                Ok(Sent::Done) => return,
+                Err(err) => {
+                    error = format!("{err:#}");
+                    break;
+                }
             }
-        };
+        }
+        outbound::deliver(id, Err(error));
+    }
+
+    fn start_on(
+        &mut self,
+        attempt: &Attempt,
+        hop: Hop,
+        sent_by: &str,
+        now_ms: u64,
+    ) -> Result<Sent> {
+        let (start, tx_id) = (&attempt.start, attempt.tx_id);
+        let mut request = start.request.clone();
+        let mut branch = extract_wire_via_branch(&request.headers);
+        if tx_id != start.id && branch.is_some() {
+            // The application's own Via served for the first try. Each further one
+            // is a new transaction and needs a new branch.
+            let top = request.headers.iter().position(|(name, _)| is_header(name, "via"));
+            top.map(|top| request.headers.remove(top));
+            branch = None;
+        }
+        // Ensure a valid RFC 3261 Via header with a unique z9hG4bK branch is present.
+        let branch = branch.unwrap_or_else(|| {
+            let mut entropy = [0u8; 16];
+            crate::asyncrt::rng("sip.branch").fill_bytes(&mut entropy);
+            let branch = sip::format_branch(entropy);
+            let proto = hop.transport.as_str().to_ascii_uppercase();
+            let via = format!("SIP/2.0/{proto} {sent_by};branch={branch};rport");
+            request.headers.insert(0, ("Via".to_string(), via));
+            branch
+        });
         let bytes = serialize_wire_request(&request)?;
         let (call_id, cseq) =
             extract_wire_call_id_and_cseq_num(&request.headers).unwrap_or_default();
+        let to_tag = header(&request.headers, "to").and_then(tag_param);
 
         // RFC 3261 §17.1.1.2: a 2xx ACK is not a client transaction and gets no response.
         if request.method.eq_ignore_ascii_case("ACK") {
-            self.net.send_request(&target, bytes.clone());
-            let to_tag = header(&request.headers, "to").and_then(tag_param).unwrap_or_default();
-            self.client_txs.on_app_ack(&call_id, cseq, to_tag, target, bytes);
+            self.net.send_request(&hop, bytes.clone(), None);
+            self.client_txs
+                .on_app_ack(&call_id, cseq, to_tag.unwrap_or_default(), hop, bytes);
             let sent = SipResponseWire {
                 status: 200,
                 reason: "OK".to_string(),
@@ -811,57 +1034,65 @@ impl SipActor {
                 body: Vec::new(),
                 peer: None,
             };
-            outbound::deliver(id, Ok(sent));
-            return Ok(());
+            outbound::deliver(start.id, Ok(sent));
+            return Ok(Sent::Done);
         }
 
-        if request.method.eq_ignore_ascii_case("INVITE") {
-            self.explicit_destinations.insert(
-                id,
-                ExplicitDestination {
-                    destination,
-                    forced_transport,
-                },
-            );
+        let ring_timeout_ms = match start.ring_timeout_ms {
+            Some(limit_ms) => {
+                let left_ms = limit_ms.saturating_sub(now_ms - attempt.started_ms);
+                anyhow::ensure!(left_ms > 0 || limit_ms == 0, "SIP request timed out");
+                Some(left_ms)
+            }
+            None => None,
+        };
+        let request_method = request.method.to_ascii_uppercase();
+        if request_method == "BYE" {
+            if let Some(our_tag) = header(&request.headers, "from").and_then(tag_param) {
+                self.active_calls.remove(&call_id, our_tag);
+            }
         }
         let started = self.client_txs.start(
-            id,
+            tx_id,
             ClientRequest {
                 branch,
                 method: request.method,
                 call_id,
                 cseq,
-                target: target.clone(),
+                target: hop.clone(),
                 bytes: bytes.clone(),
                 ring_timeout_ms,
-                in_dialog: header(&request.headers, "to").and_then(tag_param).is_some(),
+                in_dialog: to_tag.is_some(),
+                failover_ms: (!attempt.hops.is_empty()).then_some(FAILOVER_MS),
             },
             now_ms,
         );
-        if let Err(err) = started {
-            self.explicit_destinations.remove(&id);
-            return Err(anyhow!(err));
+        started.map_err(|err| anyhow!(err))?;
+        if start.destination.is_some() || start.forced_transport.is_some() {
+            if request_method == "INVITE" {
+                self.explicitly_routed.insert(tx_id);
+            }
         }
-        self.net.send_request(&target, bytes);
-        Ok(())
+        self.net.send_request(&hop, bytes, Some(tx_id));
+        Ok(Sent::Started)
     }
 
     /// Send a request that the runtime made and whose response nobody waits for.
-    fn send_own_request(
-        &mut self,
-        request: SipRequestWire,
-        destination: Option<String>,
-        forced_transport: Option<SipTransport>,
-        now_ms: u64,
-    ) {
-        let start = OutboundStart {
+    fn send_own_request(&mut self, request: SipRequestWire, route: OwnRoute, now_ms: u64) {
+        let mut start = OutboundStart {
             id: outbound::next_id(),
             request,
-            destination,
-            forced_transport,
+            destination: None,
+            forced_transport: None,
             ring_timeout_ms: None,
         };
-        self.send_request(start, now_ms);
+        match route {
+            OwnRoute::Hop(hop) => self.start_request(start, vec![hop], now_ms),
+            OwnRoute::Uri(uri) => {
+                start.destination = uri;
+                self.send_request(start, now_ms);
+            }
+        }
     }
 
     fn on_tick(&mut self, now_ms: u64) {
@@ -895,7 +1126,8 @@ impl SipActor {
                 self.submit_response(tx_id, 408, timeout, now_ms);
                 if request.method == "INVITE" {
                     self.note_early_end(tx_id);
-                    self.notify_worker(build_synthetic_ending(&request, Ending::RingTimeout), peer);
+                    let ending = build_synthetic_ending(&request, Ending::RingTimeout);
+                    self.notify_worker(ending, peer, SourceClass::InCall);
                 }
             }
             ServerTxEffect::AckTimeout { tx_id } => {
@@ -903,23 +1135,35 @@ impl SipActor {
                     return;
                 };
                 let (request, peer) = (call.request.clone(), call.peer.clone());
+                if let Some((_, _, our_tag)) = &call.accepted_dialog {
+                    let call_id = header(&request.headers, "call-id").unwrap_or_default();
+                    self.active_calls.remove(call_id, our_tag);
+                }
                 if let Some((bye, next_hop)) = build_ack_timeout_bye(&request) {
                     // Without a route, reply to where the call came from: the Contact
                     // of a phone behind NAT is a private address.
-                    let (destination, transport) = match next_hop {
-                        Some(route) => (route, None),
-                        None if peer.transport == "tcp" => {
-                            (peer.remote_address.clone(), Some(SipTransport::Tcp))
-                        }
-                        None => (peer.remote_address.clone(), Some(SipTransport::Udp)),
+                    let back = SipTransport::from_name(&peer.transport)
+                        .zip(peer.remote_address.parse::<SocketAddr>().ok())
+                        .map(|(transport, addr)| Hop {
+                            addr,
+                            transport,
+                            domain: addr.ip().to_string(),
+                        });
+                    let route = match (next_hop, back) {
+                        (None, Some(back)) => OwnRoute::Hop(back),
+                        (next_hop, _) => OwnRoute::Uri(next_hop),
                     };
-                    self.send_own_request(bye, Some(destination), transport, now_ms);
+                    self.send_own_request(bye, route, now_ms);
                 }
-                self.notify_worker(build_synthetic_ending(&request, Ending::AckTimeout), peer);
+                let ending = build_synthetic_ending(&request, Ending::AckTimeout);
+                self.notify_worker(ending, peer, SourceClass::InCall);
             }
             ServerTxEffect::Terminated { tx_id } => {
-                let dialog = self.calls.remove(&tx_id).and_then(|call| call.accepted_dialog);
-                if let Some(dialog) = dialog {
+                let Some(call) = self.calls.remove(&tx_id) else {
+                    return;
+                };
+                self.admission().close_transaction(call.class, call.slots);
+                if let Some(dialog) = call.accepted_dialog {
                     if self.accepted_invite_by_dialog.get(&dialog) == Some(&tx_id) {
                         self.accepted_invite_by_dialog.remove(&dialog);
                     }
@@ -931,7 +1175,7 @@ impl SipActor {
     fn on_client_effect(&mut self, effect: ClientTxEffect, now_ms: u64) {
         match effect {
             ClientTxEffect::SendRequest { target, request } => {
-                self.net.send_request(&target, request);
+                self.net.send_request(&target, request, None);
             }
             ClientTxEffect::SendAck {
                 target,
@@ -939,67 +1183,61 @@ impl SipActor {
                 response,
             } => {
                 if let Some(ack) = build_ack_for_non_2xx(&request, &response) {
-                    self.net.send_request(&target, ack);
+                    self.net.send_request(&target, ack, None);
                 }
             }
             ClientTxEffect::SendCancel { target, invite } => {
                 if let Some(cancel) = build_cancel(&invite) {
-                    let start = OutboundStart {
-                        id: outbound::next_id(),
-                        request: cancel,
-                        destination: None,
-                        forced_transport: None,
-                        ring_timeout_ms: None,
-                    };
                     // It must reach the same hop as its INVITE.
-                    self.start_request(start, target, now_ms);
+                    self.send_own_request(cancel, OwnRoute::Hop(target), now_ms);
                 }
             }
             ClientTxEffect::DiscardAnswer {
                 tx_id,
+                target,
                 invite,
                 response,
                 bye,
-                ..
-            } => self.discard_answer(tx_id, &invite, &response, bye, now_ms),
+            } => {
+                let Some(hangup) = build_answer_hangup(&invite, &response) else {
+                    return;
+                };
+                let explicit = self.explicitly_routed.contains(&tx_id);
+                let route = || match &hangup.next_hop {
+                    None if explicit => OwnRoute::Hop(target.clone()),
+                    next_hop => OwnRoute::Uri(next_hop.clone()),
+                };
+                let (to_ack, to_bye) = (route(), route());
+                self.send_own_request(hangup.ack, to_ack, now_ms);
+                if bye {
+                    self.send_own_request(hangup.bye, to_bye, now_ms);
+                }
+            }
+            ClientTxEffect::Unanswered { tx_id } => {
+                self.try_next_hop(tx_id, "the server did not answer".to_string(), now_ms);
+            }
             ClientTxEffect::Timeout { tx_id } => {
-                outbound::deliver(
-                    tx_id,
-                    Err(format!("SIP client transaction {tx_id} timed out")),
-                );
+                if let Some((id, _)) = self.current_attempt(tx_id) {
+                    let error = format!("SIP client transaction {tx_id} timed out");
+                    outbound::deliver(id, Err(error));
+                }
             }
             ClientTxEffect::Terminated { tx_id } => {
-                self.explicit_destinations.remove(&tx_id);
+                self.explicitly_routed.remove(&tx_id);
+                if let Some((id, _)) = self.current_attempt(tx_id) {
+                    self.attempts.remove(&id);
+                }
+                self.attempt_by_tx.remove(&tx_id);
             }
-        }
-    }
-
-    /// Acknowledge an answer that nobody wants and, if `bye`, hang it up.
-    fn discard_answer(
-        &mut self,
-        tx_id: u64,
-        invite: &[u8],
-        response: &[u8],
-        bye: bool,
-        now_ms: u64,
-    ) {
-        let Some(hangup) = build_answer_hangup(invite, response) else {
-            return;
-        };
-        let explicit = self.explicit_destinations.get(&tx_id);
-        let (destination, transport) = match (hangup.next_hop, explicit) {
-            (Some(route), _) => (Some(route), None),
-            (None, Some(explicit)) => (explicit.destination.clone(), explicit.forced_transport),
-            (None, None) => (None, None),
-        };
-        self.send_own_request(hangup.ack, destination.clone(), transport, now_ms);
-        if bye {
-            self.send_own_request(hangup.bye, destination, transport, now_ms);
         }
     }
 }
 
 #[cfg(test)]
 mod call_tests;
+#[cfg(test)]
+mod network_tests;
+#[cfg(test)]
+mod test_certs;
 #[cfg(test)]
 mod tests;

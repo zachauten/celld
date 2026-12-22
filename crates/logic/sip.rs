@@ -809,6 +809,21 @@ impl ServerTransactions {
         self.table.is_empty()
     }
 
+    /// Whether [`Self::on_request`] would open a transaction, so that a limit can
+    /// be checked first. Repeats, ACKs and matched CANCELs take nothing new.
+    pub fn is_new_request(&self, branch: &str, sent_by: &str, method: &str) -> bool {
+        let is_known = |method: &str| {
+            self.table.contains_key(&ServerTxKey {
+                branch: branch.to_string(),
+                sent_by: sent_by.to_string(),
+                method: method.to_ascii_uppercase(),
+            })
+        };
+        !method.eq_ignore_ascii_case("ACK")
+            && !is_known(method)
+            && !(method.eq_ignore_ascii_case("CANCEL") && is_known("INVITE"))
+    }
+
     /// Process an inbound request against existing server transactions.
     pub fn on_request(
         &mut self,

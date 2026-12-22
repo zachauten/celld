@@ -7369,10 +7369,11 @@ fn op_sip_send_start(
         .is_string()
         .then(|| args.get(3).to_rust_string_lossy(scope));
     let forced_transport = if args.get(4).is_string() {
-        match args.get(4).to_rust_string_lossy(scope).to_lowercase().as_str() {
-            "tcp" => Some(celld_logic::sip::SipTransport::Tcp),
-            "udp" => Some(celld_logic::sip::SipTransport::Udp),
-            _ => None,
+        let name = args.get(4).to_rust_string_lossy(scope);
+        match celld_logic::sip::SipTransport::from_name(&name) {
+            Some(transport) => Some(transport),
+            // Falling back to UDP could send in plaintext what was meant for TLS.
+            None => return loader_throw(scope, &format!("unknown SIP transport {name:?}")),
         }
     } else {
         None

@@ -420,3 +420,15 @@ fn a_challenge_over_udp_is_sent_once_per_invite() {
         assert_eq!(invite(&mut stx, 700), ServerTxRequestOutcome::Replay(b"no".to_vec()));
     }
 }
+
+#[test]
+fn only_a_request_that_opens_a_transaction_counts_as_new() {
+    let (stx, _) = ringing_server(SipTransport::Udp);
+    let is_new = |branch, method| stx.is_new_request(branch, "h", method);
+    assert!(is_new("z9hG4bK-other", "INVITE"));
+    assert!(is_new("z9hG4bK-other", "CANCEL"), "an unmatched CANCEL gets a 481 of its own");
+    assert!(is_new("z9hG4bK-ring", "OPTIONS"));
+    assert!(!is_new("z9hG4bK-ring", "invite"));
+    assert!(!is_new("z9hG4bK-ring", "CANCEL"));
+    assert!(!is_new("z9hG4bK-other", "ACK"));
+}

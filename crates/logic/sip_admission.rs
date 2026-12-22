@@ -179,7 +179,7 @@ impl Default for AdmissionConfig {
 /// How many transaction slots a request takes. A transaction keeps its request,
 /// so a large one has to count for more.
 pub fn transaction_slots(message_bytes: usize) -> usize {
-    1 + message_bytes / 4096
+    1 + message_bytes / 1024
 }
 
 /// How much one failed login costs, in messages.
@@ -370,7 +370,8 @@ impl Admission {
         }
     }
 
-    fn class(&self, source: IpAddr, now_ms: u64) -> SourceClass {
+    /// What is known about `source` from its address alone.
+    pub fn class(&self, source: IpAddr, now_ms: u64) -> SourceClass {
         if self.is_trusted(source) {
             SourceClass::Trusted
         } else if self

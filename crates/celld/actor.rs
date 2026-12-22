@@ -1861,6 +1861,9 @@ impl AppHandle {
             state["drainPins"] =
                 serde_json::to_value(pins).unwrap_or_else(|_| serde_json::json!([]));
         }
+        if let Some(sip) = crate::sip::stats() {
+            state["sip"] = sip.to_json();
+        }
         // Which deployment this node serves, and which ones it is still
         // draining. Nothing else in the process records the version, so
         // this is how an operator learns whether a deploy took.

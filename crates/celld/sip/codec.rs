@@ -253,7 +253,7 @@ fn is_hop_list(name: &str) -> bool {
 }
 
 /// Whether `name` is the header `full`, written out or in compact form (RFC 3261 §7.3.3).
-fn is_header(name: &str, full: &str) -> bool {
+pub(super) fn is_header(name: &str, full: &str) -> bool {
     let compact = match full {
         "via" => "v",
         "from" => "f",

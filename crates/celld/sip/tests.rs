@@ -101,7 +101,7 @@ fn test_sip_udp_ingress_worker() {
         let listen_addr = udp.local_addr().unwrap();
         let tcp = tokio::net::TcpListener::bind(listen_addr).await.unwrap();
 
-        start_sip_server(udp.clone(), tcp, listen_addr, runtime_provider).await.unwrap();
+        start_sip_server(udp.clone(), tcp, runtime_provider).await.unwrap();
 
         // Client sending UDP request
         let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -163,7 +163,7 @@ fn test_sip_tcp_ingress_worker() {
         let listen_addr = udp.local_addr().unwrap();
         let tcp = tokio::net::TcpListener::bind(listen_addr).await.unwrap();
 
-        start_sip_server(udp.clone(), tcp, listen_addr, runtime_provider).await.unwrap();
+        start_sip_server(udp.clone(), tcp, runtime_provider).await.unwrap();
 
         let mut stream = tokio::net::TcpStream::connect(listen_addr).await.unwrap();
         let client_addr = stream.local_addr().unwrap();
@@ -243,7 +243,7 @@ fn test_sip_outbound_send() {
         let listen_addr = udp.local_addr().unwrap();
         let tcp = tokio::net::TcpListener::bind(listen_addr).await.unwrap();
 
-        start_sip_server(udp.clone(), tcp, listen_addr, runtime_provider).await.unwrap();
+        start_sip_server(udp.clone(), tcp, runtime_provider).await.unwrap();
 
         let http_res = runtime
             .fetch(
@@ -299,6 +299,7 @@ fn test_stateless_runtime_sip_direct() {
             transport: "udp".to_string(),
             remote_address: "10.0.0.1:5060".to_string(),
             local_address: "10.0.0.2:5060".to_string(),
+            trusted: false,
         };
 
         let resp = runtime.sip(None, req, peer).await.unwrap().expect("expected response");
@@ -343,6 +344,7 @@ fn test_named_entrypoint_sip() {
             transport: "tcp".to_string(),
             remote_address: "10.0.0.1:5060".to_string(),
             local_address: "10.0.0.2:5060".to_string(),
+            trusted: false,
         };
 
         let resp = runtime.sip(Some("MySipService".to_string()), req, peer).await.unwrap().expect("expected response");
@@ -425,7 +427,7 @@ fn test_sip_b2bua_invite_ack_bye_forwarding() {
         let listen_addr = udp.local_addr().unwrap();
         let tcp = tokio::net::TcpListener::bind(listen_addr).await.unwrap();
 
-        start_sip_server(udp.clone(), tcp, listen_addr, runtime_provider).await.unwrap();
+        start_sip_server(udp.clone(), tcp, runtime_provider).await.unwrap();
 
         let uac = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let uac_addr = uac.local_addr().unwrap();
@@ -538,6 +540,7 @@ fn test_sip_binary_non_utf8_dispatch_roundtrip() {
             transport: "udp".to_string(),
             remote_address: "10.0.0.1:5060".to_string(),
             local_address: "10.0.0.2:5060".to_string(),
+            trusted: false,
         };
 
         let resp = runtime.sip(None, req, peer).await.unwrap().expect("expected response");
@@ -672,7 +675,7 @@ fn test_sip_binary_body_framing_roundtrip() {
         let udp = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let listen_addr = udp.local_addr().unwrap();
         let tcp = tokio::net::TcpListener::bind(listen_addr).await.unwrap();
-        start_sip_server(udp.clone(), tcp, listen_addr, runtime_provider)
+        start_sip_server(udp.clone(), tcp, runtime_provider)
             .await
             .unwrap();
 
@@ -750,9 +753,11 @@ fn test_sip_multi_udp_replies_use_originating_socket_and_split_tcp() {
         assert_ne!(tcp_addr, addr_a);
 
         start_sip_server_multi(
-            vec![udp_a.clone(), udp_b.clone()],
-            tcp,
-            tcp_addr,
+            SipListeners {
+                udps: vec![udp_a.clone(), udp_b.clone()],
+                tcp,
+                tls: None,
+            },
             SipConfig::default(),
             runtime_provider,
         )
@@ -886,9 +891,7 @@ fn test_sip_ipv6_wire_codec_and_b2bua_roundtrip() {
         let udp = Arc::new(tokio::net::UdpSocket::bind("[::1]:0").await.unwrap());
         let listen_addr = udp.local_addr().unwrap();
         let tcp = tokio::net::TcpListener::bind(listen_addr).await.unwrap();
-        start_sip_server_multi(vec![udp], tcp, listen_addr, SipConfig::default(), runtime_provider)
-            .await
-            .unwrap();
+        start_sip_server(udp, tcp, runtime_provider).await.unwrap();
 
         // IPv6 UDP INVITE -> B2BUA send() -> 200 OK
         let uac = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
@@ -995,7 +998,7 @@ async fn recv_tcp_final_sip_response(
 }
 
 #[test]
-fn test_sip_invite_immediate_100_trying_retransmit_replay_and_handler_error_500() {
+fn test_sip_invite_100_trying_retransmit_replay_and_handler_error_500() {
     test_runtime().block_on(async {
         let _sip_guard = TEST_SIP_SERVER_LOCK.lock().await;
         let src = r#"
@@ -1007,7 +1010,7 @@ fn test_sip_invite_immediate_100_trying_retransmit_replay_and_handler_error_500(
                     if (action === "throw") {
                         throw new Error("boom in sip handler");
                     }
-                    await new Promise(resolve => setTimeout(resolve, 120));
+                    await new Promise(resolve => setTimeout(resolve, 600));
                     return new SipResponse(200, "OK", {}, "done");
                 }
             };
@@ -1020,7 +1023,7 @@ fn test_sip_invite_immediate_100_trying_retransmit_replay_and_handler_error_500(
         let udp = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let listen_addr = udp.local_addr().unwrap();
         let tcp = tokio::net::TcpListener::bind(listen_addr).await.unwrap();
-        start_sip_server(udp, tcp, listen_addr, runtime_provider)
+        start_sip_server(udp, tcp, runtime_provider)
             .await
             .unwrap();
 
@@ -1028,17 +1031,17 @@ fn test_sip_invite_immediate_100_trying_retransmit_replay_and_handler_error_500(
         let uac_addr = uac.local_addr().unwrap();
         let mut buf = vec![0u8; 4096];
 
-        // 1. Slow INVITE: 100 Trying must arrive immediately (< 80ms, well before 120ms handler).
+        // 1. Slow INVITE: 100 Trying must arrive after about 200 ms, before the handler ends.
         let invite_ok = format!(
             "INVITE sip:slow@{listen_addr} SIP/2.0\r\nVia: SIP/2.0/UDP {uac_addr};branch=z9hG4bK-100-1;rport\r\nFrom: <sip:uac@test>;tag=u1\r\nTo: <sip:slow@test>\r\nCall-ID: call-100-1\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n"
         );
         uac.send_to(invite_ok.as_bytes(), listen_addr).await.unwrap();
         let (n, _) = crate::asyncrt::timeout(
-            std::time::Duration::from_millis(80),
+            std::time::Duration::from_millis(500),
             uac.recv_from(&mut buf),
         )
         .await
-        .expect("expected immediate 100 Trying on INVITE")
+        .expect("expected 100 Trying while the handler runs")
         .unwrap();
         let first = String::from_utf8_lossy(&buf[..n]);
         assert!(first.starts_with("SIP/2.0 100"), "expected 100 Trying, got: {first}");
@@ -1092,7 +1095,7 @@ fn test_sip_udp_200_ok_retransmits_until_ack_with_different_branch() {
         let udp = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let listen_addr = udp.local_addr().unwrap();
         let tcp = tokio::net::TcpListener::bind(listen_addr).await.unwrap();
-        start_sip_server(udp, tcp, listen_addr, runtime_provider)
+        start_sip_server(udp, tcp, runtime_provider)
             .await
             .unwrap();
 
