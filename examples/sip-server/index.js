@@ -1,4 +1,7 @@
-import { SipResponse } from "celld:sip";
+import { admitCall } from "../sip-common/auth.js";
+
+const ALLOW = "INVITE, ACK, CANCEL, OPTIONS, BYE, REGISTER";
+const CONTACT = "<sip:uas@127.0.0.1:5060>";
 
 const SDP_PAYLOAD = [
   "v=0",
@@ -14,77 +17,25 @@ const SDP_PAYLOAD = [
 export default {
   // Inbound SIP requests (UDP and TCP on port 5060)
   async sip(request, env, ctx) {
-    const method = request.method;
-    const via = request.headers.get("Via");
-    const from = request.headers.get("From");
-    const callId = request.headers.get("Call-ID");
-    const cseq = request.headers.get("CSeq");
+    // Answers OPTIONS and REGISTER, and refuses callers that did not log in.
+    const door = await admitCall(request, env, ALLOW);
+    if (!door.ok) return door.response;
 
-    let to = request.headers.get("To") || "";
-    if (!to.includes(";tag=")) {
-      to += ";tag=celld-uas-tag";
+    switch (request.method) {
+      case "INVITE":
+        return request.createResponse(200, "OK", {
+          "Contact": CONTACT,
+          "Content-Type": "application/sdp",
+        }, SDP_PAYLOAD);
+      case "ACK":
+      case "CANCEL":
+        // Neither takes a response from the application.
+        return;
+      case "BYE":
+        return request.createResponse(200, "OK");
+      default:
+        return request.createResponse(405, "Method Not Allowed", { Allow: ALLOW });
     }
-
-    if (method === "INVITE") {
-      // Return 200 OK with SDP session description
-      return new SipResponse(200, "OK", {
-        "Via": via,
-        "From": from,
-        "To": to,
-        "Call-ID": callId,
-        "CSeq": cseq,
-        "Contact": "<sip:uas@127.0.0.1:5060>",
-        "Content-Type": "application/sdp",
-      }, SDP_PAYLOAD);
-    }
-
-    if (method === "ACK") {
-      // In SIP, 2xx ACK is an end-to-end acknowledgement that takes no response
-      return;
-    }
-
-    if (method === "BYE") {
-      // Confirm call termination
-      return new SipResponse(200, "OK", {
-        "Via": via,
-        "From": from,
-        "To": to,
-        "Call-ID": callId,
-        "CSeq": cseq,
-        "Contact": "<sip:uas@127.0.0.1:5060>",
-      });
-    }
-
-    if (method === "OPTIONS") {
-      return new SipResponse(200, "OK", {
-        "Via": via,
-        "From": from,
-        "To": to,
-        "Call-ID": callId,
-        "CSeq": cseq,
-        "Allow": "INVITE, ACK, CANCEL, OPTIONS, BYE, REGISTER",
-      });
-    }
-
-    if (method === "REGISTER") {
-      return new SipResponse(200, "OK", {
-        "Via": via,
-        "From": from,
-        "To": to,
-        "Call-ID": callId,
-        "CSeq": cseq,
-        "Contact": request.headers.get("Contact") || "<sip:uas@127.0.0.1:5060>",
-        "Expires": "3600",
-      });
-    }
-
-    return new SipResponse(200, "OK", {
-      "Via": via,
-      "From": from,
-      "To": to,
-      "Call-ID": callId,
-      "CSeq": cseq,
-    });
   },
 
   // HTTP entrypoint

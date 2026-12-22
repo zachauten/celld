@@ -1,5 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
-import { SipResponse, SipUri } from "celld:sip";
+import { SipUri } from "celld:sip";
+import { admitCall } from "../sip-common/auth.js";
+
+const ALLOW = "INVITE, ACK, CANCEL, BYE, OPTIONS, INFO, REGISTER";
 
 const SDP_ANSWER = [
   "v=0",
@@ -47,9 +50,7 @@ export class CallSession extends DurableObject {
   async sip(request) {
     try {
       const method = request.method;
-      const via = request.headers.get("Via");
       const from = request.headers.get("From");
-      let to = request.headers.get("To") || "";
       const callId = request.headers.get("Call-ID");
       const cseq = request.headers.get("CSeq");
       const contact = request.headers.get("Contact");
@@ -58,23 +59,29 @@ export class CallSession extends DurableObject {
       if (method === "INVITE") {
         let session = await this._loadSession();
         const now = Date.now();
+        const inCall = Boolean(SipUri.parse(request.headers.get("To"))?.tag);
+        if (inCall !== Boolean(session)) {
+          return inCall
+            ? request.createResponse(481)
+            // Someone else's call with the same Call-ID, or the same one twice.
+            : request.createResponse(482, "Loop Detected");
+        }
+
+        // The Worker has already chosen our tag (see claimCall()).
+        const response = request.createResponse(200, "OK", {
+          "Contact": "<sip:uas@127.0.0.1:5060>",
+          "Content-Type": "application/sdp",
+          "Allow": ALLOW,
+        }, SDP_ANSWER);
 
         if (!session) {
-          // Initial call setup: establish dialog tags and state
-          const randBytes = new Uint8Array(4);
-          crypto.getRandomValues(randBytes);
-          const localTag = "celld-" + Array.from(randBytes, (b) => b.toString(16).padStart(2, "0")).join("");
-          if (!to.includes(";tag=")) {
-            to = `${to};tag=${localTag}`;
-          }
-
           const sdpOffer = await request.text();
 
           session = {
             callId,
             from,
-            to,
-            localTag,
+            to: response.headers.get("To"),
+            localTag: request.toTag,
             contact: contact || null,
             cseq,
             status: "ANSWERED",
@@ -103,27 +110,17 @@ export class CallSession extends DurableObject {
           // re-INVITE (e.g. session refresh / codec update)
           session.cseq = cseq;
           session.eventCount = (session.eventCount || 0) + 1;
-          to = session.to;
           await this._saveSession(session);
         }
 
-        // Return 200 OK with SDP negotiation
-        return new SipResponse(200, "OK", {
-          "Via": via,
-          "From": from,
-          "To": to,
-          "Call-ID": callId,
-          "CSeq": cseq,
-          "Contact": "<sip:uas@127.0.0.1:5060>",
-          "Content-Type": "application/sdp",
-          "Allow": "INVITE, ACK, CANCEL, BYE, OPTIONS, INFO",
-        }, SDP_ANSWER);
+        return response;
       }
 
       // 2. ACK (Completes 3-way handshake)
       if (method === "ACK") {
         const session = await this._loadSession();
-        if (session) {
+        // The BYE of a very short call can get here before the ACK.
+        if (session?.status === "ANSWERED") {
           session.status = "ACTIVE";
           session.connectedAt = session.connectedAt || Date.now();
           session.eventCount = (session.eventCount || 0) + 1;
@@ -168,7 +165,6 @@ export class CallSession extends DurableObject {
         }
 
         return request.createResponse(200, "OK", {
-          "To": session.to || to,
           "Contact": "<sip:uas@127.0.0.1:5060>",
         });
       }
@@ -204,14 +200,7 @@ export class CallSession extends DurableObject {
         return request.createResponse(200, "OK");
       }
 
-      // 5. OPTIONS (Capabilities discovery / keep-alive)
-      if (method === "OPTIONS") {
-        return request.createResponse(200, "OK", {
-          "Allow": "INVITE, ACK, CANCEL, BYE, OPTIONS, INFO",
-        });
-      }
-
-      // 6. INFO (In-dialog signaling, e.g. DTMF)
+      // 5. INFO (In-dialog signaling, e.g. DTMF)
       if (method === "INFO") {
         const session = await this._loadSession();
         if (!session || session.status !== "ACTIVE") {
@@ -333,21 +322,11 @@ export default {
   // Inbound SIP requests on UDP & TCP port 5060
   async sip(request, env, ctx) {
     try {
-      const callId = request.headers.get("Call-ID");
-
-      // Server-level OPTIONS ping (no Call-ID)
-      if (request.method === "OPTIONS" && !callId) {
-        return request.createResponse(200, "OK", {
-          Allow: "INVITE, ACK, CANCEL, BYE, OPTIONS, INFO",
-        });
-      }
-
-      if (!callId) {
-        return request.createResponse(400, "Bad Request", {}, "Missing Call-ID header\r\n");
-      }
+      const door = await admitCall(request, env, ALLOW);
+      if (!door.ok) return door.response;
 
       // Route request directly to the Durable Object cell keyed by Call-ID
-      const id = env.CALL_SESSION.idFromName(callId);
+      const id = env.CALL_SESSION.idFromName(request.callId);
       const stub = env.CALL_SESSION.get(id);
       return await stub.sip(request);
     } catch (err) {

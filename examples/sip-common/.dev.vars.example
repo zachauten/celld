@@ -1,0 +1,18 @@
+# FOR LOCAL DEVELOPMENT ONLY. These values are public: never deploy them.
+# Copy this file to .dev.vars in the directory of a SIP example.
+
+# Signs login nonces and call tags. The same on every node, 16 characters or more.
+SIP_NONCE_SECRET=development-only-not-a-secret
+
+# The realm is part of each password hash below.
+SIP_REALM=celld.local
+
+# alice / alice-dev-only may dial what her list names.
+# bob / bob-dev-only has no list: names and extensions of up to four digits.
+SIP_USERS={"alice":{"ha1":{"SHA-256":"7d301dcf36bf436eb0ccb6e76184c0e565cd0d6b3e41794c9c186e69a5db1691","MD5":"4f246c45d0cae22c1b1dac377d5bc43e"},"dial":["6*","echo","acme","gemini","service","bob"]},"bob":{"ha1":{"SHA-256":"09ab922d36093af1c8077df7a8c5b5399bb96955c457f8baf008a9f6f1135a21","MD5":"19505c627265ede56de3f06ebc4a9819"}}}
+
+# What sources that the operator trusts may dial without a login.
+SIP_TRUNK_DIAL=
+
+# "true" lets anyone call without a login. For SIPp on a private address.
+SIP_OPEN_FOR_TESTING=false

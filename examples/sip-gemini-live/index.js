@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { createMediaSession } from "celld:media";
 import { SipUri } from "celld:sip";
+import { admitCall } from "../sip-common/auth.js";
 
 const ALLOW = "INVITE, ACK, CANCEL, BYE, OPTIONS, REGISTER";
 const DEFAULT_GEMINI_WS_ENDPOINT =
@@ -69,21 +70,22 @@ export class GeminiVoiceCall extends DurableObject {
 
   async sip(request) {
     try {
-      if (request.method === "OPTIONS") {
-        return request.createResponse(200, "OK", {
-          Allow: ALLOW,
-        });
-      }
-
       if (request.method === "INVITE") {
+        const isNew = !this.media;
+        const inCall = Boolean(SipUri.parse(request.headers.get("To"))?.tag);
+        if (isNew === inCall) {
+          return inCall
+            ? request.createResponse(481)
+            // Someone else's call with the same Call-ID, or the same one twice.
+            : request.createResponse(482, "Loop Detected");
+        }
         if (!this.env.GEMINI_API_KEY) {
           console.error("[GeminiVoiceCall.sip] Missing GEMINI_API_KEY");
           return request.createResponse(503, "Service Unavailable", {}, "Missing GEMINI_API_KEY\r\n");
         }
 
         const offerSdp = await request.text();
-        const isNew = !this.media;
-        if (!this.media) {
+        if (isNew) {
           this.media = await createMediaSession({
             codecs: ["pcmu", "pcma"],
             format: "pcm_s16le",
@@ -448,33 +450,15 @@ export class GeminiVoiceCall extends DurableObject {
 
 export default {
   async sip(request, env) {
-    const callId = request.headers.get("Call-ID");
+    const { callId } = request;
     console.log("[Worker.sip]", request.method, request.uri, {
       remote: request.peer?.remoteAddress,
       callId,
     });
 
     try {
-      if (request.method === "OPTIONS") {
-        return request.createResponse(200, "OK", {
-          Allow: ALLOW,
-        });
-      }
-
-      if (request.method === "REGISTER") {
-        const contactHost = request.peer?.localAddress || "127.0.0.1:5060";
-        const contact = request.headers.get("Contact") || `<sip:user@${contactHost}>`;
-        const expires = request.headers.get("Expires") || "3600";
-        return request.createResponse(200, "OK", {
-          Contact: contact,
-          Expires: expires,
-          Allow: ALLOW,
-        });
-      }
-
-      if (!callId) {
-        return request.createResponse(400, "Bad Request", {}, "Missing Call-ID\r\n");
-      }
+      const door = await admitCall(request, env, ALLOW);
+      if (!door.ok) return door.response;
       const stub = env.CALLS.getByName(callId);
       return await stub.sip(request);
     } catch (err) {
