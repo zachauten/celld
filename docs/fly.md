@@ -85,6 +85,14 @@ curl -i "$PUBLIC_URL/.well-known/celld/health"
 
 Once `/.well-known/celld/health` returns `200 {"ok":true}`, set `celld_http_health_check = true` in `terraform.tfvars` and run `tofu apply` so Fly Proxy gates public routing on `celld` readiness (including draining `503` during rolling restarts).
 
+### Restarts and calls
+
+A machine that stops waits up to `celld_sip_drain_max_s` (240 seconds) for its calls. Fly kills a machine 300 seconds after the stop signal, so with the 5 seconds for applications to hang up, `celld_shutdown_total_ms` (40 seconds) and a margin, that is the most it can be. `tofu plan` fails when the sum is too large. See [Stopping a node](services/sip.md#stopping-a-node).
+
+### Real phones and carriers
+
+With more than one machine, this setup is for tests. Its public address belongs to the whole app, and Fly picks a machine for each packet flow, so a `BYE` or a retransmission can reach a machine that does not know the call. That layout is [not supported](services/sip.md#more-than-one-node). For real calls, give each node a public address of its own. On Fly, that means an app with one machine for each node, all on the same bucket and private network.
+
 ## Verify fleet peers and telemetry
 
 ### Check peer connectivity with `celld diagnose`
