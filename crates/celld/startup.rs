@@ -416,7 +416,7 @@ pub fn parse_advertise(value: &str) -> anyhow::Result<Advertise> {
     })
 }
 
-fn is_dns_name(host: &str) -> bool {
+pub(crate) fn is_dns_name(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 253
         && host.split('.').all(|label| {

@@ -1,0 +1,488 @@
+// Copyright 2026 Deno Land Inc. Apache-2.0 license.
+
+//! Call behaviour end to end: a Worker, the actor, and real sockets.
+//!
+//! Cases that wait on 32-second timers are in `crates/logic/tests/` with a fake
+//! clock, and in `examples/sip-load-test/conformance.ts` with SIPp.
+
+use super::tests::{start_stateless_worker, test_runtime, TEST_SIP_SERVER_LOCK};
+use super::*;
+use std::time::Duration;
+
+/// A UDP peer that reads and writes whole SIP messages.
+struct Peer {
+    socket: UdpSocket,
+    addr: SocketAddr,
+}
+
+impl Peer {
+    async fn bind() -> Self {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        Self { socket, addr }
+    }
+
+    async fn send(&self, message: &str, to: SocketAddr) {
+        self.socket.send_to(message.as_bytes(), to).await.unwrap();
+    }
+
+    /// The next message whose first line contains `start`, skipping others.
+    async fn expect(&self, start: &str) -> (String, SocketAddr) {
+        let mut buf = vec![0u8; 8192];
+        let wait = async {
+            loop {
+                let (n, from) = self.socket.recv_from(&mut buf).await.unwrap();
+                let message = String::from_utf8_lossy(&buf[..n]).to_string();
+                if message.lines().next().unwrap().contains(start) {
+                    return (message, from);
+                }
+            }
+        };
+        crate::asyncrt::timeout(Duration::from_secs(5), wait)
+            .await
+            .unwrap_or_else(|_| panic!("no {start:?} arrived"))
+    }
+
+    fn request(&self, method: &str, to: SocketAddr, extra: &str) -> String {
+        let addr = self.addr;
+        format!(
+            "{method} sip:worker@{to} SIP/2.0\r\n\
+             Via: SIP/2.0/UDP {addr};branch=z9hG4bK-{addr};rport\r\n\
+             From: <sip:peer@{addr}>;tag=peer\r\nTo: <sip:worker@{to}>\r\n\
+             Call-ID: call-{addr}\r\nCSeq: 1 {method}\r\n\
+             Contact: <sip:peer@{addr}>\r\n{extra}Content-Length: 0\r\n\r\n"
+        )
+    }
+
+    /// A response to `request`, which keeps its Via, From, Call-ID and CSeq.
+    fn response(&self, request: &str, status: &str) -> String {
+        let kept: String = request
+            .split("\r\n")
+            .filter(|line| ["Via:", "From:", "Call-ID:", "CSeq:"].iter().any(|h| line.starts_with(h)))
+            .map(|line| format!("{line}\r\n"))
+            .collect();
+        let addr = self.addr;
+        format!(
+            "SIP/2.0 {status}\r\n{kept}To: <sip:peer@{addr}>;tag=callee\r\n\
+             Contact: <sip:peer@{addr}>\r\nContent-Length: 0\r\n\r\n"
+        )
+    }
+}
+
+fn line<'a>(message: &'a str, name: &str) -> &'a str {
+    message
+        .split("\r\n")
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(": "))
+        .unwrap_or_else(|| panic!("no {name} in {message}"))
+}
+
+async fn start(runtime: Option<crate::runtime::StatelessRuntime>, config: SipConfig) -> SocketAddr {
+    let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let addr = udp.local_addr().unwrap();
+    let tcp = TcpListener::bind(addr).await.unwrap();
+    let provider: RuntimeProvider = Arc::new(move || runtime.clone());
+    start_sip_server_multi(vec![udp], tcp, addr, config, provider)
+        .await
+        .unwrap();
+    addr
+}
+
+/// Run `body` against a server whose Worker has this `sip(request)` body. The
+/// test's peer is at `request.headers.get("X-Peer")`.
+fn with_worker<F>(sip: &str, body: impl FnOnce(Peer, SocketAddr) -> F)
+where
+    F: std::future::Future<Output = ()>,
+{
+    let src = format!(
+        r#"
+        import {{ send, SipDialog, SipRequest, SipResponse, SipUri }} from "celld:sip";
+        const invite = (request, extra = {{}}) => {{
+            const peer = request.headers.get("X-Peer");
+            return new SipRequest("INVITE", `sip:peer@${{peer}}`, {{
+                headers: {{
+                    From: "<sip:worker@celld.test>;tag=worker",
+                    To: `<sip:peer@${{peer}}>`,
+                    "Call-ID": `out-${{request.callId}}`,
+                    CSeq: "7 INVITE",
+                    ...extra,
+                }},
+            }});
+        }};
+        export default {{
+            async fetch() {{ return new Response("ok"); }},
+            async sip(request, env, ctx) {{ {sip} }},
+        }};
+        "#
+    );
+    test_runtime().block_on(async {
+        let _guard = TEST_SIP_SERVER_LOCK.lock().await;
+        let server = start(Some(start_stateless_worker(&src)), SipConfig::default()).await;
+        body(Peer::bind().await, server).await;
+    });
+}
+
+#[test]
+fn a_sender_cannot_choose_its_received_and_rport_values() {
+    let fixed = |via: &str, source: &str| {
+        let mut headers = vec![("v".to_string(), via.to_string())];
+        let via = top_via(&headers);
+        let fixup = sip::via_fixup(&via.host, via.has_rport, source.parse().unwrap());
+        apply_wire_via_fixup(&mut headers, &fixup);
+        headers.remove(0).1
+    };
+    assert_eq!(
+        fixed("SIP/2.0/UDP 10.0.0.1;received=6.6.6.6;rport=666;branch=z9hG4bK1", "192.0.2.9:40000"),
+        "SIP/2.0/UDP 10.0.0.1;branch=z9hG4bK1;received=192.0.2.9;rport=40000"
+    );
+    // Nothing to correct, but the forged value still goes.
+    assert_eq!(
+        fixed("SIP/2.0/UDP 192.0.2.9:5060;Received=6.6.6.6;branch=z9hG4bK1", "192.0.2.9:5060"),
+        "SIP/2.0/UDP 192.0.2.9:5060;branch=z9hG4bK1"
+    );
+}
+
+#[test]
+fn comma_joined_hops_become_separate_headers() {
+    let raw = b"BYE sip:a@b SIP/2.0\r\nv: SIP/2.0/UDP a;branch=z1, SIP/2.0/UDP b;branch=z2\r\n\
+        Route: <sip:p1;lr>,<sip:p2;lr>\r\nSubject: one, two\r\n\r\n";
+    let Ok(ParsedSipMessage::Request(request)) = parse_wire_message(raw) else {
+        panic!("expected a request");
+    };
+    let vias: Vec<_> = header_values(&request.headers, "via").collect();
+    assert_eq!(vias, ["SIP/2.0/UDP a;branch=z1", "SIP/2.0/UDP b;branch=z2"]);
+    let routes: Vec<_> = header_values(&request.headers, "route").collect();
+    assert_eq!(routes, ["<sip:p1;lr>", "<sip:p2;lr>"]);
+    assert_eq!(header(&request.headers, "subject"), Some("one, two"));
+}
+
+#[test]
+fn advertise_addresses_parse_and_reject_unreachable_ones() {
+    let shown = |value: &str| value.parse::<SipAdvertise>().map(|a| a.host_port(5070));
+    assert_eq!(shown("203.0.113.7").unwrap(), "203.0.113.7:5070");
+    assert_eq!(shown("203.0.113.7:5080").unwrap(), "203.0.113.7:5080");
+    assert_eq!(shown("sip.example.com").unwrap(), "sip.example.com:5070");
+    assert_eq!(shown("sip.example.com:5080").unwrap(), "sip.example.com:5080");
+    assert_eq!(shown("[2001:db8::1]:5080").unwrap(), "[2001:db8::1]:5080");
+    assert_eq!(shown("2001:db8::1").unwrap(), "[2001:db8::1]:5070");
+    for bad in ["", "0.0.0.0", "[::]:5060", "1.2.3.4:0", "a b", "host:port", "host:0"] {
+        assert!(shown(bad).is_err(), "{bad:?} was accepted");
+    }
+}
+
+#[test]
+fn a_wildcard_socket_is_never_advertised_as_such() {
+    test_runtime().block_on(async {
+        let udp = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
+        let bound = udp.local_addr().unwrap();
+        let mut net = SipNet {
+            cmd_tx: mpsc::unbounded_channel().0,
+            udp_pool: Arc::new(Mutex::new(vec![(bound, udp)])),
+            tcp_writers: Arc::default(),
+            peer_conns: Arc::default(),
+            advertise: None,
+        };
+        let loopback = "127.0.0.1".parse().unwrap();
+        assert_eq!(net.advertised(bound, loopback), format!("127.0.0.1:{}", bound.port()));
+
+        net.advertise = Some("203.0.113.7:5080".parse().unwrap());
+        assert_eq!(net.advertised(bound, loopback), "203.0.113.7:5080");
+        // An IPv4 address is no use to an IPv6 peer.
+        let v6_bound = "[::1]:5060".parse().unwrap();
+        assert_eq!(net.advertised(v6_bound, "::1".parse().unwrap()), "[::1]:5060");
+    });
+}
+
+#[test]
+fn requests_without_a_branch_do_not_share_a_transaction() {
+    with_worker(
+        r#"return request.createResponse(200, "OK", { "X-Call": request.callId });"#,
+        |peer, server| async move {
+            for call in ["one", "two"] {
+                let request = peer
+                    .request("OPTIONS", server, "")
+                    .replace(&format!(";branch=z9hG4bK-{}", peer.addr), "")
+                    .replace("Call-ID: call-", &format!("Call-ID: {call}-"));
+                peer.send(&request, server).await;
+                let (response, _) = peer.expect("200").await;
+                assert!(line(&response, "X-Call").starts_with(call), "{response}");
+            }
+        },
+    );
+}
+
+#[test]
+fn no_runtime_gets_a_503() {
+    test_runtime().block_on(async {
+        let _guard = TEST_SIP_SERVER_LOCK.lock().await;
+        let server = start(None, SipConfig::default()).await;
+        for method in ["INVITE", "OPTIONS"] {
+            let peer = Peer::bind().await;
+            peer.send(&peer.request(method, server, ""), server).await;
+            let (response, _) = peer.expect("SIP/2.0").await;
+            assert!(response.starts_with("SIP/2.0 503"), "{response}");
+            assert_eq!(line(&response, "Retry-After"), "5");
+        }
+    });
+}
+
+#[test]
+fn every_response_to_a_request_has_the_same_to_tag() {
+    with_worker(
+        r#"
+        if (request.method === "CANCEL") return request.createResponse(200);
+        await request.reply(180);
+        await request.reply(183);
+        await new Promise(() => {});
+        "#,
+        |peer, server| async move {
+            peer.send(&peer.request("INVITE", server, ""), server).await;
+            let ringing = line(&peer.expect("180").await.0, "To").to_string();
+            assert!(ringing.contains(";tag="), "{ringing}");
+            assert_eq!(line(&peer.expect("183").await.0, "To"), ringing);
+            peer.send(&peer.request("CANCEL", server, ""), server).await;
+            // The CANCEL's own 200 leaves first.
+            let (ok, _) = peer.expect("SIP/2.0").await;
+            assert_eq!(line(&ok, "CSeq"), "1 CANCEL");
+            assert_eq!(line(&ok, "To"), ringing);
+            assert_eq!(line(&peer.expect("487").await.0, "To"), ringing);
+        },
+    );
+}
+
+#[test]
+fn an_answer_after_the_caller_gave_up_is_hung_up() {
+    with_worker(
+        r#"
+        const abort = new AbortController();
+        const sending = send(invite(request), {
+            signal: abort.signal,
+            onProvisional: () => abort.abort(new Error("changed my mind")),
+        });
+        const error = await sending.then(() => null, (e) => e);
+        return request.createResponse(200, "OK", { "X-Error": error?.message });
+        "#,
+        |peer, server| async move {
+            let callee = Peer::bind().await;
+            let extra = format!("X-Peer: {}\r\n", callee.addr);
+            peer.send(&peer.request("OPTIONS", server, &extra), server).await;
+            let (invite, celld) = callee.expect("INVITE").await;
+            callee.send(&callee.response(&invite, "180 Ringing"), celld).await;
+            // `send()` rejects with the abort reason, without waiting for the peer.
+            let (response, _) = peer.expect("200").await;
+            assert_eq!(line(&response, "X-Error"), "changed my mind");
+
+            let (cancel, _) = callee.expect("CANCEL").await;
+            assert_eq!(line(&cancel, "CSeq"), "7 CANCEL");
+            assert_eq!(line(&cancel, "Via"), line(&invite, "Via"));
+            // The phone was picked up at the same moment.
+            callee.send(&callee.response(&invite, "200 OK"), celld).await;
+            let (ack, _) = callee.expect("ACK").await;
+            assert_eq!(line(&ack, "CSeq"), "7 ACK");
+            assert_ne!(line(&ack, "Via"), line(&invite, "Via"));
+            let (bye, _) = callee.expect("BYE").await;
+            assert_eq!(line(&bye, "CSeq"), "8 BYE");
+            assert!(line(&bye, "To").ends_with(";tag=callee"), "{bye}");
+        },
+    );
+}
+
+#[test]
+fn an_invite_is_cancelled_when_its_event_ends() {
+    with_worker(
+        r#"
+        let ringing;
+        const rang = new Promise((resolve) => ringing = resolve);
+        send(invite(request), { onProvisional: ringing }).catch(() => {});
+        await rang;
+        return request.createResponse(200);
+        "#,
+        |peer, server| async move {
+            let callee = Peer::bind().await;
+            let extra = format!("X-Peer: {}\r\n", callee.addr);
+            peer.send(&peer.request("OPTIONS", server, &extra), server).await;
+            let (invite, celld) = callee.expect("INVITE").await;
+            callee.send(&callee.response(&invite, "180 Ringing"), celld).await;
+            peer.expect("200").await;
+            callee.expect("CANCEL").await;
+        },
+    );
+}
+
+#[test]
+fn an_error_in_on_provisional_cancels_the_call() {
+    with_worker(
+        r#"
+        const error = await send(invite(request), {
+            onProvisional: () => { throw new Error("caller is gone"); },
+        }).then(() => null, (e) => e);
+        return request.createResponse(200, "OK", { "X-Error": error?.message });
+        "#,
+        |peer, server| async move {
+            let callee = Peer::bind().await;
+            let extra = format!("X-Peer: {}\r\n", callee.addr);
+            peer.send(&peer.request("OPTIONS", server, &extra), server).await;
+            let (invite, celld) = callee.expect("INVITE").await;
+            callee.send(&callee.response(&invite, "183 Session Progress"), celld).await;
+            assert_eq!(line(&peer.expect("200").await.0, "X-Error"), "caller is gone");
+            callee.expect("CANCEL").await;
+        },
+    );
+}
+
+#[test]
+fn ring_timeout_and_dns_failures_reject_send() {
+    with_worker(
+        r#"
+        const failure = (promise) => promise.then(() => "none", (e) => `${e.name}: ${e.message}`);
+        const timeout = await failure(send(invite(request), { ringTimeoutMs: 300 }));
+        const started = Date.now();
+        const dns = await failure(send(invite(request), { destination: "no-such-host.invalid" }));
+        return request.createResponse(200, "OK", {
+            "X-Timeout": timeout, "X-Dns": dns, "X-Dns-Ms": String(Date.now() - started),
+            "X-Bad": await failure(send(invite(request), { ringTimeoutMs: -1 })),
+        });
+        "#,
+        |peer, server| async move {
+            let callee = Peer::bind().await;
+            let extra = format!("X-Peer: {}\r\n", callee.addr);
+            peer.send(&peer.request("OPTIONS", server, &extra), server).await;
+            let (invite, celld) = callee.expect("INVITE").await;
+            callee.send(&callee.response(&invite, "180 Ringing"), celld).await;
+            callee.expect("CANCEL").await;
+            let (response, _) = peer.expect("200").await;
+            assert!(line(&response, "X-Timeout").starts_with("TimeoutError: "), "{response}");
+            assert!(line(&response, "X-Dns").contains("no-such-host.invalid"), "{response}");
+            assert!(line(&response, "X-Bad").starts_with("TypeError: "), "{response}");
+        },
+    );
+}
+
+#[test]
+fn a_digest_retry_is_a_new_transaction_under_the_same_ring_limit() {
+    with_worker(
+        r#"
+        const result = await send(
+            invite(request, { Via: "SIP/2.0/UDP 127.0.0.1:9;branch=z9hG4bK-mine" }),
+            {
+                destination: request.headers.get("X-Peer"),
+                auth: { username: "u", password: "p" },
+                ringTimeoutMs: 1000,
+            },
+        ).then((r) => String(r.status), (e) => e.name);
+        return request.createResponse(200, "OK", { "X-Result": result });
+        "#,
+        |peer, server| async move {
+            let callee = Peer::bind().await;
+            let extra = format!("X-Peer: {}\r\n", callee.addr);
+            peer.send(&peer.request("OPTIONS", server, &extra), server).await;
+            let (first, celld) = callee.expect("INVITE").await;
+            crate::asyncrt::sleep(Duration::from_millis(400)).await;
+            let challenge = callee.response(&first, "401 Unauthorized").replace(
+                "Contact:",
+                "WWW-Authenticate: Digest realm=\"r\", nonce=\"n\"\r\nContact:",
+            );
+            callee.send(&challenge, celld).await;
+            callee.expect("ACK").await;
+            let (second, _) = callee.expect("INVITE").await;
+            let retried = std::time::Instant::now();
+            assert_ne!(line(&second, "Via"), line(&first, "Via"));
+            assert_eq!(line(&second, "CSeq"), "8 INVITE");
+            callee.send(&callee.response(&second, "180 Ringing"), celld).await;
+            assert_eq!(line(&peer.expect("200").await.0, "X-Result"), "TimeoutError");
+            assert!(retried.elapsed() < Duration::from_millis(850), "{:?}", retried.elapsed());
+        },
+    );
+}
+
+#[test]
+fn dialogs_follow_their_route_set_and_load_without_one() {
+    with_worker(
+        r#"
+        const peer = request.headers.get("X-Peer");
+        const saved = {
+            callId: "c", localParty: "<sip:w@x>;tag=1", remoteParty: "<sip:p@x>;tag=2",
+            remoteTarget: "sip:phone@192.0.2.1:5060", localCSeq: 1,
+        };
+        const old = SipDialog.fromJSON({ ...saved, destination: peer });
+        const loose = SipDialog.fromJSON({
+            ...saved, destination: "192.0.2.1:9", transport: "tcp",
+            routeSet: [`<sip:${peer};lr>`, "<sip:far.invalid;lr>"],
+        });
+        const strict = SipDialog.fromJSON({
+            ...saved, routeSet: [`<sip:${peer}>`, "<sip:far.invalid;lr>"],
+        });
+        for (const dialog of [old, loose, strict]) {
+            await SipDialog.fromJSON(JSON.parse(JSON.stringify(dialog))).bye();
+        }
+        const response = new SipResponse(200, {
+            headers: [["Record-Route", "<sip:b;lr>"], ["Record-Route", "<sip:a;lr>"]],
+        });
+        const outbound = SipDialog.fromClientTransaction(invite(request), response);
+        const inbound = SipDialog.fromServerTransaction(request, request.createResponse(200));
+        return request.createResponse(200, "OK", {
+            "X-Outbound": outbound.routeSet.join(), "X-Inbound": inbound.routeSet.join(),
+            "X-Remote-CSeq": String(inbound.remoteCSeq),
+        });
+        "#,
+        |peer, server| async move {
+            let callee = Peer::bind().await;
+            let extra = format!(
+                "X-Peer: {}\r\nRecord-Route: <sip:a;lr>, <sip:b;lr>\r\n",
+                callee.addr
+            );
+            peer.send(&peer.request("INVITE", server, &extra), server).await;
+            let addr = callee.addr;
+            for (start, routes) in [
+                ("BYE sip:phone@192.0.2.1:5060 ".to_string(), vec![]),
+                (
+                    "BYE sip:phone@192.0.2.1:5060 ".to_string(),
+                    vec![format!("<sip:{addr};lr>"), "<sip:far.invalid;lr>".to_string()],
+                ),
+                (
+                    format!("BYE sip:{addr} "),
+                    vec![
+                        "<sip:far.invalid;lr>".to_string(),
+                        "<sip:phone@192.0.2.1:5060>".to_string(),
+                    ],
+                ),
+            ] {
+                let (bye, celld) = callee.expect("BYE").await;
+                assert!(bye.starts_with(&start), "{bye}");
+                let sent: Vec<_> = bye
+                    .split("\r\n")
+                    .filter_map(|line| line.strip_prefix("Route: "))
+                    .collect();
+                assert_eq!(sent, routes);
+                callee.send(&callee.response(&bye, "200 OK"), celld).await;
+            }
+            let (response, _) = peer.expect("200").await;
+            assert_eq!(line(&response, "X-Outbound"), "<sip:a;lr>,<sip:b;lr>");
+            assert_eq!(line(&response, "X-Inbound"), "<sip:a;lr>,<sip:b;lr>");
+            assert_eq!(line(&response, "X-Remote-CSeq"), "1");
+        },
+    );
+}
+
+#[test]
+fn unread_provisionals_are_bounded_and_the_answer_is_kept() {
+    test_runtime().block_on(async {
+        let guard = OutboundGuard::new();
+        let response = |status, reason: usize| SipResponseWire {
+            status,
+            reason: reason.to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        for n in 0..100 {
+            outbound::deliver(guard.id(), Ok(response(180, n)));
+        }
+        outbound::deliver(guard.id(), Ok(response(200, 100)));
+        outbound::deliver(guard.id(), Ok(response(180, 101)));
+        let mut seen = Vec::new();
+        while let Ok(event) = next_outbound_response(guard.id()).await {
+            seen.push(event.reason);
+        }
+        assert_eq!(seen.len(), 33);
+        assert_eq!((&*seen[0], &*seen[32]), ("68", "100"));
+    });
+}

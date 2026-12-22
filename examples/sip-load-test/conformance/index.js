@@ -110,7 +110,6 @@ export class ConformanceCall extends DurableObject {
       result = await send(invite, {
         signal: this.abort.signal,
         onProvisional: (r) => {
-          if (r.status === 100) return;
           return request.reply(r.status, r.reason, {
             Contact: contact(request),
             "Content-Type": r.headers.get("Content-Type") ?? "text/plain",

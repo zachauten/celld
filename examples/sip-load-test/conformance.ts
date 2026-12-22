@@ -505,7 +505,6 @@ const cases: Case[] = [
   { name: "basic-call-tcp", run: basicCall("t1") },
   {
     name: "ring-40s-inbound",
-    expectFail: { task: "1.1", error: /received 'SIP\/2.0 408/ },
     run: async (ctx) => {
       const a = caller("ring", `z9hG4bK${ctx.callId}`);
       await sipp(ctx, "caller", [
@@ -521,7 +520,6 @@ const cases: Case[] = [
   },
   {
     name: "ring-40s-outbound",
-    expectFail: { task: "1.3", error: /received 'SIP\/2.0 408/ },
     run: async (ctx) => {
       const port = await freePort();
       const a = caller("b2bua", `z9hG4bK${ctx.callId}`);
@@ -546,7 +544,6 @@ const cases: Case[] = [
   },
   {
     name: "cancel-inbound",
-    expectFail: { task: "1.4", error: /never logged CANCEL/ },
     run: async (ctx) => {
       const a = caller("ring-until-cancel", `z9hG4bK${ctx.callId}`);
       await sipp(ctx, "caller", [
@@ -564,7 +561,6 @@ const cases: Case[] = [
   },
   {
     name: "cancel-outbound",
-    expectFail: { task: "1.3", error: /timeout/ },
     run: async (ctx) => {
       const port = await freePort();
       const a = caller("b2bua", `z9hG4bK${ctx.callId}`);
@@ -598,7 +594,6 @@ const cases: Case[] = [
   },
   {
     name: "ringback-relay",
-    expectFail: { task: "1.3", error: /expecting '180'/ },
     run: async (ctx) => {
       const port = await freePort();
       const a = caller("b2bua", `z9hG4bK${ctx.callId}`);
@@ -626,7 +621,6 @@ const cases: Case[] = [
   },
   ...(["u1", "t1"] as const).map((transport): Case => ({
     name: `lost-ack-${transport === "u1" ? "udp" : "tcp"}`,
-    expectFail: { task: "1.4", error: /receive timeout on message/ },
     run: async (ctx) => {
       const a = caller("lost-ack", `z9hG4bK${ctx.callId}`);
       await sipp(ctx, "caller", [
@@ -645,7 +639,6 @@ const cases: Case[] = [
   })),
   {
     name: "record-route",
-    expectFail: { task: "1.5", error: /Failed regexp/ },
     run: async (ctx) => {
       const port = await freePort();
       const near = `<sip:${HOST}:${port};lr>`;
@@ -663,7 +656,6 @@ const cases: Case[] = [
   },
   {
     name: "require-unsupported-420",
-    expectFail: { task: "1.4", error: /expecting '420'/ },
     run: async (ctx) => {
       const a = caller("answer", `z9hG4bK${ctx.callId}`);
       await sipp(ctx, "caller", [

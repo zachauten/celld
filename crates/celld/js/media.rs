@@ -912,6 +912,7 @@ mod tests {
                 ],
                 body: offer_sdp.into_bytes(),
                 tx_id: 1,
+                ..Default::default()
             };
             let peer = crate::sip::SipPeerWire {
                 transport: "udp".to_string(),

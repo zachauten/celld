@@ -3388,6 +3388,7 @@ fn shutdown_accept_failure_test_action() -> Action {
         sip_listen_configured: false,
         sip_udp_listen: Vec::new(),
         sip_tcp_listen: None,
+        sip_advertise: None,
         media_listen: None,
         media_advertise: None,
         media_port_range: None,
@@ -4850,7 +4851,12 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         let runtime_provider: Arc<dyn Fn() -> Option<celld::runtime::StatelessRuntime> + Send + Sync> =
             Arc::new(move || sip_app.runtime.as_ref().map(|r| r.generation().stateless()));
         let udps = sip.udps.into_iter().map(Arc::new).collect();
-        celld::sip::start_sip_server_multi(udps, sip.tcp, sip.tcp_listen, runtime_provider).await?;
+        let config = celld::sip::SipConfig {
+            advertise: settings.sip_advertise.clone(),
+            max_ring_ms: 1_000 * celld::env_vars::positive_or("CELLD_SIP_MAX_RING_S", 600u64)?,
+        };
+        celld::sip::start_sip_server_multi(udps, sip.tcp, sip.tcp_listen, config, runtime_provider)
+            .await?;
     }
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel();
     #[cfg(all(test, celld_internal_tests))]
