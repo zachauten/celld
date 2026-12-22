@@ -5,6 +5,7 @@
 //! The digests here are computed in Rust, so that a mistake in `js/sip.js`
 //! cannot agree with itself.
 
+use super::call_tests::{line, start, Peer};
 use super::tests::{start_stateless_worker, test_runtime};
 use super::*;
 use crate::runtime::StatelessRuntime;
@@ -157,7 +158,7 @@ struct Login {
     password: &'static str,
     algorithm: &'static str,
     method: &'static str,
-    uri: &'static str,
+    uri: String,
     nc: &'static str,
     nonce: String,
 }
@@ -169,7 +170,7 @@ impl Login {
             password: "wonderland",
             algorithm: "SHA-256",
             method: "INVITE",
-            uri: "sip:bob@celld.test",
+            uri: "sip:bob@celld.test".to_string(),
             nc: "00000001",
             nonce: nonce.to_string(),
         }
@@ -373,7 +374,7 @@ fn credentials_must_fit_the_request() {
         let good = Login::alice(&nonce);
         // The same target in another spelling.
         for uri in ["sip:bob@CELLD.test", "sip:bob@celld.test:5060", "sip:bob@celld.test;transport=udp"] {
-            let login = Login { uri, ..good.clone() };
+            let login = Login { uri: uri.to_string(), ..good.clone() };
             assert_passed(&invite(&worker, &login.header()).await, "digest alice");
         }
         for uri in [
@@ -384,7 +385,7 @@ fn credentials_must_fit_the_request() {
             "sips:bob@celld.test",
             "bob",
         ] {
-            let login = Login { uri, ..good.clone() };
+            let login = Login { uri: uri.to_string(), ..good.clone() };
             assert_challenged(&invite(&worker, &login.header()).await, false, false, uri);
         }
         let register = Login { method: "REGISTER", ..good.clone() };
@@ -683,20 +684,60 @@ fn send_answers_the_strongest_challenge_and_our_own_authenticator() {
             "#
         ),
         |worker| async move {
-            let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-            let addr = udp.local_addr().unwrap();
-            let tcp = TcpListener::bind(addr).await.unwrap();
-            let provided = worker.clone();
-            let provider: RuntimeProvider = Arc::new(move || Some(provided.clone()));
-            start_sip_server_multi(vec![udp], tcp, addr, SipConfig::default(), provider)
-                .await
-                .unwrap();
+            let addr = start(Some(worker.clone()), SipConfig::default()).await;
             let mut ask = request("OPTIONS", &[]);
             ask.uri = format!("sip:{addr}");
             let response = worker.sip(None, ask, peer(SOURCE)).await.unwrap().unwrap();
             assert_passed(&response, "digest alice");
         },
     );
+}
+
+/// The limits on the network hear that a Worker accepted a login.
+#[test]
+fn a_login_over_the_network_earns_the_reserved_capacity() {
+    let _guard = test_runtime().block_on(super::tests::TEST_SIP_SERVER_LOCK.lock());
+    // Of the four handlers at a time, strangers may use three.
+    let config = SipConfig {
+        admission: celld_logic::sip_admission::AdmissionConfig {
+            max_dispatches: 4,
+            ..Default::default()
+        },
+        ..SipConfig::default()
+    };
+    let handler =
+        format!(r#"if (request.method !== "REGISTER") await new Promise(() => {{}}); {VERIFY}"#);
+    with_worker(AUTHENTICATOR, &handler, |worker| async move {
+        let server = start(Some(worker), config).await;
+        let phone = Peer::bind().await;
+        let register = phone.request("REGISTER", server, "");
+        phone.send(&register, server).await;
+        let (refused, _) = phone.expect("401").await;
+        let login = Login {
+            method: "REGISTER",
+            uri: register.split(' ').nth(1).unwrap().to_string(),
+            ..Login::alice(quoted(line(&refused, "WWW-Authenticate"), "nonce"))
+        };
+        let extra = format!("Authorization: {}\r\n", login.header());
+        let register = phone.request("REGISTER", server, &extra);
+        phone.send(&register.replace("branch=z9hG4bK", "branch=z9hG4bK2"), server).await;
+        phone.expect("200 digest alice").await;
+
+        let four_running = async {
+            for call in 3..7 {
+                let invite = phone.request("INVITE", server, "");
+                let branch = format!("branch=z9hG4bK{call}");
+                phone.send(&invite.replace("branch=z9hG4bK", &branch), server).await;
+                while stats().unwrap().admission.dispatches != call - 2 {
+                    crate::asyncrt::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }
+        };
+        let limit = std::time::Duration::from_secs(5);
+        crate::asyncrt::timeout(limit, four_running)
+            .await
+            .unwrap_or_else(|_| panic!("{:?}", stats()));
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -871,13 +912,7 @@ fn a_cancel_carries_the_tag_the_worker_claimed_the_call_with() {
             "#
         );
         with_worker("", &handler, |worker| async move {
-            let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-            let server = udp.local_addr().unwrap();
-            let tcp = TcpListener::bind(server).await.unwrap();
-            let provider: RuntimeProvider = Arc::new(move || Some(worker.clone()));
-            start_sip_server_multi(vec![udp], tcp, server, SipConfig::default(), provider)
-                .await
-                .unwrap();
+            let server = start(Some(worker), SipConfig::default()).await;
             let phone = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let addr = phone.local_addr().unwrap();
             let message = |method: &str| {
