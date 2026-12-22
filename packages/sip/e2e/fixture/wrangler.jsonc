@@ -1,0 +1,26 @@
+// examples/sip-pbx with known values, so that the end-to-end tests do not
+// depend on, or touch, the example's .dev.vars. Every value here is fake.
+{
+  "name": "sip-pbx-e2e",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "vars": {
+    "SIP_DOMAIN": "pbx.test",
+    "SIP_CONTACT_HOST": "127.0.0.1",
+    "SIP_NONCE_SECRET": "test-only-nonce-secret",
+    "SIP_MIN_EXPIRES": "2",
+    "ALICE_PASSWORD": "test-alice-password",
+    "BOB_PASSWORD": "test-bob-password",
+    "CARRIER_A_PASSWORD": "test-carrier-password"
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "CALLS", "class_name": "Call" },
+      { "name": "REGISTRAR", "class_name": "Registrar" },
+      { "name": "TRUNKS", "class_name": "Trunk" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Call", "Registrar", "Trunk"] }
+  ]
+}

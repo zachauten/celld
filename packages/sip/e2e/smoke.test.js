@@ -5,14 +5,14 @@ import { fileURLToPath } from "node:url";
 import { startCelld } from "./celld.js";
 import { Peer, token } from "./peer.js";
 
-const EXAMPLE = fileURLToPath(new URL("../../../examples/sip-pbx", import.meta.url));
+const PROJECT = fileURLToPath(new URL("./fixture", import.meta.url));
 
 describe("smoke", () => {
   let celld;
   let peer;
 
   before(async () => {
-    celld = await startCelld(EXAMPLE);
+    celld = await startCelld(PROJECT);
     peer = await Peer.open({ target: celld.sip });
   });
 
@@ -61,20 +61,19 @@ describe("smoke", () => {
   const register = (to) =>
     peer.request("REGISTER", `sip:127.0.0.1:${celld.sipPort}`, { toHeader: `<${to}>` });
 
-  test("REGISTER reaches the Registrar class exported as a const", async () => {
+  test("REGISTER reaches the Registrar class", async () => {
     // The address forms show that celld parses an IP literal as Node does.
     for (const host of ["pbx.test", "127.0.0.1:5060", "[2001:DB8::1]"]) {
       const response = await peer.waitResponse(register(`sip:alice@${host}`));
-      assert.equal(response.status, 200, host);
-      assert.equal(response.get("x-sip-do"), "Registrar");
-      assert.equal(response.get("x-sip-do-name"), "alice@pbx.test");
+      assert.equal(response.status, 401, host);
+      assert.match(response.get("www-authenticate"), /^Digest realm="pbx\.test"/);
     }
   });
 
   test("REGISTER for another domain gets 403", async () => {
     const response = await peer.waitResponse(register("sip:alice@other.test"));
     assert.equal(response.status, 403);
-    assert.equal(response.get("x-sip-do"), null);
+    assert.equal(response.get("www-authenticate"), null);
   });
 
   // The control for the CANCEL test: the same delayed INVITE, not cancelled.

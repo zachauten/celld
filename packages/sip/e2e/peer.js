@@ -159,8 +159,10 @@ export class Peer {
     toHeader = `<${uri}>`,
     headers = [],
     body = "",
+    // The Contact value, or null to send none.
+    contact = `<sip:peer@${this.host}:${this.port}>`,
   } = {}) {
-    const sent = { method, uri, to, callId, cseq, branch, from, toHeader };
+    const sent = { method, uri, to, callId, cseq, branch, from, toHeader, contact };
     this.#transmit(sent, { method, extra: headers, body });
     return sent;
   }
@@ -173,7 +175,7 @@ export class Peer {
       ["To", toHeader],
       ["Call-ID", sent.callId],
       ["CSeq", `${sent.cseq} ${method}`],
-      ["Contact", `<sip:peer@${this.host}:${this.port}>`],
+      ...(sent.contact === null ? [] : [["Contact", sent.contact]]),
       ...extra,
     ];
     this.send(formatMessage(`${method} ${uri} SIP/2.0`, headers, body), sent.to);

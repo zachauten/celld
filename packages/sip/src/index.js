@@ -1,8 +1,9 @@
-// Skeleton of the SIP Durable Object library. The classes are stubs that
-// answer 200 and name the class that answered, so that the end-to-end tests
-// can see which path a request took.
+// The SIP Durable Object library. Call and Trunk are still stubs: Call answers
+// 200 and names the object, so that the end-to-end tests can see which path a
+// request took.
 import { DurableObject } from "cloudflare:workers";
 import { SipUri } from "celld:sip";
+import { createRegistrar } from "./registrar.js";
 import { createRouter } from "./router.js";
 
 export function defineSip(configFn) {
@@ -14,17 +15,11 @@ export function defineSip(configFn) {
       if (SipUri.parse(request.uri)?.user === "delay") {
         await new Promise((resolve) => setTimeout(resolve, 1000));
       }
-      return stubResponse(request, "Call", this.ctx);
+      return stubResponse(request, this.ctx);
     }
 
     async abandon() {
       console.log(`sip: abandon call=${this.ctx.id.name}`);
-    }
-  }
-
-  class SipRegistrar extends DurableObject {
-    async sip(request) {
-      return stubResponse(request, "Registrar", this.ctx);
     }
   }
 
@@ -34,16 +29,16 @@ export function defineSip(configFn) {
 
   return {
     Call: SipCall,
-    Registrar: SipRegistrar,
+    Registrar: createRegistrar(configFn),
     Trunk: SipTrunk,
     router: createRouter(configFn),
     scheduled,
   };
 }
 
-function stubResponse(request, className, ctx) {
+function stubResponse(request, ctx) {
   return request.createResponse(200, "OK", {
-    "X-Sip-Do": className,
+    "X-Sip-Do": "Call",
     "X-Sip-Do-Name": ctx.id.name,
   });
 }

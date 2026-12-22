@@ -6,6 +6,8 @@ export function config(env) {
     // be 0.0.0.0, so the library cannot derive it.
     contactHost: env.SIP_CONTACT_HOST,
     nonceSecret: env.SIP_NONCE_SECRET,
+    // The shortest registration accepted, in seconds. Vars are strings.
+    minExpires: Number(env.SIP_MIN_EXPIRES || 60),
     users: { alice: env.ALICE_PASSWORD, bob: env.BOB_PASSWORD },
     trunks: [
       {
