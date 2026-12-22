@@ -1359,6 +1359,8 @@ impl MediaSessionHandle {
             }
         }
         state.last_rx_mono_ms = crate::asyncrt::mono_ms();
+        // `meta()` takes the same lock.
+        drop(state);
         Ok(self.meta())
     }
 
@@ -3276,6 +3278,34 @@ mod tests {
                 );
                 close_session(session.id, "test");
             }
+        });
+    }
+
+    #[test]
+    fn an_update_returns_and_moves_the_audio() {
+        crate::asyncrt::test_runtime().block_on(async {
+            let (mut old, mut new) = (Peer::open().await, Peer::open().await);
+            let session = talking_session(&mut old, &[]).await;
+            let new_address = format!("127.0.0.1:{}", new.port());
+            let updating = session.clone();
+            let patch = MediaUpdatePatch {
+                remote: Some(new_address.clone()),
+                ..Default::default()
+            };
+            let update = crate::asyncrt::spawn(async move { updating.update(patch).await });
+            let meta = crate::asyncrt::timeout(Duration::from_secs(2), update)
+                .await
+                .expect("update() hung")
+                .unwrap()
+                .unwrap();
+            assert_eq!(meta.remote_address, Some(new_address));
+            new.ssrc = 0x2222_2222;
+            new.talk(&session).await;
+            wait_received(&session, 2).await;
+            old.talk(&session).await;
+            settle().await;
+            assert_eq!(received(&session), 2);
+            close_session(session.id, "test");
         });
     }
 }
