@@ -1,0 +1,741 @@
+// The Call Durable Object, one per call, named after the caller's Call-ID: a
+// back-to-back user agent with leg "a" to the caller and leg "b" to the callee.
+// It never calls respond(), which the Worker does with what sip() returns.
+//
+// A request for the call can arrive while another one waits for the network, so
+// every state change is made without an await in it, and everything that awaits
+// checks `alive(call)` afterwards. The states are inviting, unacked, active and
+// ended; without a stored call the object is idle.
+import { send, SipHeaders, SipRequest } from "celld:sip";
+import { DurableObject } from "cloudflare:workers";
+import {
+  admitInvite,
+  attemptFailure,
+  bLegCallId,
+  callerUri,
+  cdrOf,
+  cseqNumber,
+  failureResponse,
+  gatewayReport,
+  identifyCaller,
+  inviteProblem,
+  matchLeg,
+  maxForwards,
+  nextStep,
+  NOT_FOUND,
+  numberUser,
+  otherSide,
+  PENDING,
+  planAction,
+  UNAVAILABLE,
+  uriCandidate,
+  userAor,
+} from "./core/call.js";
+import { contactValue } from "./core/dialog.js";
+import { hostPort, uriHost } from "./core/gateways.js";
+import { parseUri, tagOf } from "./core/headers.js";
+import { dueNames, nextDue, within } from "./core/timers.js";
+import { Dialog } from "./dialog.js";
+
+// The config can set any of these.
+const DEFAULTS = {
+  setupTimeoutMs: 25_000,
+  ackTimeoutMs: 32_000,
+  leaseRenewMs: 30_000,
+  maxDurationMs: 3_600_000,
+};
+// A request waits 32 seconds for its answer, so a setup must end sooner.
+const MAX_SETUP_MS = 30_000;
+const ALLOW = "INVITE, ACK, CANCEL, BYE, INFO, OPTIONS";
+const CALL = "call";
+
+const random = (bytes = 8) =>
+  Array.from(crypto.getRandomValues(new Uint8Array(bytes)), (b) => b.toString(16).padStart(2, "0"))
+    .join("");
+
+const reply = (request, { status, reason }, headers, body) =>
+  request.createResponse(status, reason, headers ?? {}, body);
+
+const sdpType = (headers) => headers.get("content-type") ?? "application/sdp";
+
+// How the media of a forwarded call flows: `offer` is what leg B is asked,
+// `answer` what leg A is told, `reinvite` handles a new offer from `side`, and
+// `close` releases what the mode holds, at the end of a call or a failed setup.
+const passthrough = {
+  offer: (engine, call, request) => ({ body: request.body, contentType: sdpType(request.headers) }),
+  answer: (engine, call, response) => ({
+    body: response.body,
+    contentType: sdpType(response.headers),
+  }),
+  reinvite: async (engine, call, side, request) => {
+    const to = otherSide(side);
+    const sent = engine.sendOn(call, to, "INVITE", {
+      body: request.body,
+      headers: { "Content-Type": sdpType(request.headers) },
+    });
+    let response;
+    try {
+      response = await within(sent, engine.config.setupTimeoutMs);
+    } catch (error) {
+      // A 2xx that comes too late must still be acknowledged.
+      engine.ctx.waitUntil(sent.then((late) => late.ok && engine.sendOn(call, to, "ACK")).catch(
+        () => {},
+      ));
+      return attemptFailure(error);
+    }
+    if (!response.ok) return failureResponse(response.status, response.reason);
+    engine.dialog(call, to).refresh(response.headers.get("contact"));
+    await engine.sendOn(call, to, "ACK");
+    return {
+      status: 200,
+      reason: "OK",
+      body: response.body,
+      contentType: sdpType(response.headers),
+    };
+  },
+  close: () => {},
+};
+
+/** The media modes by the name that an action gives. */
+export const MEDIA = { passthrough };
+
+/**
+ * The logic of one Call object. It is not the Durable Object itself, so that
+ * none of this can be called over RPC.
+ */
+export class CallEngine {
+  #call; // the stored call, null without one, undefined until read
+  #reinviting = null;
+
+  constructor(ctx, env, configFn, hooks) {
+    this.ctx = ctx;
+    this.env = env;
+    this.configFn = configFn;
+    this.hooks = hooks;
+  }
+
+  get config() {
+    const config = { ...DEFAULTS, ...this.configFn(this.env) };
+    config.setupTimeoutMs = Math.min(config.setupTimeoutMs, MAX_SETUP_MS);
+    return config;
+  }
+
+  /** The one copy of the stored call, or null. */
+  get call() {
+    if (this.#call === undefined) {
+      this.#call = this.ctx.storage.kv.get(CALL) ?? null;
+      // Only a restart leaves this behind: nothing is left to finish the setup.
+      if (this.#call?.state === "inviting") {
+        this.end(this.#call, { status: 500, reason: "interrupted" });
+      }
+    }
+    return this.#call;
+  }
+
+  /** Whether `call` is still the call, and has not ended. */
+  alive(call) {
+    return this.#call === call && call.state !== "ended";
+  }
+
+  /** Persist `call`, unless a newer one has taken its place. */
+  save(call) {
+    if (this.#call === call) this.ctx.storage.kv.put(CALL, call);
+  }
+
+  dialog(call, side) {
+    return new Dialog(call.legs[side].dialog);
+  }
+
+  /** Send a request to one side of the call. */
+  sendOn(call, side, method, { body, headers } = {}) {
+    return this.#sendOnLeg(call, call.legs[side], method, { body, headers });
+  }
+
+  #sendOnLeg(call, leg, method, init = {}) {
+    // Credentials are never stored: a trunk's are read from config each time.
+    const auth = leg.trunk
+      ? this.config.trunks?.find(({ name }) => name === leg.trunk)?.auth
+      : undefined;
+    return new Dialog(leg.dialog).send(method, { ...init, auth, save: () => this.save(call) });
+  }
+
+  // Run `promise` to completion after the response, and log a failure.
+  #background(call, what, promise) {
+    this.ctx.waitUntil(
+      Promise.resolve(promise).catch((error) =>
+        console.warn(`sip: call=${call.callId} ${what}: ${error?.message}`)
+      ),
+    );
+  }
+
+  /**
+   * End the call: BYE the sides in `bye` that have a dialog and have not said
+   * BYE themselves, release the leases and report it. Does nothing the second
+   * time.
+   */
+  end(call, { status, reason, bye = ["a", "b"] }) {
+    if (call.state === "ended") return;
+    call.state = "ended";
+    call.endedAt = Date.now();
+    call.status ??= status;
+    call.reason = reason;
+    call.deadlines = {};
+    const leases = call.leases.splice(0);
+    this.save(call);
+    if (this.#call === call) this.#background(call, "alarm", this.ctx.storage.deleteAlarm());
+    for (const side of bye) {
+      if (call.legs[side] && !call.legs[side].gone) {
+        this.#background(call, `BYE ${side}`, this.sendOn(call, side, "BYE"));
+      }
+    }
+    for (const lease of leases) this.#releaseLease(call, lease);
+    try {
+      MEDIA[call.media]?.close(this, call);
+    } catch (error) {
+      console.error(`sip: call=${call.callId} media close: ${error?.message}`);
+    }
+    const cdr = cdrOf(call);
+    this.#background(call, "onCallEnd", (async () => await this.hooks.onCallEnd(cdr))());
+  }
+
+  async schedule(call) {
+    if (this.#call !== call) return;
+    const due = nextDue(call.deadlines);
+    if (due === null) await this.ctx.storage.deleteAlarm();
+    else await this.ctx.storage.setAlarm(due);
+  }
+
+  #trunk(name) {
+    return this.env.TRUNKS.getByName(name);
+  }
+
+  #releaseLease(call, { trunk, id }) {
+    this.#background(call, `release ${trunk}`, this.#trunk(trunk).release(id));
+  }
+
+  // Give up a lease before the call ends.
+  #release(call, lease) {
+    const at = call.leases.indexOf(lease);
+    if (at < 0) return;
+    call.leases.splice(at, 1);
+    this.save(call);
+    this.#releaseLease(call, lease);
+  }
+
+  // Take a channel of a trunk for this call. The result of acquire(), with the
+  // `lease` if it was given and the call goes on.
+  async #acquire(call, trunk, direction) {
+    // A new id each time, so that two uses of one trunk count twice.
+    const lease = { trunk, id: random() };
+    // Stored first, so that a call that ends meanwhile releases it.
+    call.leases.push(lease);
+    call.deadlines.lease ??= Date.now() + this.config.leaseRenewMs;
+    this.save(call);
+    await this.schedule(call);
+    const result = await this.#trunk(trunk).acquire(lease.id, { direction });
+    if (!this.alive(call)) {
+      // The release of end() may have arrived before the acquire did.
+      this.#releaseLease(call, lease);
+      return { ok: false, status: 487, reason: "Request Terminated" };
+    }
+    if (!result.ok) this.#release(call, lease);
+    return { ...result, lease };
+  }
+
+  /** Where one target of a forward can be reached, best first, or why nowhere. */
+  async #candidates(call, target) {
+    const config = this.config;
+    if (target?.trunk !== undefined) {
+      const user = numberUser(target.number);
+      if (!user) return { refusal: NOT_FOUND };
+      const name = String(target.trunk);
+      const result = await this.#acquire(call, name, "outbound");
+      if (!result.ok) return { refusal: { status: result.status, reason: result.reason } };
+      return {
+        lease: result.lease,
+        candidates: result.gateways.map((gateway) => ({
+          uri: `sip:${user}@${uriHost(gateway)}`,
+          destination: hostPort(gateway),
+          transport: gateway.transport,
+          auth: config.trunks?.find((trunk) => trunk.name === name)?.auth,
+          trunk: name,
+          gateway: gateway.key,
+        })),
+      };
+    }
+    if (target?.user !== undefined) {
+      const aor = userAor(target.user, config.domain);
+      if (!aor) return { refusal: NOT_FOUND };
+      const bindings = await this.env.REGISTRAR.getByName(aor).lookup();
+      const candidates = bindings
+        .filter(({ uri }) => uriCandidate(uri))
+        // To where the REGISTER came from, which a NAT needs.
+        .map(({ uri, destination, transport }) => ({ uri, destination, transport }));
+      return candidates.length ? { candidates } : { refusal: UNAVAILABLE };
+    }
+    const candidate = uriCandidate(target?.uri);
+    if (!candidate) {
+      console.warn(`sip: call=${call.callId} unusable target`);
+      return { refusal: NOT_FOUND };
+    }
+    return { candidates: [{ ...candidate, auth: target.auth }] };
+  }
+
+  /**
+   * Call the targets in order until one answers, all before `deadline`.
+   * `onAnswer(leg)` must store the new leg; it runs before the ACK is sent, so
+   * that a BYE that follows the ACK finds its dialog. Returns `{ leg, response }`
+   * with the answered and acknowledged leg, or `{ status, reason }`.
+   */
+  async dial(call, targets, { offer, from, hops, deadline, onAnswer }) {
+    let failure = UNAVAILABLE;
+    for (const target of targets) {
+      if (!this.alive(call)) break;
+      const { candidates, lease, refusal } = await this.#candidates(call, target);
+      if (refusal) {
+        failure = refusal;
+        continue;
+      }
+      let step = "candidate";
+      for (const candidate of candidates) {
+        if (!this.alive(call)) break;
+        const timeLeft = deadline - Date.now();
+        if (timeLeft <= 0) {
+          failure = { status: 408, reason: "Request Timeout" };
+          step = "stop";
+          break;
+        }
+        const result = await this.#attempt(call, candidate, {
+          offer,
+          from,
+          hops,
+          timeLeft,
+          onAnswer,
+        });
+        if (result.leg) {
+          result.leg.leaseId = lease?.id;
+          this.save(call);
+          return result;
+        }
+        failure = { status: result.status, reason: result.reason };
+        step = nextStep(result.outcome);
+        if (step !== "candidate") break;
+      }
+      if (lease) this.#release(call, lease);
+      if (step === "stop") break;
+    }
+    return failure;
+  }
+
+  // One INVITE to one place.
+  async #attempt(call, candidate, { offer, from, hops, timeLeft, onAnswer }) {
+    const { contactHost } = this.config;
+    call.attempt += 1;
+    const tag = `bleg-${random()}`;
+    const invite = new SipRequest("INVITE", candidate.uri, {
+      headers: {
+        From: `<${from}>;tag=${tag}`,
+        To: `<${candidate.uri}>`,
+        "Call-ID": bLegCallId(call.attempt, call.callId),
+        CSeq: "1 INVITE",
+        "Max-Forwards": String(hops),
+        Contact: contactValue(contactHost, candidate.transport),
+        Allow: ALLOW,
+        "Content-Type": offer.contentType,
+      },
+      body: offer.body,
+    });
+    this.save(call);
+    const options = {
+      destination: candidate.destination,
+      transport: candidate.transport,
+      contactHost,
+    };
+    const legOf = (response) => ({
+      callId: invite.callId,
+      localTag: tag,
+      remoteTag: tagOf(response.headers.get("to")),
+      uri: candidate.uri,
+      trunk: candidate.trunk ?? null,
+      dialog: Dialog.answered(invite, response, options).state,
+    });
+    const report = (result) => {
+      const outcome = candidate.gateway && gatewayReport(result);
+      if (!outcome) return;
+      this.#background(call, "report", this.#trunk(candidate.trunk).report(candidate.gateway, outcome));
+    };
+
+    const sent = send(invite, {
+      destination: candidate.destination,
+      transport: candidate.transport,
+      auth: candidate.auth,
+    });
+    let response;
+    try {
+      response = await within(sent, timeLeft);
+    } catch (error) {
+      const failure = attemptFailure(error);
+      report(error);
+      if (failure.outcome === "timeout") {
+        // send() cannot be cancelled, so an answer can still come.
+        this.ctx.waitUntil(
+          sent.then((late) => late.ok && this.#hangUp(call, legOf(late))).catch((e) =>
+            console.log(`sip: call=${call.callId} late attempt: ${e?.message}`)
+          ),
+        );
+      }
+      return failure;
+    }
+    report(response.status);
+    if (!response.ok) return attemptFailure(response.status, response.reason);
+
+    const leg = legOf(response);
+    if (!this.alive(call)) {
+      this.#background(call, "hang up", this.#hangUp(call, leg));
+      return { outcome: "rejected", status: 487, reason: "Request Terminated" };
+    }
+    onAnswer(leg);
+    // Nothing is awaited from onAnswer to here: the ACK leaves before any BYE.
+    await this.#sendOnLeg(call, leg, "ACK");
+    return { leg, response };
+  }
+
+  // ACK and then BYE an answer that nobody waits for. `leg` is that attempt's
+  // own, which is not one of the call's.
+  async #hangUp(call, leg) {
+    const acked = this.#sendOnLeg(call, leg, "ACK");
+    await acked;
+    await this.#sendOnLeg(call, leg, "BYE");
+  }
+
+  /** Answer a request: the response, or undefined for none. */
+  async sip(request) {
+    if (tagOf(request.headers.get("to"))) return this.#inDialog(request);
+    if (request.method === "INVITE") return this.#invite(request);
+    if (request.method === "ACK") return;
+    return reply(request, { status: 405, reason: "Method Not Allowed" }, { Allow: ALLOW });
+  }
+
+  async #invite(request) {
+    const startedAt = Date.now();
+    const tag = `aleg-${random()}`;
+    const to = `${request.headers.get("to")};tag=${tag}`;
+    const refuse = (refusal, headers) => reply(request, refusal, { To: to, ...headers });
+    const cseq = cseqNumber(request.cseq);
+    const header = (name) => request.headers.get(name);
+
+    let refusal = admitInvite(this.call, cseq) ?? inviteProblem({
+      header,
+      headerValues: (name) => request.headers.getAll(name),
+      bodyLength: request.body.byteLength,
+    });
+    if (refusal) return refuse(refusal);
+
+    const config = this.config;
+    const caller = identifyCaller({ source: request.remoteAddress, from: header("from") }, config);
+    if (caller.status) return refuse(caller);
+    if (caller.kind === "user") {
+      const result = await this.env.REGISTRAR.getByName(caller.aor).authenticate({
+        method: request.method,
+        uri: request.uri,
+        authorization: [
+          ...request.headers.getAll("proxy-authorization"),
+          ...request.headers.getAll("authorization"),
+        ],
+      });
+      // Nothing is stored: the retry, with the same Call-ID, finds us idle.
+      if (result.challenge) {
+        return refuse({ status: 407, reason: "Proxy Authentication Required" }, {
+          "Proxy-Authenticate": result.challenge,
+        });
+      }
+      if (!result.ok) return refuse(result);
+      if (result.username !== caller.name) return refuse({ status: 403, reason: "Forbidden" });
+    }
+
+    // Another INVITE may have got here meanwhile. No await from here to the
+    // save, so that only one takes the call.
+    refusal = admitInvite(this.call, cseq);
+    if (refusal) return refuse(refusal);
+    const call = this.#call = {
+      state: "inviting",
+      callId: request.callId,
+      cseq,
+      // Goes on counting, so that no B-leg Call-ID is used twice.
+      attempt: this.#call?.attempt ?? 0,
+      uri: request.uri,
+      number: parseUri(request.uri)?.user ?? null,
+      from: { kind: caller.kind, name: caller.name },
+      media: null,
+      legs: {},
+      leases: [],
+      // In case the setup never finishes.
+      deadlines: { setup: startedAt + config.setupTimeoutMs + 5_000 },
+      startedAt,
+      answeredAt: null,
+      endedAt: null,
+      status: null,
+      reason: null,
+    };
+    this.save(call);
+
+    const fail = (failure) => {
+      this.end(call, { status: failure.status, reason: failure.reason });
+      return refuse(failure);
+    };
+    try {
+      await this.schedule(call);
+      return await this.#setUp(call, request, { caller, to, tag, fail });
+    } catch (error) {
+      console.error(`sip: call=${call.callId} setup: ${error?.stack ?? error}`);
+      return fail({ status: 500, reason: "Server Internal Error" });
+    }
+  }
+
+  // From an authorized INVITE to the response for leg A.
+  async #setUp(call, request, { caller, to, tag, fail }) {
+    const config = this.config;
+    const deadline = call.startedAt + config.setupTimeoutMs;
+    const over = { status: 487, reason: "Request Terminated" };
+
+    if (caller.kind === "trunk") {
+      const result = await this.#acquire(call, caller.name, "inbound");
+      if (!result.ok) return fail({ status: result.status, reason: result.reason });
+    }
+    if (!this.alive(call)) return fail(over);
+
+    const headers = new SipHeaders(request.headers);
+    headers.delete("authorization");
+    headers.delete("proxy-authorization");
+    const invite = { uri: call.uri, number: call.number, from: { ...call.from }, headers };
+    // A hook that throws or takes too long is a 500 from the caller of this.
+    const action = await within(
+      (async () => await this.hooks.onInvite(invite))(),
+      deadline - Date.now(),
+    );
+    if (!this.alive(call)) return fail(over);
+    const plan = planAction(action, caller, Object.keys(MEDIA));
+    if (plan.invalid) console.error(`sip: call=${call.callId} onInvite returned no action`);
+    if (plan.status) return fail(plan);
+
+    call.media = plan.media;
+    const mode = MEDIA[plan.media];
+    const offer = await mode.offer(this, call, request);
+    const dialed = await this.dial(call, plan.targets, {
+      offer,
+      from: callerUri(caller, request.headers.get("from"), config),
+      hops: maxForwards(request.headers.get("max-forwards")),
+      deadline,
+      onAnswer: (leg) => {
+        call.legs.b = leg;
+        this.save(call);
+      },
+    });
+    if (!this.alive(call)) return fail(over);
+    if (!dialed.leg) return fail(dialed);
+    const answer = await mode.answer(this, call, dialed.response);
+    if (!this.alive(call)) return fail(over);
+    // The callee hung up before the caller was told of the answer.
+    if (dialed.leg.gone) return fail(UNAVAILABLE);
+
+    call.legs.a = {
+      callId: call.callId,
+      localTag: tag,
+      remoteTag: tagOf(request.headers.get("from")),
+      trunk: null,
+      dialog: Dialog.incoming(request, to, config).state,
+    };
+    call.state = "unacked";
+    call.answeredAt = Date.now();
+    call.status = 200;
+    delete call.deadlines.setup;
+    call.deadlines.ack = call.answeredAt + config.ackTimeoutMs;
+    this.save(call);
+    await this.schedule(call);
+
+    return reply(request, { status: 200, reason: "OK" }, [
+      ["To", to],
+      ...request.headers.getAll("record-route").map((value) => ["Record-Route", value]),
+      ["Contact", contactValue(config.contactHost, request.transport)],
+      ["Allow", ALLOW],
+      ["Content-Type", answer.contentType],
+    ], answer.body);
+  }
+
+  async #inDialog(request) {
+    const call = this.call;
+    const side = matchLeg(call, {
+      callId: request.callId,
+      from: request.headers.get("from"),
+      to: request.headers.get("to"),
+    });
+    const ok = () => reply(request, { status: 200, reason: "OK" });
+    const gone = () => reply(request, { status: 481, reason: "Call/Transaction Does Not Exist" });
+
+    if (request.method === "ACK") {
+      if (side) await this.#ack(call, side, cseqNumber(request.cseq));
+      return;
+    }
+    if (!side) return gone();
+    switch (request.method) {
+      case "BYE":
+        // A BYE that crosses ours is in a dialog that we know, so it is fine.
+        if (call.state !== "ended") this.#bye(call, side);
+        return ok();
+      case "INVITE":
+        return call.state === "ended" ? gone() : this.#reinvite(call, side, request);
+      case "INFO":
+        return call.state === "ended" ? gone() : this.#info(call, side, request);
+      case "OPTIONS":
+        return reply(request, { status: 200, reason: "OK" }, { Allow: ALLOW });
+      default:
+        return reply(request, { status: 405, reason: "Method Not Allowed" }, { Allow: ALLOW });
+    }
+  }
+
+  async #ack(call, side, cseq) {
+    // Leg B's ACKs, and the ACKs of a re-INVITE, need nothing: we ACK the other
+    // leg as soon as it answers.
+    if (side !== "a" || call.state !== "unacked" || cseq !== call.cseq) return;
+    call.state = "active";
+    delete call.deadlines.ack;
+    call.deadlines.duration = Date.now() + this.config.maxDurationMs;
+    this.save(call);
+    // The callee hung up while we waited for this.
+    if (call.legs.b?.gone) return this.end(call, { reason: "callee hung up" });
+    await this.schedule(call);
+  }
+
+  #bye(call, side) {
+    call.legs[side].gone = true;
+    this.save(call);
+    // While the call is set up the setup sees this. Before the ACK the caller
+    // cannot be sent a BYE (RFC 3261 §15), so that waits for the ACK.
+    if (call.state === "inviting" || (call.state === "unacked" && side === "b")) return;
+    this.end(call, { reason: side === "a" ? "caller hung up" : "callee hung up" });
+  }
+
+  async #reinvite(call, side, request) {
+    const refuse = (refusal) => reply(request, refusal);
+    if (call.state !== "active" || this.#reinviting === call) return refuse(PENDING);
+    if (!request.body.byteLength) {
+      return refuse({ status: 488, reason: "Not Acceptable Here" });
+    }
+    this.#reinviting = call;
+    let result;
+    try {
+      result = await MEDIA[call.media].reinvite(this, call, side, request);
+    } finally {
+      this.#reinviting = null;
+    }
+    if (!this.alive(call)) {
+      return refuse({ status: 481, reason: "Call/Transaction Does Not Exist" });
+    }
+    if (result.status !== 200) return refuse(result);
+    this.dialog(call, side).refresh(request.headers.get("contact"));
+    this.save(call);
+    return reply(request, result, [
+      ...request.headers.getAll("record-route").map((value) => ["Record-Route", value]),
+      ["Contact", contactValue(this.config.contactHost, request.transport)],
+      ["Content-Type", result.contentType],
+    ], result.body);
+  }
+
+  async #info(call, side, request) {
+    // Before the caller has our answer, only leg B has a dialog.
+    if (call.state === "inviting") return reply(request, PENDING);
+    const type = request.headers.get("content-type");
+    try {
+      const response = await within(
+        this.sendOn(call, otherSide(side), "INFO", {
+          body: request.body,
+          headers: type ? { "Content-Type": type } : {},
+        }),
+        this.config.setupTimeoutMs,
+      );
+      return reply(
+        request,
+        response.ok ? { status: 200, reason: "OK" } : failureResponse(response.status, response.reason),
+      );
+    } catch (error) {
+      return reply(request, attemptFailure(error));
+    }
+  }
+
+  /** The caller never got our 2xx, such as after CANCEL. Does nothing twice. */
+  abandon() {
+    const call = this.call;
+    console.log(`sip: abandon call=${this.ctx.id.name}`);
+    if (!call || call.state === "ended" || call.state === "inviting") return;
+    call.status = 487;
+    call.answeredAt = null;
+    this.end(call, { reason: "cancelled", bye: ["b"] });
+  }
+
+  async alarm() {
+    const call = this.call;
+    if (!call || call.state === "ended") return;
+    const now = Date.now();
+    for (const name of dueNames(call.deadlines, now)) {
+      if (!this.alive(call)) return;
+      if (name === "setup") this.end(call, { status: 408, reason: "setup timed out" });
+      else if (name === "ack") this.end(call, { reason: "no ACK" });
+      else if (name === "duration") this.end(call, { reason: "maximum duration" });
+      else if (name === "lease") this.#renew(call, now);
+    }
+    if (this.alive(call)) await this.schedule(call);
+  }
+
+  #renew(call, now) {
+    if (!call.leases.length) {
+      delete call.deadlines.lease;
+      return;
+    }
+    call.deadlines.lease = now + this.config.leaseRenewMs;
+    this.save(call);
+    for (const { trunk, id } of call.leases) {
+      this.#background(
+        call,
+        `renew ${trunk}`,
+        (async () => {
+          const { ok } = await this.#trunk(trunk).renew(id);
+          if (!ok) console.warn(`sip: call=${call.callId} lease of ${trunk} expired`);
+        })(),
+      );
+    }
+  }
+}
+
+export function createCall(configFn) {
+  return class SipCall extends DurableObject {
+    #engine = new CallEngine(this.ctx, this.env, configFn, this);
+
+    /**
+     * What to do with a call, `invite` being `{ uri, number, from, headers }`
+     * with `from` as `{ kind: "user"|"trunk"|"anonymous", name }`. Override.
+     * Returns `{ action: "reject", status, reason }` or
+     * `{ action: "forward", targets, media: "passthrough" }`, where a target is
+     * `{ uri, auth? }`, `{ user }` or `{ trunk, number }`. An anonymous caller
+     * cannot use a trunk. The `auth` of a `{ uri }` target is not stored, so it
+     * answers the challenge of the INVITE but none later in the dialog.
+     */
+    async onInvite(invite) {
+      return { action: "reject", status: 403, reason: "Forbidden" };
+    }
+
+    /** Called once when a call that reached onInvite or a trunk limit ends. Override. */
+    async onCallEnd(cdr) {}
+
+    sip(request) {
+      return this.#engine.sip(request);
+    }
+
+    abandon() {
+      return this.#engine.abandon();
+    }
+
+    alarm() {
+      return this.#engine.alarm();
+    }
+  };
+}

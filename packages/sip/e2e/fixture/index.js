@@ -1,31 +1,53 @@
-// examples/sip-pbx, plus a user from outside the config, trunks that a test can
-// supply, and an HTTP handler that lets a test call the Registrar and a Trunk
-// as the Call object will.
+// examples/sip-pbx, plus a user from outside the config, trunks and timings
+// that a test can supply, an onInvite that a test can script, and an HTTP
+// handler that lets a test call the Registrar and a Trunk as the Call object
+// does.
 import { buildDigestAuthHeader } from "celld:sip";
 import { config } from "../../../../examples/sip-pbx/config.js";
-import example, { Call, Registrar as Base } from "../../../../examples/sip-pbx/index.js";
+import { Call as ExampleCall } from "../../../../examples/sip-pbx/index.js";
 import { defineSip } from "../../src/index.js";
 
-export { Call };
+// A test knows the ports of its fake peers only when it runs, so it puts its
+// trunks in .dev.vars.
+const sip = defineSip((env) => ({
+  ...config(env),
+  ...(env.E2E_TRUNKS && { trunks: JSON.parse(env.E2E_TRUNKS) }),
+  ...(env.E2E_CALL && JSON.parse(env.E2E_CALL)),
+}));
 
-export class Registrar extends Base {
+export class Call extends sip.Call {
+  // An X-Test-Action header is what to return; without one, as the example does.
+  async onInvite(invite) {
+    const scripted = invite.headers.get("x-test-action");
+    if (!scripted) return ExampleCall.prototype.onInvite.call(this, invite);
+    const seen = {
+      from: invite.from,
+      number: invite.number,
+      uri: invite.uri,
+      credentials: invite.headers.has("proxy-authorization"),
+    };
+    console.log(`e2e invite ${JSON.stringify(seen)}`);
+    if (scripted === "throw") throw new Error("scripted failure");
+    if (scripted === "hang") return new Promise(() => {});
+    return JSON.parse(scripted);
+  }
+
+  async onCallEnd(cdr) {
+    console.log(`e2e cdr ${JSON.stringify(cdr)} e2e-end`);
+  }
+}
+
+export class Registrar extends sip.Registrar {
   async getPassword(aor) {
     return aor.startsWith("carol@") ? "test-carol-password" : super.getPassword(aor);
   }
 }
 
-// A test knows the ports of its fake gateways only when it runs, so it puts its
-// trunks in .dev.vars.
-const trunkSip = defineSip((env) => ({
-  ...config(env),
-  ...(env.E2E_TRUNKS && { trunks: JSON.parse(env.E2E_TRUNKS) }),
-}));
-
-export class Trunk extends trunkSip.Trunk {}
+export class Trunk extends sip.Trunk {}
 
 export default {
-  ...example,
-  scheduled: trunkSip.scheduled,
+  sip: sip.router,
+  scheduled: sip.scheduled,
   async fetch(request, env) {
     const { aor, trunk, method, args = [], ...rest } = await request.json();
     if (trunk) {

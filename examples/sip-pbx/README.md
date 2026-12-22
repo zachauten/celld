@@ -1,8 +1,9 @@
 # SIP PBX
 
 An example of the SIP Durable Object library in `packages/sip`. Phones can
-register as `alice` or `bob`. Calls are not done yet: the Call object gives a
-stub 200 response.
+register as `alice` or `bob` and call each other. A user is challenged for each
+call, a caller that matches a trunk's `sources` is let through, and anyone else
+is refused. Media passes directly between the two ends (passthrough).
 
 A Cron Trigger starts each trunk in `config.js` once a minute. The trunk then
 sends OPTIONS to its gateways every 30 seconds, and registers if it has a
