@@ -192,13 +192,23 @@ function caller(user: string, branch: string) {
       ),
     /** The ACK for a 2xx is its own transaction. */
     ack: () => send(request("ACK", "1", `${branch}ack`, "[last_To:]", [])),
+    /** Another INVITE and its ACK, inside the call. */
+    reinvite: () =>
+      send(
+        request("INVITE", "2", `${branch}re`, "[last_To:]", [
+          "Content-Type: application/sdp",
+        ], sdpLines),
+        'retrans="500"',
+      ),
+    ackReinvite: () =>
+      send(request("ACK", "2", `${branch}reack`, "[last_To:]", [])),
     /** The ACK for a non-2xx belongs to the INVITE transaction. */
     ackFailure: () => send(request("ACK", "1", branch, "[last_To:]", [])),
     cancel: () =>
       send(request("CANCEL", "1", branch, firstTo, []), 'retrans="500"'),
     bye: () =>
       send(
-        request("BYE", "2", `${branch}bye`, "[last_To:]", []),
+        request("BYE", "3", `${branch}bye`, "[last_To:]", []),
         'retrans="500"',
       ),
   };
@@ -726,6 +736,37 @@ const cases: Case[] = [
         pause(200),
         respond("200 OK", { tag: "callee", body: sdpLines }),
         ...calleeHangsUp,
+      ], port);
+      await forwarded(ctx, "ENDED");
+    },
+  },
+  {
+    name: "forward-reinvite",
+    worker: "../sip-call-forward",
+    run: async (ctx) => {
+      const port = await freePort();
+      const a = caller("601", `z9hG4bK${ctx.callId}`);
+      await bridged(ctx, [
+        a.invite([`X-Forward-Target: ${HOST}:${port}`]),
+        recvOptional(100),
+        recv(200),
+        a.ack(),
+        pause(200),
+        a.reinvite(),
+        recvOptional(100),
+        recv(200, "m=audio 10002"),
+        a.ackReinvite(),
+        a.bye(),
+        recv(200),
+      ], [
+        recvRequest("INVITE"),
+        respond("200 OK", { tag: "callee", body: sdpLines }),
+        recvRequest("ACK"),
+        recvRequest("INVITE", 5_000, "CSeq: 2 INVITE.*m=audio 10002"),
+        respond("200 OK", { body: sdpLines }),
+        recvRequest("ACK"),
+        recvRequest("BYE", 5_000, "CSeq: 3 BYE"),
+        respond("200 OK"),
       ], port);
       await forwarded(ctx, "ENDED");
     },

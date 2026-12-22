@@ -49,6 +49,8 @@ export class CallForwarder extends DurableObject {
   dialogs = {};
   /** What cancels the INVITE that each leg is waiting on. */
   pending = {};
+  /** The leg whose INVITE got an answer that it has not confirmed yet. */
+  unconfirmed = null;
 
   async load() {
     if (this.call) return;
@@ -87,38 +89,48 @@ export class CallForwarder extends DurableObject {
 
   async sip(request) {
     const from = request.callId.startsWith(B_PREFIX) ? "b" : "a";
-    // Before the first await, so that a CANCEL always finds it.
-    let abort;
+    const inDialog = Boolean(SipUri.parse(request.headers.get("To"))?.tag);
     if (request.method === "INVITE") {
-      abort = this.pending[from] = new AbortController();
+      if (this.pending[from]) {
+        return inDialog
+          ? request.createResponse(491, "Request Pending")
+          // The same call again, over another path through the network.
+          : request.createResponse(482, "Loop Detected");
+      }
+      // Before the first await, so that a CANCEL always finds it.
+      const abort = this.pending[from] = new AbortController();
+      try {
+        await this.load();
+        if (inDialog) return await this.relay(request, from, abort.signal);
+        if (from === "a" && !this.isLive()) {
+          return await this.forward(request, abort.signal);
+        }
+        return request.createResponse(482, "Loop Detected");
+      } finally {
+        this.pending[from] = null;
+      }
     }
     await this.load();
 
-    const inDialog = Boolean(SipUri.parse(request.headers.get("To"))?.tag);
     switch (request.method) {
-      case "INVITE":
-        if (!inDialog) {
-          return from === "a" && !this.isLive()
-            ? await this.forward(request, abort.signal)
-            : request.createResponse(482, "Loop Detected");
-        }
-        return await this.relay(request, from, abort.signal);
       case "INFO":
         return await this.relay(request, from);
       case "ACK":
         return await this.acknowledge(request, from);
       case "CANCEL":
         this.pending[from]?.abort();
-        // The target may have answered just before the caller gave up. A CANCEL
-        // with a To tag ends a re-INVITE, not the call.
-        if (!inDialog && this.isLive()) {
-          await this.end("CANCELLED", "Caller Cancelled", ["b"]);
+        // The other side may have answered just before the caller gave up.
+        if (this.unconfirmed === from) {
+          // A CANCEL with a To tag ends a re-INVITE, not the call. The other
+          // side still expects its ACK.
+          if (inDialog) await this.confirm(from);
+          else await this.end("CANCELLED", "Caller Cancelled", ["b"]);
         }
         return;
       case "BYE": {
         if (!this.isLive()) return request.createResponse(481);
         // The runtime reports a caller that never confirmed the answer as a
-        // synthetic BYE. It has already hung that leg up.
+        // synthetic BYE. That leg is already down.
         const who = from === "a" ? "Caller" : "Remote";
         const reason = request.synthetic
           ? request.headers.get("Reason")
@@ -215,6 +227,7 @@ export class CallForwarder extends DurableObject {
       a: SipDialog.fromServerTransaction(request, response),
       b: SipDialog.fromClientTransaction(invite, answer, options),
     };
+    this.unconfirmed = "a";
     this.call.status = "ANSWERED";
     this.call.answeredAt = Date.now();
     await Promise.all([
@@ -228,6 +241,10 @@ export class CallForwarder extends DurableObject {
   /** Pass a request within the call to the other leg, and its answer back. */
   async relay(request, from, signal) {
     if (!this.isLive()) return request.createResponse(481);
+    // It overtook the ACK for the last answer. The sender tries again shortly.
+    if (request.method === "INVITE" && this.unconfirmed) {
+      return request.createResponse(491, "Request Pending");
+    }
     const other = this.dialogs[from === "a" ? "b" : "a"];
     const contact = { Contact: this.call.contact };
     let answer;
@@ -236,6 +253,7 @@ export class CallForwarder extends DurableObject {
         headers: { ...contact, ...bodyHeaders(request) },
         body: request.body,
       }, { auth: from === "a" ? this.auth() : undefined, signal });
+      if (request.method === "INVITE" && answer.ok) this.unconfirmed = from;
     } catch (error) {
       if (signal?.aborted) return;
       return request.createResponse(
@@ -255,21 +273,31 @@ export class CallForwarder extends DurableObject {
   /** Confirm an answer. The ACK carries the SDP when the INVITE had none. */
   async acknowledge(request, from) {
     if (!this.isLive()) return;
-    await this.dialogs[from === "a" ? "b" : "a"].ack({
+    await this.confirm(from, {
       headers: bodyHeaders(request),
       body: request.body,
     });
-    if (this.call.status === "ACTIVE") return;
+    // The call may have ended while the ACK was on its way.
+    if (this.call.status !== "ANSWERED") return;
     this.call.status = "ACTIVE";
     this.call.connectedAt = Date.now();
     await this.save();
     this.record();
   }
 
+  async confirm(from, init) {
+    this.unconfirmed = null;
+    await this.dialogs[from === "a" ? "b" : "a"].ack(init);
+  }
+
   /** Close the call and hang up the given legs. */
   async end(status, reason, hangUp = []) {
     const { call, dialogs } = this;
-    const confirmed = call.status === "ACTIVE";
+    // The leg that answered an INVITE and still expects its ACK. A cell that
+    // was evicted in between knows it only from the status.
+    const unconfirmed = this.unconfirmed ??
+      (call.status === "ANSWERED" ? "a" : null);
+    this.unconfirmed = null;
     const start = call.connectedAt ?? call.answeredAt;
     call.status = status;
     call.terminationReason = reason;
@@ -279,8 +307,7 @@ export class CallForwarder extends DurableObject {
     for (const leg of hangUp) {
       this.ctx.waitUntil(
         (async () => {
-          // The target answered, so it expects an ACK before anything else.
-          if (leg === "b" && !confirmed) await dialogs.b.ack();
+          if (unconfirmed && leg !== unconfirmed) await dialogs[leg].ack();
           const auth = leg === "b" ? this.auth() : undefined;
           await dialogs[leg].bye({}, { auth });
         })().catch((error) => {

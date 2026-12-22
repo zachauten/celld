@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { SipRequest, SipResponse, send } from "celld:sip";
+import { SipRequest, SipResponse, SipUri, send } from "celld:sip";
 
 const SDP_ANSWER = [
   "v=0",
@@ -188,6 +188,8 @@ export class CallSession extends DurableObject {
     }
 
     if (method === "CANCEL") {
+      // A CANCEL with a To tag ends a re-INVITE. The call goes on.
+      if (SipUri.parse(to)?.tag) return;
       const session = this.sessions.get(callId) || (await this._loadSession(callId));
       if (session) {
         session.status = "CANCELLED";
