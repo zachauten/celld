@@ -837,3 +837,90 @@ fn a_nonce_counter_is_strict_bounded_and_cleans_up() {
         );
     });
 }
+
+// ---------------------------------------------------------------------------
+// Claiming a call before its first response
+// ---------------------------------------------------------------------------
+
+/// A CANCEL is never challenged. So that a Worker can tell the ones for calls it
+/// let in, it puts a tag of its own in a 100, and finds it in the CANCEL. If the
+/// CANCEL came first, the 100 is refused.
+#[test]
+fn a_cancel_carries_the_tag_the_worker_claimed_the_call_with() {
+    for (claim_after_ms, expected) in [(0, "cancel mine"), (400, "refused")] {
+        let _guard = test_runtime().block_on(super::tests::TEST_SIP_SERVER_LOCK.lock());
+        let handler = format!(
+            r#"
+            const tell = (what) => sip.send(new sip.SipRequest("OPTIONS", "sip:peer", {{
+                headers: {{
+                    From: "<sip:worker@celld.test>;tag=w", To: "<sip:peer@celld.test>",
+                    "Call-ID": crypto.randomUUID(), CSeq: "1 OPTIONS", "X-Told": what,
+                }},
+            }}), {{ destination: request.peer.remoteAddress }}).catch(() => {{}});
+            const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+            if (request.method === "CANCEL") {{
+                if (request.toTag === "mine") await tell(`cancel ${{request.toTag}}`);
+                return;
+            }}
+            await sleep({claim_after_ms});
+            request.toTag = "mine";
+            const To = `${{request.headers.get("To")}};tag=${{request.toTag}}`;
+            try {{ await request.reply(100, "Trying", {{ To }}); }}
+            catch {{ await tell("refused"); return; }}
+            await sleep(1000);
+            "#
+        );
+        with_worker("", &handler, |worker| async move {
+            let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let server = udp.local_addr().unwrap();
+            let tcp = TcpListener::bind(server).await.unwrap();
+            let provider: RuntimeProvider = Arc::new(move || Some(worker.clone()));
+            start_sip_server_multi(vec![udp], tcp, server, SipConfig::default(), provider)
+                .await
+                .unwrap();
+            let phone = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = phone.local_addr().unwrap();
+            let message = |method: &str| {
+                format!(
+                    "{method} sip:bob@celld.test SIP/2.0\r\n\
+                     Via: SIP/2.0/UDP {addr};branch=z9hG4bK-{addr};rport\r\n\
+                     From: <sip:alice@celld.test>;tag=a\r\nTo: <sip:bob@celld.test>\r\n\
+                     Call-ID: {addr}\r\nCSeq: 1 {method}\r\nContent-Length: 0\r\n\r\n"
+                )
+            };
+            let mut buf = vec![0; 8192];
+            let conversation = async {
+                phone.send_to(message("INVITE").as_bytes(), server).await.unwrap();
+                if claim_after_ms == 0 {
+                    // The runtime's own 100 has no tag.
+                    loop {
+                        let (n, _) = phone.recv_from(&mut buf).await.unwrap();
+                        if String::from_utf8_lossy(&buf[..n]).contains(";tag=mine") {
+                            break;
+                        }
+                    }
+                }
+                phone.send_to(message("CANCEL").as_bytes(), server).await.unwrap();
+                loop {
+                    let (n, _) = phone.recv_from(&mut buf).await.unwrap();
+                    let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if let Some(told) = text.split("X-Told: ").nth(1) {
+                        return told.lines().next().unwrap().to_string();
+                    }
+                }
+            };
+            let limit = std::time::Duration::from_secs(5);
+            let told = crate::asyncrt::timeout(limit, conversation).await.expect("an answer");
+            assert_eq!(told, expected);
+        });
+    }
+}
+
+#[test]
+fn a_ringing_timeout_carries_our_tag_too() {
+    let invite = request("INVITE", &[("CSeq", "3 INVITE")]);
+    let cancel = build_synthetic_ending(&invite, Ending::RingTimeout);
+    assert_eq!(cancel.to_tag, invite.to_tag);
+    // A tag in To would mean the end of a re-INVITE, not of the call.
+    assert_eq!(header(&cancel.headers, "to"), Some("<sip:bob@celld.test>"));
+}

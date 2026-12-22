@@ -722,6 +722,8 @@ pub(super) fn build_synthetic_ending(invite: &SipRequestWire, ending: Ending) ->
         ],
     );
     request.synthetic = true;
+    // The To of a CANCEL has no tag, but the Worker still learns which it was.
+    request.to_tag = invite.to_tag.clone().filter(|_| !answered);
     request
 }
 
