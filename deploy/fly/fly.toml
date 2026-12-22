@@ -3,7 +3,8 @@
 
 primary_region = "iad"
 kill_signal = "SIGTERM"
-kill_timeout = "60s"
+# CELLD_SIP_DRAIN_MAX_S, 5s for calls to hang up, CELLD_SHUTDOWN_TOTAL_MS and a margin.
+kill_timeout = "80s"
 
 [build]
   dockerfile = "Dockerfile"
@@ -56,6 +57,9 @@ kill_timeout = "60s"
   CELLD_DURABILITY = "fleet"
   CELLD_TRUST_FORWARDED_HEADERS = "1"
   CELLD_SHUTDOWN_TOTAL_MS = "40000"
+  CELLD_SIP_DRAIN_MAX_S = "15"
+  # The test runner sends every call from one private address.
+  CELLD_SIP_TRUSTED = "fdaa::/16"
   CELLD_TTL_MS = "10000"
   CELLD_IDLE_EVICT_S = "30"
   CELLD_REBALANCE_INTERVAL_MS = "5000"
