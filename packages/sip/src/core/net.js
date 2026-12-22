@@ -7,7 +7,7 @@ const IPV4 = new RegExp(`^${OCTET}(?:\\.${OCTET}){3}$`);
 export function normalizeIp(text) {
   if (IPV4.test(text)) return text;
   if (typeof text !== "string" || !text.includes(":")) return null;
-  const bare = text.replace(/%.*$/, ""); // the zone of a link-local address
+  const bare = text.split("%", 1)[0]; // without the zone of a link-local address
   if (!/^[0-9a-f:.]+$/i.test(bare)) return null;
   let ip;
   try {
@@ -29,7 +29,9 @@ export function splitHostPort(text) {
   if (typeof text !== "string") return null;
   // The last form is an unbracketed mapped address, which can carry a port.
   // Any other unbracketed IPv6 address cannot.
-  const match = /^\[([^\]]*:[^\]]*)\](?::(\d+))?$/.exec(text) ??
+  // No two parts of these patterns can match the same character, so that a
+  // hostile text is refused in linear time.
+  const match = /^\[([^\]:]*:[^\]]*)\](?::(\d+))?$/.exec(text) ??
     /^([A-Za-z0-9._-]+)(?::(\d+))?$/.exec(text) ??
     /^(::ffff:\d+(?:\.\d+){3})(?::(\d+))?$/i.exec(text);
   if (!match) {

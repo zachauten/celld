@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { grantedExpiry, refreshDelay, retryDelay } from "../src/core/registration.js";
 
-const granted = (contacts, expires) =>
-  grantedExpiry({ contacts, expires, contact: "sip:acct@pbx.test", requested: 300 });
+const granted = (contacts, expires, requested = 3600) =>
+  grantedExpiry({ contacts, expires, contact: "sip:acct@pbx.test", requested });
 
 describe("grantedExpiry", () => {
   test("takes the expires of our own contact first", () => {
@@ -34,8 +34,26 @@ describe("grantedExpiry", () => {
   test("then the Expires header, then what was asked for", () => {
     assert.equal(granted(["<sip:other@h>;expires=10, <sip:other@i>;expires=20"], "600"), 600);
     assert.equal(granted(["<sip:acct@pbx.test>"], "600"), 600);
-    assert.equal(granted([], null), 300);
-    assert.equal(granted(["<sip:acct@pbx.test>;expires=soon"], "later"), 300);
+    assert.equal(granted([], null), 3600);
+    assert.equal(granted(["<sip:acct@pbx.test>;expires=soon"], "later"), 3600);
+  });
+
+  test("takes the shortest listed one when none is ours and there is no header", () => {
+    const others = ["<sip:other@h>;expires=90, <sip:other@i>", "<sip:other@j>;expires=60"];
+    assert.equal(granted(others, null, 300), 60);
+    // A contact that is gone says nothing about ours.
+    assert.equal(granted([...others, "<sip:other@k>;expires=0"], null, 300), 60);
+    assert.equal(granted(["<sip:other@h>;expires=0, <sip:other@i>;expires=0"], null, 300), 300);
+    // Ours without one is not given another's.
+    assert.equal(granted(["<sip:acct@pbx.test>, <sip:other@h>;expires=60"], null, 300), 300);
+  });
+
+  test("is never longer than what was asked for", () => {
+    const huge = "9".repeat(400);
+    assert.equal(granted([`<sip:acct@pbx.test>;expires=${huge}`], null, 300), 300);
+    assert.equal(granted([], huge, 300), 300);
+    assert.equal(granted([`<sip:other@h>;expires=${huge}, <sip:other@i>`], null, 300), 300);
+    assert.equal(granted([], "600", 300), 300);
   });
 
   test("can be zero, which is no registration", () => {

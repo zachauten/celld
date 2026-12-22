@@ -11,7 +11,8 @@ const sameAddress = (a, b) =>
 /**
  * The lifetime in seconds that a 200 to REGISTER grants. `contacts` holds its
  * Contact values, which can list other devices too, `expires` its Expires
- * header, `contact` our URI and `requested` what we asked for.
+ * header, `contact` our URI and `requested` what we asked for, which the result
+ * never exceeds.
  */
 export function grantedExpiry({ contacts, expires, contact, requested }) {
   const ours = parseNameAddr(contact);
@@ -19,7 +20,17 @@ export function grantedExpiry({ contacts, expires, contact, requested }) {
   // A registrar may rewrite our Contact, for NAT, so a sole one is ours too.
   const match = listed.find((other) => sameAddress(other, ours)) ??
     (listed.length === 1 ? listed[0] : undefined);
-  return seconds(match?.params.expires) ?? seconds(expires) ?? requested;
+  const granted = seconds(match?.params.expires) ?? seconds(expires) ??
+    (match ? undefined : shortestExpiry(listed)) ?? requested;
+  // Refreshing early is harmless. A huge value would put the refresh off forever.
+  return Math.min(granted, requested);
+}
+
+// When none of the listed contacts is known to be ours, any of them may be. One
+// that is gone, with 0, says nothing about ours.
+function shortestExpiry(listed) {
+  const values = listed.map(({ params }) => seconds(params.expires)).filter((n) => n > 0);
+  return values.length ? Math.min(...values) : undefined;
 }
 
 /** Milliseconds until the refresh: half the lifetime, but not in a tight loop. */

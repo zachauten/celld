@@ -18,7 +18,9 @@ function constantTimeEqual(a, b) {
 export function parseCredentials(value) {
   const scheme = /^\s*Digest\s+/i.exec(value ?? "");
   if (!scheme) return null;
-  const pair = /\s*([A-Za-z0-9_-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^,\s"]*))\s*(?:,|$)/y;
+  // The bare value is not empty, or the spaces around it could be split between
+  // the two \s* in every way, which takes quadratic time.
+  const pair = /\s*([A-Za-z0-9_-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^,\s"]+))\s*(?:,|$)/y;
   pair.lastIndex = scheme[0].length;
   const params = new Map();
   while (pair.lastIndex < value.length) {
