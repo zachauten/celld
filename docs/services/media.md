@@ -94,7 +94,7 @@ Options:
 - `jitterBuffer`: `{ mode?: "adaptive" | "fixed" | "none", minMs?: number, maxMs?: number }`.
 - `maxInboundBufferedMs`: bounded drop-oldest inbound ring buffer (default `400` ms).
 - `maxOutboundBufferedMs`: bounded outbound playout FIFO before `WritableStream` backpressure (default `2000` ms).
-- `idleTimeoutMs`: automatic close timeout when no inbound RTP/RTCP arrives (`0` disables; default `60000` ms). Outbound writes alone do not reset the watchdog.
+- `idleTimeoutMs`: automatic close timeout when no RTP/RTCP arrives from the peer (`0` disables; default `60000` ms). Outbound writes alone do not reset the watchdog.
 - `comfortSilence`: boolean (default `false`). When `false`, silence gaps do not transmit packets and resume with an RFC 3550 talkspurt marker bit.
 
 Inbound jitter buffering drains up to 8 packets per pacer tick to assemble `ptimeMs` output frames cleanly (supporting sub-ptime streams such as `10 ms` G.711 packets at `100 pkt/s` as well as larger packetizations), caps consecutive PLC silence synthesis frames at `5` across silence/DTX gaps, and resyncs to the newest buffered packets on overflow.
@@ -125,6 +125,7 @@ Events (`EventTarget`):
 - `"dtmf"`: `{ digit, durationMs, volume }`
 - `"remotechange"`: `{ remoteAddress }`
 - `"rtcp"`: `{ packetsLost, jitterMs }`
+- `"rtcpbye"`: `{ ssrc }`. The peer sent an RTCP BYE for the stream it is sending. It fires once per SSRC and does **not** close the session, because a transfer or a new stream can also cause it and plain RTCP can be forged. End the call when SIP says so (`BYE`), and let `idleTimeoutMs` cover a peer that vanished.
 - `"error"`: `{ message }`
 - `"close"`: `{ reason }`
 
@@ -151,6 +152,10 @@ Pass `signalingAddress` whenever callers may be behind a NAT. If a proxy or SBC 
 **`allowAnySource` lets anyone who finds the port take the call**: whoever sends first after the call is set up, or after its address changes, is heard and receives the audio. Use it only for a carrier whose media comes from an address in neither its SDP nor its signalling, and prefer SRTP or a firewall rule.
 
 RTP whose payload type was not negotiated is dropped. Telephone events are heard on the negotiated number.
+
+RTCP counts only when it comes from the locked source: from its RTP address, or without rtcp-mux also from the next port up, the negotiated `a=rtcp` port, or the one other port on that IP that first reported with the peer's SSRC. SRTCP is accepted from any address once it authenticates. Before the lock, RTCP from a permitted source keeps the session of a listen-only peer alive.
+
+Dropped RTP and RTCP never postpone `idleTimeoutMs`, and neither does an RTCP BYE. RTP from the locked stream does, even when its payload type is dropped, because some phones send comfort noise without negotiating it.
 
 An offer with `c=0.0.0.0` puts the call on hold: the session keeps listening, sends nothing, and answers `recvonly` or `inactive`.
 

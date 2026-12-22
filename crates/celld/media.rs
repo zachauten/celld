@@ -8,16 +8,17 @@
 
 use base64::Engine as _;
 use celld_logic::media::{
-    MediaCodec, MediaDirection, PortPoolState, RtpArrival, SRTP_SUITE_AES_CM_128_HMAC_SHA1_80,
-    SdpBuildParams, SourceLatch, SourcePolicy, SrtpMode, build_sdp, format_host_port,
-    negotiate_answer, negotiate_offer, parse_sdp, parse_signaling_ip,
+    MediaCodec, MediaDirection, PortPoolState, RtcpArrival, RtpArrival,
+    SRTP_SUITE_AES_CM_128_HMAC_SHA1_80, SdpBuildParams, SourceLatch, SourcePolicy, SrtpMode,
+    build_sdp, format_host_port, negotiate_answer, negotiate_offer, parse_rtcp, parse_sdp,
+    parse_signaling_ip,
 };
 use rand::RngCore as _;
 use rtp_engine::codec::{AudioDecoder, AudioEncoder, CodecType, create_decoder, create_encoder};
 use rtp_engine::jitter::{JitterBuffer, JitterConfig, JitterMode};
 use rtp_engine::resample::{f32_to_i16, i16_to_f32, resample_linear_i16};
 use rtp_engine::rtp::{
-    RtpCounters, RtpHeader, RtpPacket, RtcpPacket, build_rtcp_bye, build_rtcp_rr, build_rtcp_sr,
+    RtpCounters, RtpHeader, RtpPacket, build_rtcp_bye, build_rtcp_rr, build_rtcp_sr,
     parse_rtp,
 };
 use rtp_engine::srtp::{KEYING_MATERIAL_LEN, SrtpContext};
@@ -247,6 +248,10 @@ pub enum MediaEvent {
         packets_lost: u64,
         #[serde(rename = "jitterMs")]
         jitter_ms: f64,
+    },
+    /// The peer said it will stop sending. SIP signalling decides whether the call is over.
+    Rtcpbye {
+        ssrc: u32,
     },
     Error {
         message: String,
@@ -1424,8 +1429,8 @@ impl MediaSessionHandle {
                     }
                     break;
                 }
-                RecvEvent::Rtcp(Ok((n, _src))) => {
-                    self.handle_rtcp_datagram(&rtcp_buf[..n]);
+                RecvEvent::Rtcp(Ok((n, src))) => {
+                    self.handle_rtcp_datagram(&rtcp_buf[..n], src);
                 }
                 RecvEvent::Rtcp(Err(_)) => {}
             }
@@ -1434,7 +1439,7 @@ impl MediaSessionHandle {
 
     async fn handle_rtp_or_mux_datagram(&self, data: &[u8], src: SocketAddr) {
         if is_rtcp_packet(data) {
-            self.handle_rtcp_datagram(data);
+            self.handle_rtcp_datagram(data, src);
             return;
         }
 
@@ -1664,8 +1669,9 @@ impl MediaSessionHandle {
         }
     }
 
-    fn handle_rtcp_datagram(&self, data: &[u8]) {
+    fn handle_rtcp_datagram(&self, data: &[u8], src: SocketAddr) {
         let mut state = self.state.lock().unwrap();
+        let authenticated = state.srtp_rx.is_some();
         let plain: Vec<u8>;
         let slice = if let Some(srtp_rx) = state.srtp_rx.as_mut() {
             match srtp_rx.unprotect_rtcp(data) {
@@ -1678,23 +1684,31 @@ impl MediaSessionHandle {
         } else {
             data
         };
-        let Some(_pkt) = RtcpPacket::parse(slice) else {
+        let Some(summary) = parse_rtcp(slice) else {
             return;
         };
-        state.last_rx_mono_ms = crate::asyncrt::mono_ms();
-        match slice[1] {
-            203 => {
-                drop(state);
-                close_session(self.id, "remote_bye");
-            }
-            200 | 201 => {
-                let stats = self.counters.snapshot();
-                self.push_event(MediaEvent::Rtcp {
-                    packets_lost: stats.packets_lost,
-                    jitter_ms: stats.jitter_ms,
-                });
-            }
-            _ => {}
+        let arrival = RtcpArrival {
+            src,
+            sender_ssrc: summary.sender_ssrc,
+            has_bye: !summary.bye_ssrcs.is_empty(),
+            authenticated,
+            rtcp_mux: state.rtcp_mux,
+            negotiated_rtcp: state.remote_rtcp_addr,
+        };
+        if !state.latch.accept_rtcp(arrival) {
+            return;
+        }
+        if summary.has_report {
+            let stats = self.counters.snapshot();
+            self.push_event(MediaEvent::Rtcp {
+                packets_lost: stats.packets_lost,
+                jitter_ms: stats.jitter_ms,
+            });
+        }
+        if summary.bye_ssrcs.is_empty() {
+            state.last_rx_mono_ms = crate::asyncrt::mono_ms();
+        } else if let Some(ssrc) = state.latch.take_bye(&summary.bye_ssrcs) {
+            self.push_event(MediaEvent::Rtcpbye { ssrc });
         }
     }
 
@@ -3146,6 +3160,122 @@ mod tests {
             assert!(error.contains("signalingAddress"), "{error}");
             assert_eq!(session.meta().remote_address, None);
             close_session(session.id, "test");
+        });
+    }
+
+    /// Every event so far, by its JavaScript type.
+    fn drain_events(session: &MediaSessionHandle) -> Vec<serde_json::Value> {
+        let events = session.events.lock().unwrap();
+        events
+            .iter()
+            .map(|event| serde_json::to_value(event).unwrap())
+            .filter(|event| event["type"] != "remotechange")
+            .collect()
+    }
+
+    /// A receiver report followed by a goodbye, as endpoints really send it.
+    fn compound_bye(ssrc: u32) -> Vec<u8> {
+        let mut packet = build_rtcp_rr(ssrc, 0, 0, 0, 0, 0);
+        packet.extend(build_rtcp_bye(ssrc));
+        packet
+    }
+
+    async fn talking_session(peer: &mut Peer, lines: &[&str]) -> Arc<MediaSessionHandle> {
+        let session = session_with(MediaSessionOptions::default()).await;
+        let offer = sdp("127.0.0.1", peer.port(), lines);
+        session
+            .accept_offer(&offer, NegotiateOptions::default())
+            .await
+            .unwrap();
+        peer.talk(&session).await;
+        wait_received(&session, 1).await;
+        session
+    }
+
+    #[test]
+    fn a_forged_rtcp_bye_is_ignored() {
+        crate::asyncrt::test_runtime().block_on(async {
+            for lines in [&["a=rtcp-mux"][..], &[]] {
+                let (mut peer, stranger) = (Peer::open().await, Peer::open().await);
+                let session = talking_session(&mut peer, lines).await;
+                // The stranger shares the peer's IP and even knows its SSRC.
+                stranger.send(&session, &build_rtcp_bye(PEER_SSRC)).await;
+                stranger.send(&session, &compound_bye(PEER_SSRC)).await;
+                // The peer itself says goodbye for some other source.
+                peer.send(&session, &build_rtcp_bye(0x9999)).await;
+                settle().await;
+                assert!(get_session(session.id).is_some());
+                assert_eq!(drain_events(&session), [] as [serde_json::Value; 0]);
+                close_session(session.id, "test");
+            }
+        });
+    }
+
+    #[test]
+    fn the_peers_rtcp_bye_is_reported_once_and_does_not_end_the_call() {
+        crate::asyncrt::test_runtime().block_on(async {
+            for lines in [&["a=rtcp-mux"][..], &[]] {
+                let mut peer = Peer::open().await;
+                let session = talking_session(&mut peer, lines).await;
+                peer.send(&session, &compound_bye(PEER_SSRC)).await;
+                peer.send(&session, &build_rtcp_bye(PEER_SSRC)).await;
+                settle().await;
+                let byes: Vec<_> = drain_events(&session)
+                    .into_iter()
+                    .filter(|event| event["type"] != "rtcp")
+                    .collect();
+                assert_eq!(
+                    byes,
+                    [serde_json::json!({ "type": "rtcpbye", "ssrc": PEER_SSRC })]
+                );
+                peer.talk(&session).await;
+                wait_received(&session, 2).await;
+                close_session(session.id, "test");
+            }
+        });
+    }
+
+    /// Does the idle limit end the session while `peer` sends `packet` every 20ms?
+    async fn is_reaped_despite(session: &MediaSessionHandle, peer: &Peer, packet: &[u8]) -> bool {
+        for _ in 0..40 {
+            peer.send(session, packet).await;
+            crate::asyncrt::sleep(Duration::from_millis(20)).await;
+            if get_session(session.id).is_none() {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn only_the_peers_rtcp_keeps_a_session_alive() {
+        crate::asyncrt::test_runtime().block_on(async {
+            for (from_peer, packet, reaped) in [
+                (true, build_rtcp_rr(PEER_SSRC, 0, 0, 0, 0, 0), false),
+                (false, build_rtcp_rr(PEER_SSRC, 0, 0, 0, 0, 0), true),
+                // A peer that keeps saying goodbye is not staying.
+                (true, build_rtcp_bye(PEER_SSRC), true),
+            ] {
+                // The peer only listens, so RTCP is all it sends.
+                let (peer, stranger) = (Peer::open().await, Peer::open().await);
+                let session = session_with(MediaSessionOptions {
+                    idle_timeout_ms: Some(300),
+                    ..Default::default()
+                })
+                .await;
+                let offer = sdp("127.0.0.1", peer.port(), &["a=rtcp-mux", "a=recvonly"]);
+                session
+                    .accept_offer(&offer, NegotiateOptions::default())
+                    .await
+                    .unwrap();
+                let sender = if from_peer { &peer } else { &stranger };
+                assert_eq!(
+                    is_reaped_despite(&session, sender, &packet).await,
+                    reaped,
+                    "from_peer={from_peer} packet={packet:02x?}"
+                );
+                close_session(session.id, "test");
+            }
         });
     }
 }

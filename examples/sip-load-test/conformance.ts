@@ -864,7 +864,6 @@ const cases: Case[] = [
   },
   {
     name: "media-forged-rtcp-bye",
-    expectFail: { task: "2.2", error: /only 0 of 50/ },
     run: withMediaCall(async (call) => {
       await answeredMediaCall(call);
       const attacker = await Udp.open();

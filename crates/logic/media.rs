@@ -1,6 +1,6 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
-//! Pure sans-IO SDP parsing/negotiation, RTP source latch, and RTP port-pool state machine.
+//! Pure sans-IO SDP parsing/negotiation, RTP source latch, RTCP parsing, and RTP port-pool state machine.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
@@ -703,6 +703,20 @@ pub struct RtpArrival {
     pub authenticated: bool,
 }
 
+/// What the latch needs to know about one RTCP packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RtcpArrival {
+    pub src: SocketAddr,
+    pub sender_ssrc: u32,
+    pub has_bye: bool,
+    /// SRTCP proved that the peer sent this packet.
+    pub authenticated: bool,
+    /// The peer agreed to send RTCP from its RTP port.
+    pub rtcp_mux: bool,
+    /// The peer's RTCP address from SDP.
+    pub negotiated_rtcp: Option<SocketAddr>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct LockedSource {
     addr: SocketAddr,
@@ -729,6 +743,10 @@ pub struct SourceLatch {
     locked: Option<LockedSource>,
     /// Kept until another address locks the latch.
     replaced: Option<ReplacedSource>,
+    /// Where the locked peer's RTCP comes from when it is not on the RTP port.
+    rtcp_source: Option<SocketAddr>,
+    /// The last SSRC reported as having said goodbye.
+    bye_ssrc: Option<u32>,
 }
 
 /// Compare hosts as the network does: a dual-stack socket reports IPv4 peers in mapped form.
@@ -746,6 +764,8 @@ impl SourceLatch {
             policy,
             locked: None,
             replaced: None,
+            rtcp_source: None,
+            bye_ssrc: None,
         }
     }
 
@@ -780,6 +800,7 @@ impl SourceLatch {
             return;
         }
         self.locked = None;
+        self.rtcp_source = None;
         self.replaced = Some(ReplacedSource {
             addr: locked.addr,
             barred_until_ms: now_ms.saturating_add(RTP_SILENCE_BEFORE_MOVE_MS),
@@ -830,7 +851,58 @@ impl SourceLatch {
         moves
     }
 
+    /// Whether this RTCP packet is the peer's.
+    ///
+    /// Without rtcp-mux a NAT may give RTCP any port, so the latch learns it. A stranger on
+    /// the same IP must then know the SSRC and speak first, and cannot do it with a BYE.
+    pub fn accept_rtcp(&mut self, packet: RtcpArrival) -> bool {
+        if packet.authenticated {
+            return true;
+        }
+        let Some(locked) = self.locked else {
+            // A peer that only listens never sends RTP. Its RTCP shows that it is there.
+            return self.permits(packet.src)
+                || packet
+                    .negotiated_rtcp
+                    .is_some_and(|rtcp| same_endpoint(rtcp, packet.src));
+        };
+        if same_endpoint(locked.addr, packet.src) {
+            return true;
+        }
+        if packet.rtcp_mux || !same_host(locked.addr, packet.src) {
+            return false;
+        }
+        let port = packet.src.port();
+        let expected = locked.addr.port().checked_add(1) == Some(port)
+            || packet.negotiated_rtcp.map(|rtcp| rtcp.port()) == Some(port);
+        let accepted = expected
+            || match self.rtcp_source {
+                Some(known) => same_endpoint(known, packet.src),
+                None => !packet.has_bye && packet.sender_ssrc == locked.ssrc,
+            };
+        if accepted {
+            self.rtcp_source = Some(packet.src);
+        }
+        accepted
+    }
+
+    /// The peer's SSRC, if an accepted BYE names it for the first time.
+    pub fn take_bye(&mut self, bye_ssrcs: &[u32]) -> Option<u32> {
+        let ssrc = self.locked?.ssrc;
+        if !bye_ssrcs.contains(&ssrc) || self.bye_ssrc == Some(ssrc) {
+            return None;
+        }
+        self.bye_ssrc = Some(ssrc);
+        Some(ssrc)
+    }
+
     fn lock(&mut self, packet: RtpArrival, now_ms: u64) {
+        if !self
+            .locked
+            .is_some_and(|locked| same_endpoint(locked.addr, packet.src))
+        {
+            self.rtcp_source = None;
+        }
         self.locked = Some(LockedSource {
             addr: packet.src,
             ssrc: packet.ssrc,
@@ -877,4 +949,49 @@ pub fn parse_signaling_ip(address: &str) -> Result<IpAddr, String> {
         .unwrap_or(address)
         .parse()
         .map_err(|_| format!("signalingAddress must be an IP or ip:port, got {address:?}"))
+}
+
+/// What a session needs from one RTCP datagram.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RtcpSummary {
+    pub sender_ssrc: u32,
+    /// It carries a sender or receiver report.
+    pub has_report: bool,
+    /// Every source named by a BYE.
+    pub bye_ssrcs: Vec<u32>,
+}
+
+/// Walk a compound RTCP datagram. Returns `None` unless every packet in it is well formed.
+pub fn parse_rtcp(datagram: &[u8]) -> Option<RtcpSummary> {
+    const SENDER_REPORT: u8 = 200;
+    const RECEIVER_REPORT: u8 = 201;
+    const BYE: u8 = 203;
+
+    let read_ssrc = |bytes: &[u8]| bytes.first_chunk().copied().map(u32::from_be_bytes);
+    let mut summary = RtcpSummary {
+        sender_ssrc: read_ssrc(datagram.get(4..)?)?,
+        has_report: false,
+        bye_ssrcs: Vec::new(),
+    };
+    let mut rest = datagram;
+    while !rest.is_empty() {
+        let &[first, packet_type, len_high, len_low] = rest.first_chunk()?;
+        if first >> 6 != 2 || !(192..=223).contains(&packet_type) {
+            return None;
+        }
+        let words = usize::from(u16::from_be_bytes([len_high, len_low]));
+        let (packet, next) = rest.split_at_checked(4 + words * 4)?;
+        match packet_type {
+            SENDER_REPORT | RECEIVER_REPORT => summary.has_report = true,
+            BYE => {
+                let sources = usize::from(first & 0x1F);
+                let named = packet.get(4..4 + sources * 4)?;
+                let ssrcs = named.as_chunks().0.iter().copied();
+                summary.bye_ssrcs.extend(ssrcs.map(u32::from_be_bytes));
+            }
+            _ => {}
+        }
+        rest = next;
+    }
+    Some(summary)
 }
