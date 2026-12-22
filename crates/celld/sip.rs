@@ -13,7 +13,7 @@ use anyhow::{anyhow, Context, Result};
 use celld_logic::sip::{
     self, ClientTransactions, ClientTxEffect, ClientTxResponseOutcome, DatagramDecision,
     ResponseTarget, ServerTransactions, ServerTxEffect, ServerTxRequestOutcome,
-    ServerTxResponseOutcome, SipTransport,
+    ServerTxKind, ServerTxResponseOutcome, SipTransport,
 };
 use codec::*;
 use net::*;
@@ -138,11 +138,13 @@ pub async fn send_outbound_request(
 // Main SIP Server Loop
 // ---------------------------------------------------------------------------
 
+type RuntimeProvider = Arc<dyn Fn() -> Option<crate::runtime::StatelessRuntime> + Send + Sync>;
+
 pub async fn start_sip_server(
     udp: Arc<UdpSocket>,
     tcp: TcpListener,
     listen_addr: SocketAddr,
-    runtime_provider: Arc<dyn Fn() -> Option<crate::runtime::StatelessRuntime> + Send + Sync>,
+    runtime_provider: RuntimeProvider,
 ) -> Result<()> {
     start_sip_server_multi(vec![udp], tcp, listen_addr, runtime_provider).await
 }
@@ -151,7 +153,7 @@ pub async fn start_sip_server_multi(
     udps: Vec<Arc<UdpSocket>>,
     tcp: TcpListener,
     tcp_listen: SocketAddr,
-    runtime_provider: Arc<dyn Fn() -> Option<crate::runtime::StatelessRuntime> + Send + Sync>,
+    runtime_provider: RuntimeProvider,
 ) -> Result<()> {
     anyhow::ensure!(!udps.is_empty(), "start_sip_server_multi requires at least one UDP socket");
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
@@ -162,522 +164,33 @@ pub async fn start_sip_server_multi(
         let addr = sock.local_addr().context("read SIP UDP local_addr")?;
         initial_pool.push((addr, sock));
     }
-    let udp_pool: UdpSocketPool = Arc::new(std::sync::Mutex::new(initial_pool));
-
-    let tcp_writers: TcpWriterMap = Arc::new(Mutex::new(HashMap::new()));
-    let peer_conn_map: Arc<Mutex<HashMap<SocketAddr, u64>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-
-    // 1. Spawn UDP receive loop for each bound UDP socket
-    {
-        let entries: Vec<_> = udp_pool.lock().unwrap().iter().cloned().collect();
-        for (sock_idx, (_, udp_recv)) in entries.into_iter().enumerate() {
-            spawn_udp_recv_loop(sock_idx, udp_recv, cmd_tx.clone());
-        }
+    for (sock_idx, (_, udp_recv)) in initial_pool.iter().enumerate() {
+        spawn_udp_recv_loop(sock_idx, udp_recv.clone(), cmd_tx.clone());
     }
+    let mut actor = SipActor {
+        net: SipNet {
+            cmd_tx: cmd_tx.clone(),
+            udp_pool: Arc::new(std::sync::Mutex::new(initial_pool)),
+            tcp_writers: Arc::new(Mutex::new(HashMap::new())),
+            peer_conns: Arc::new(Mutex::new(HashMap::new())),
+        },
+        tcp_listen,
+        runtime_provider,
+        server_txs: ServerTransactions::new(65_536, 32_000),
+        server_reqs: HashMap::new(),
+        accepted_invite_by_dialog: HashMap::new(),
+        accepted_dialog_by_tx: HashMap::new(),
+        tx_udp_sock: HashMap::new(),
+        peer_udp_sock: HashMap::new(),
+        client_txs: ClientTransactions::new(65_536),
+        pending_client_replies: HashMap::new(),
+    };
 
-    // 2. Spawn TCP accept loop
-    {
-        let cmd_tx_tcp = cmd_tx.clone();
-        let writers = tcp_writers.clone();
-        let peer_map = peer_conn_map.clone();
-        crate::asyncrt::spawn(async move {
-            loop {
-                match tcp.accept().await {
-                    Ok((stream, source)) => {
-                        spawn_tcp_connection(
-                            stream,
-                            source,
-                            cmd_tx_tcp.clone(),
-                            writers.clone(),
-                            peer_map.clone(),
-                            None,
-                        );
-                    }
-                    Err(err) => {
-                        tracing::warn!(%err, "SIP TCP accept error");
-                        break;
-                    }
-                }
-            }
-        })
-        .detach();
-    }
-
-    // 3. Spawn periodic timer tick loop
-    {
-        let cmd_tx_tick = cmd_tx.clone();
-        crate::asyncrt::spawn(async move {
-            let mut interval = crate::asyncrt::interval(std::time::Duration::from_millis(50));
-            interval.set_missed_tick_behavior(crate::asyncrt::MissedTickBehavior::Delay);
-            loop {
-                interval.tick().await;
-                if cmd_tx_tick.send(SipCommand::Tick).is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    // 4. Main transaction host actor task
-    let mut server_txs = ServerTransactions::new(65_536, 32_000);
-    let mut server_reqs: HashMap<u64, SipRequestWire> = HashMap::new();
-    let mut accepted_invite_by_dialog: HashMap<(String, u32), u64> = HashMap::new();
-    let mut accepted_dialog_by_tx: HashMap<u64, (String, u32)> = HashMap::new();
-    let mut tx_udp_sock: HashMap<u64, usize> = HashMap::new();
-    let mut peer_udp_sock: HashMap<SocketAddr, usize> = HashMap::new();
-    let mut client_txs = ClientTransactions::new(65_536);
-    let mut pending_client_replies: HashMap<u64, oneshot::Sender<Result<SipResponseWire>>> =
-        HashMap::new();
-
-    let cmd_tx_loop = cmd_tx.clone();
+    spawn_tcp_accept_loop(tcp, actor.net.clone());
+    spawn_tick_loop(cmd_tx);
     crate::asyncrt::spawn(async move {
         while let Some(cmd) = cmd_rx.recv().await {
-            let now_ms = crate::asyncrt::mono_ms();
-
-            match cmd {
-                SipCommand::InboundUdp {
-                    sock_idx,
-                    bytes,
-                    source,
-                } => {
-                    if !matches!(sip::datagram(&bytes, 65535), DatagramDecision::Accept) {
-                        continue;
-                    }
-                    let (udp_listen_addr, udp_sock) = pool_udp_socket(&udp_pool, sock_idx);
-                    match parse_wire_message(&bytes) {
-                        Ok(ParsedSipMessage::Request(mut req)) => {
-                            peer_udp_sock.insert(source, sock_idx);
-                            let (sent_by_host, sent_by_port, has_rport, branch) =
-                                extract_wire_via_details(&req.headers);
-                            let fixup = sip::via_fixup(&sent_by_host, has_rport, source);
-                            apply_wire_via_fixup(&mut req.headers, &fixup);
-
-                            let target = sip::response_target(
-                                SipTransport::Udp,
-                                None,
-                                None,
-                                fixup.received,
-                                fixup.rport,
-                                sent_by_port,
-                                source,
-                            );
-
-                            let sent_by = match sent_by_port {
-                                Some(p) => format!("{sent_by_host}:{p}"),
-                                None => sent_by_host.clone(),
-                            };
-
-                            let outcome = server_txs.on_request(
-                                &branch,
-                                &sent_by,
-                                &req.method,
-                                SipTransport::Udp,
-                                target.clone(),
-                                now_ms,
-                            );
-                            if let ServerTxRequestOutcome::New { tx_id, .. } = &outcome {
-                                tx_udp_sock.insert(*tx_id, sock_idx);
-                            }
-                            let cancel_invite_udp = match &outcome {
-                                ServerTxRequestOutcome::CancelMatched { invite_tx_id } => {
-                                    tx_udp_sock
-                                        .get(invite_tx_id)
-                                        .copied()
-                                        .map(|idx| pool_udp_socket(&udp_pool, idx).1)
-                                }
-                                _ => None,
-                            };
-
-                            handle_server_request_outcome(
-                                outcome,
-                                &req,
-                                SipTransport::Udp,
-                                source,
-                                udp_listen_addr,
-                                target,
-                                now_ms,
-                                &mut server_txs,
-                                &mut server_reqs,
-                                &mut accepted_invite_by_dialog,
-                                &mut accepted_dialog_by_tx,
-                                &cmd_tx_loop,
-                                &udp_sock,
-                                cancel_invite_udp.as_ref().unwrap_or(&udp_sock),
-                                &tcp_writers,
-                                &runtime_provider,
-                            );
-                        }
-                        Ok(ParsedSipMessage::Response(res)) => {
-                            let (branch, cseq_method) = extract_wire_response_keys(&res.headers);
-                            let status_code = res.status;
-                            let (outcome, ack_effect) = client_txs.on_response(
-                                &branch,
-                                &cseq_method,
-                                status_code,
-                                bytes,
-                                now_ms,
-                            );
-                            if let Some(effect) = ack_effect {
-                                handle_client_effect(
-                                    effect,
-                                    &cmd_tx_loop,
-                                    &udp_pool,
-                                    &tcp_writers,
-                                    &peer_conn_map,
-                                    &mut pending_client_replies,
-                                );
-                            }
-                            match outcome {
-                                ClientTxResponseOutcome::Final { tx_id, .. } => {
-                                    if let Some(reply) = pending_client_replies.remove(&tx_id) {
-                                        let _ = reply.send(Ok(res));
-                                    }
-                                }
-                                ClientTxResponseOutcome::Provisional { .. }
-                                | ClientTxResponseOutcome::Absorbed => {}
-                            }
-                        }
-                        Err(err) => {
-                            tracing::debug!(%err, %source, "ignoring unparseable SIP UDP datagram");
-                        }
-                    }
-                }
-                SipCommand::InboundTcp {
-                    conn_id,
-                    bytes,
-                    source,
-                } => match parse_wire_message(&bytes) {
-                    Ok(ParsedSipMessage::Request(mut req)) => {
-                        let (sent_by_host, sent_by_port, has_rport, branch) =
-                            extract_wire_via_details(&req.headers);
-                        let fixup = sip::via_fixup(&sent_by_host, has_rport, source);
-                        apply_wire_via_fixup(&mut req.headers, &fixup);
-
-                        let target = sip::response_target(
-                            SipTransport::Tcp,
-                            Some(conn_id),
-                            None,
-                            fixup.received,
-                            fixup.rport,
-                            sent_by_port,
-                            source,
-                        );
-
-                        let sent_by = match sent_by_port {
-                            Some(p) => format!("{sent_by_host}:{p}"),
-                            None => sent_by_host.clone(),
-                        };
-
-                        let outcome = server_txs.on_request(
-                            &branch,
-                            &sent_by,
-                            &req.method,
-                            SipTransport::Tcp,
-                            target.clone(),
-                            now_ms,
-                        );
-
-                        let fallback_udp = pool_udp_socket(&udp_pool, 0).1;
-                        handle_server_request_outcome(
-                            outcome,
-                            &req,
-                            SipTransport::Tcp,
-                            source,
-                            tcp_listen,
-                            target,
-                            now_ms,
-                            &mut server_txs,
-                            &mut server_reqs,
-                            &mut accepted_invite_by_dialog,
-                            &mut accepted_dialog_by_tx,
-                            &cmd_tx_loop,
-                            &fallback_udp,
-                            &fallback_udp,
-                            &tcp_writers,
-                            &runtime_provider,
-                        );
-                    }
-                    Ok(ParsedSipMessage::Response(res)) => {
-                        let (branch, cseq_method) = extract_wire_response_keys(&res.headers);
-                        let status_code = res.status;
-                        let (outcome, ack_effect) = client_txs.on_response(
-                            &branch,
-                            &cseq_method,
-                            status_code,
-                            bytes,
-                            now_ms,
-                        );
-                        if let Some(effect) = ack_effect {
-                            handle_client_effect(
-                                effect,
-                                &cmd_tx_loop,
-                                &udp_pool,
-                                &tcp_writers,
-                                &peer_conn_map,
-                                &mut pending_client_replies,
-                            );
-                        }
-                        match outcome {
-                            ClientTxResponseOutcome::Final { tx_id, .. } => {
-                                if let Some(reply) = pending_client_replies.remove(&tx_id) {
-                                    let _ = reply.send(Ok(res));
-                                }
-                            }
-                            ClientTxResponseOutcome::Provisional { .. }
-                            | ClientTxResponseOutcome::Absorbed => {}
-                        }
-                    }
-                    Err(err) => {
-                        tracing::debug!(%err, %source, "ignoring unparseable SIP TCP message");
-                    }
-                },
-                SipCommand::Respond {
-                    tx_id,
-                    response,
-                    reply,
-                } => {
-                    let resp_bytes = match serialize_wire_response(&response) {
-                        Ok(bytes) => bytes,
-                        Err(e) => {
-                            let _ = reply.send(Err(e));
-                            continue;
-                        }
-                    };
-                    let status = response.status;
-                    let outcome = server_txs.on_response(tx_id, status, resp_bytes, now_ms);
-                    match outcome {
-                        ServerTxResponseOutcome::Send { target, response } => {
-                            if (200..300).contains(&status) {
-                                if let Some(inv_req) = server_reqs.get(&tx_id) {
-                                    if inv_req.method.eq_ignore_ascii_case("INVITE") {
-                                        if let Some(dialog_key) =
-                                            extract_wire_call_id_and_cseq_num(&inv_req.headers)
-                                        {
-                                            accepted_invite_by_dialog
-                                                .insert(dialog_key.clone(), tx_id);
-                                            accepted_dialog_by_tx.insert(tx_id, dialog_key);
-                                        }
-                                    }
-                                }
-                            }
-                            let udp = resolve_tx_udp_socket(
-                                &udp_pool,
-                                Some(tx_id),
-                                &target,
-                                &tx_udp_sock,
-                                &peer_udp_sock,
-                            );
-                            spawn_send_response_target(
-                                target,
-                                response,
-                                udp,
-                                tcp_writers.clone(),
-                            );
-                            let _ = reply.send(Ok(()));
-                        }
-                        ServerTxResponseOutcome::Drop => {
-                            let _ = reply.send(Err(anyhow!("transaction already closed or final")));
-                        }
-                    }
-                }
-                SipCommand::SendRequest {
-                    mut request,
-                    destination,
-                    forced_transport,
-                    reply,
-                } => {
-                    let preliminary_len = estimate_wire_request_len(&request);
-                    let target = sip::request_target(
-                        destination.as_deref(),
-                        None,
-                        &request.uri,
-                        forced_transport,
-                        preliminary_len,
-                    );
-
-                    // Ensure a valid RFC 3261 Via header with unique z9hG4bK branch is present
-                    let branch = match extract_wire_via_branch(&request.headers) {
-                        Some(b) => b,
-                        None => {
-                            let mut entropy = [0u8; 16];
-                            crate::asyncrt::rng("sip.branch").fill_bytes(&mut entropy);
-                            let generated = sip::format_branch(entropy);
-                            let (proto, via_addr) = match target.transport {
-                                SipTransport::Udp => {
-                                    let want_v6 = target
-                                        .host
-                                        .parse::<std::net::IpAddr>()
-                                        .map(|ip| ip.is_ipv6())
-                                        .unwrap_or_else(|_| target.host.ends_with(".internal"));
-                                    let addr = select_or_bind_outbound_udp(
-                                        &udp_pool,
-                                        want_v6,
-                                        &cmd_tx_loop,
-                                    )
-                                    .map(|(addr, _)| addr)
-                                    .unwrap_or_else(|_| pool_udp_socket(&udp_pool, 0).0);
-                                    ("UDP", addr)
-                                }
-                                SipTransport::Tcp => ("TCP", tcp_listen),
-                            };
-                            let via_val =
-                                format!("SIP/2.0/{proto} {via_addr};branch={generated};rport");
-                            request.headers.insert(0, ("Via".to_string(), via_val));
-                            generated
-                        }
-                    };
-
-                    let req_bytes = match serialize_wire_request(&request) {
-                        Ok(bytes) => bytes,
-                        Err(e) => {
-                            let _ = reply.send(Err(e));
-                            continue;
-                        }
-                    };
-
-                    // RFC 3261 §17.1.1.2: 2xx ACK is not a client transaction and elicits no response.
-                    if request.method.eq_ignore_ascii_case("ACK") {
-                        send_outbound_bytes(
-                            target,
-                            req_bytes,
-                            &cmd_tx_loop,
-                            &udp_pool,
-                            &tcp_writers,
-                            &peer_conn_map,
-                        );
-                        let _ = reply.send(Ok(SipResponseWire {
-                            status: 200,
-                            reason: "OK".to_string(),
-                            headers: Vec::new(),
-                            body: Vec::new(),
-                        }));
-                        continue;
-                    }
-
-                    match client_txs.start(
-                        &branch,
-                        &request.method,
-                        target.clone(),
-                        req_bytes.clone(),
-                        now_ms,
-                    ) {
-                        Ok(tx_id) => {
-                            pending_client_replies.insert(tx_id, reply);
-                            handle_client_effect(
-                                ClientTxEffect::SendRequest {
-                                    target,
-                                    request: req_bytes,
-                                },
-                                &cmd_tx_loop,
-                                &udp_pool,
-                                &tcp_writers,
-                                &peer_conn_map,
-                                &mut pending_client_replies,
-                            );
-                        }
-                        Err(err) => {
-                            let _ = reply.send(Err(anyhow!(err)));
-                        }
-                    }
-                }
-                SipCommand::TcpClosed { conn_id } => {
-                    tcp_writers.lock().await.remove(&conn_id);
-                }
-                SipCommand::Tick => {
-                    let s_effects = server_txs.on_tick(now_ms);
-                    for effect in s_effects {
-                        match effect {
-                            ServerTxEffect::SendAuto100Trying { tx_id, target: _ } => {
-                                if let Some(req) = server_reqs.get(&tx_id) {
-                                    let trying = build_wire_synthetic_response(req, 100, false, &[]);
-                                    if let ServerTxResponseOutcome::Send { target, response } =
-                                        server_txs.on_response(tx_id, 100, trying, now_ms)
-                                    {
-                                        let udp = resolve_tx_udp_socket(
-                                            &udp_pool,
-                                            Some(tx_id),
-                                            &target,
-                                            &tx_udp_sock,
-                                            &peer_udp_sock,
-                                        );
-                                        spawn_send_response_target(
-                                            target,
-                                            response,
-                                            udp,
-                                            tcp_writers.clone(),
-                                        );
-                                    }
-                                }
-                            }
-                            ServerTxEffect::SendResponse {
-                                tx_id,
-                                target,
-                                response,
-                            } => {
-                                if !response.is_empty() {
-                                    let udp = resolve_tx_udp_socket(
-                                        &udp_pool,
-                                        Some(tx_id),
-                                        &target,
-                                        &tx_udp_sock,
-                                        &peer_udp_sock,
-                                    );
-                                    spawn_send_response_target(
-                                        target,
-                                        response,
-                                        udp,
-                                        tcp_writers.clone(),
-                                    );
-                                }
-                            }
-                            ServerTxEffect::SendTimeoutResponse { tx_id, target } => {
-                                let timeout_resp = if let Some(req) = server_reqs.get(&tx_id) {
-                                    build_wire_synthetic_response(req, 408, true, &[])
-                                } else {
-                                    b"SIP/2.0 408 Request Timeout\r\nContent-Length: 0\r\n\r\n"
-                                        .to_vec()
-                                };
-                                let udp = resolve_tx_udp_socket(
-                                    &udp_pool,
-                                    Some(tx_id),
-                                    &target,
-                                    &tx_udp_sock,
-                                    &peer_udp_sock,
-                                );
-                                spawn_send_response_target(
-                                    target,
-                                    timeout_resp,
-                                    udp,
-                                    tcp_writers.clone(),
-                                );
-                            }
-                            ServerTxEffect::Terminated { tx_id } => {
-                                server_reqs.remove(&tx_id);
-                                tx_udp_sock.remove(&tx_id);
-                                if let Some(dialog_key) = accepted_dialog_by_tx.remove(&tx_id) {
-                                    if accepted_invite_by_dialog.get(&dialog_key) == Some(&tx_id) {
-                                        accepted_invite_by_dialog.remove(&dialog_key);
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    let c_effects = client_txs.on_tick(now_ms);
-                    for effect in c_effects {
-                        handle_client_effect(
-                            effect,
-                            &cmd_tx_loop,
-                            &udp_pool,
-                            &tcp_writers,
-                            &peer_conn_map,
-                            &mut pending_client_replies,
-                        );
-                    }
-                }
-            }
+            actor.handle(cmd, crate::asyncrt::mono_ms()).await;
         }
     })
     .detach();
@@ -685,176 +198,464 @@ pub async fn start_sip_server_multi(
     Ok(())
 }
 
-fn handle_client_effect(
-    effect: ClientTxEffect,
-    cmd_tx: &mpsc::UnboundedSender<SipCommand>,
-    udp_pool: &UdpSocketPool,
-    writers: &TcpWriterMap,
-    peer_conn_map: &Arc<Mutex<HashMap<SocketAddr, u64>>>,
-    pending_client_replies: &mut HashMap<u64, oneshot::Sender<Result<SipResponseWire>>>,
-) {
-    match effect {
-        ClientTxEffect::SendRequest { target, request } => {
-            send_outbound_bytes(target, request, cmd_tx, udp_pool, writers, peer_conn_map);
-        }
-        ClientTxEffect::SendAck {
-            target,
-            request,
-            response,
-        } => {
-            if let Some(ack_bytes) = build_ack_for_non_2xx(&request, &response) {
-                send_outbound_bytes(target, ack_bytes, cmd_tx, udp_pool, writers, peer_conn_map);
+fn spawn_tick_loop(cmd_tx: mpsc::UnboundedSender<SipCommand>) {
+    crate::asyncrt::spawn(async move {
+        let mut interval = crate::asyncrt::interval(std::time::Duration::from_millis(50));
+        interval.set_missed_tick_behavior(crate::asyncrt::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            if cmd_tx.send(SipCommand::Tick).is_err() {
+                break;
             }
         }
-        ClientTxEffect::Timeout { tx_id } => {
-            if let Some(reply) = pending_client_replies.remove(&tx_id) {
-                let _ = reply.send(Err(anyhow!("SIP client transaction {tx_id} timed out")));
-            }
+    })
+    .detach();
+}
+
+/// Where one inbound message came from.
+struct Inbound {
+    transport: SipTransport,
+    source: SocketAddr,
+    local: SocketAddr,
+    conn_id: Option<u64>,
+    /// Index of the receiving UDP socket. TCP messages have none.
+    sock_idx: Option<usize>,
+}
+
+impl Inbound {
+    fn peer(&self) -> SipPeerWire {
+        SipPeerWire {
+            transport: self.transport.as_str().to_string(),
+            remote_address: self.source.to_string(),
+            local_address: self.local.to_string(),
         }
-        ClientTxEffect::Terminated { .. } => {}
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_server_request_outcome(
-    outcome: ServerTxRequestOutcome,
-    req: &SipRequestWire,
-    transport: SipTransport,
-    source: SocketAddr,
-    listen_addr: SocketAddr,
-    target: ResponseTarget,
-    now_ms: u64,
-    server_txs: &mut ServerTransactions,
-    server_reqs: &mut HashMap<u64, SipRequestWire>,
-    accepted_invite_by_dialog: &mut HashMap<(String, u32), u64>,
-    accepted_dialog_by_tx: &mut HashMap<u64, (String, u32)>,
-    cmd_tx: &mpsc::UnboundedSender<SipCommand>,
-    udp: &Arc<UdpSocket>,
-    cancel_invite_udp: &Arc<UdpSocket>,
-    writers: &TcpWriterMap,
-    runtime_provider: &Arc<dyn Fn() -> Option<crate::runtime::StatelessRuntime> + Send + Sync>,
-) {
-    match outcome {
-        ServerTxRequestOutcome::New { tx_id, kind } => {
-            server_reqs.insert(tx_id, req.clone());
-            let Some(runtime) = runtime_provider() else {
-                return;
-            };
-            if kind == celld_logic::sip::ServerTxKind::Invite {
-                // RFC 3261 §17.2.1: emit 100 Trying immediately on INVITE and cache it in the
-                // server transaction so retransmissions in Proceeding replay 100 Trying instead of
-                // triggering spurious upstream timeouts.
-                let trying = build_wire_synthetic_response(req, 100, false, &[]);
-                if let ServerTxResponseOutcome::Send {
-                    target: trying_target,
-                    response,
-                } = server_txs.on_response(tx_id, 100, trying, now_ms)
-                {
-                    spawn_send_response_target(
-                        trying_target,
-                        response,
-                        udp.clone(),
-                        writers.clone(),
-                    );
-                }
-            }
-            let req_fallback = req.clone();
-            let mut req_wire = req.clone();
-            req_wire.tx_id = tx_id;
-            let peer_wire = SipPeerWire {
-                transport: transport.as_str().to_string(),
-                remote_address: source.to_string(),
-                local_address: listen_addr.to_string(),
-            };
+/// The single owner of every SIP transaction on this node.
+struct SipActor {
+    net: SipNet,
+    tcp_listen: SocketAddr,
+    runtime_provider: RuntimeProvider,
+    server_txs: ServerTransactions,
+    server_reqs: HashMap<u64, SipRequestWire>,
+    accepted_invite_by_dialog: HashMap<(String, u32), u64>,
+    accepted_dialog_by_tx: HashMap<u64, (String, u32)>,
+    tx_udp_sock: HashMap<u64, usize>,
+    peer_udp_sock: HashMap<SocketAddr, usize>,
+    client_txs: ClientTransactions,
+    pending_client_replies: HashMap<u64, oneshot::Sender<Result<SipResponseWire>>>,
+}
 
-            let cmd_tx_reply = cmd_tx.clone();
-            crate::asyncrt::spawn(async move {
-                match runtime.sip(None, req_wire, peer_wire).await {
-                    Ok(Some(resp_wire)) => {
-                        let (reply_tx, _reply_rx) = oneshot::channel();
-                        let _ = cmd_tx_reply.send(SipCommand::Respond {
-                            tx_id,
-                            response: resp_wire,
-                            reply: reply_tx,
-                        });
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        tracing::warn!(
-                            tx_id,
-                            method = %req_fallback.method,
-                            %err,
-                            "SIP handler dispatch failed; returning 500"
-                        );
-                        let resp_500 = build_wire_synthetic_response_wire(
-                            &req_fallback,
-                            500,
-                            "Server Internal Error",
-                            true,
-                            &[],
-                        );
-                        let (reply_tx, _reply_rx) = oneshot::channel();
-                        let _ = cmd_tx_reply.send(SipCommand::Respond {
-                            tx_id,
-                            response: resp_500,
-                            reply: reply_tx,
-                        });
-                    }
+impl SipActor {
+    async fn handle(&mut self, cmd: SipCommand, now_ms: u64) {
+        match cmd {
+            SipCommand::InboundUdp {
+                sock_idx,
+                bytes,
+                source,
+            } => {
+                if !matches!(sip::datagram(&bytes, 65535), DatagramDecision::Accept) {
+                    return;
                 }
-            })
-            .detach();
-        }
-        ServerTxRequestOutcome::Replay(bytes) => {
-            spawn_send_response_target(target, bytes, udp.clone(), writers.clone());
-        }
-        ServerTxRequestOutcome::AckAbsorbed => {}
-        ServerTxRequestOutcome::AckToCore => {
-            if req.method.eq_ignore_ascii_case("ACK") {
-                if let Some(dialog_key) = extract_wire_call_id_and_cseq_num(&req.headers) {
-                    if let Some(invite_tx_id) = accepted_invite_by_dialog.remove(&dialog_key) {
-                        accepted_dialog_by_tx.remove(&invite_tx_id);
-                        server_txs.stop_retransmit(invite_tx_id);
-                    }
-                }
-            }
-            if let Some(runtime) = runtime_provider() {
-                let mut req_wire = req.clone();
-                req_wire.tx_id = 0;
-                let peer_wire = SipPeerWire {
-                    transport: transport.as_str().to_string(),
-                    remote_address: source.to_string(),
-                    local_address: listen_addr.to_string(),
+                let from = Inbound {
+                    transport: SipTransport::Udp,
+                    source,
+                    local: self.net.udp_socket(sock_idx).0,
+                    conn_id: None,
+                    sock_idx: Some(sock_idx),
                 };
-                crate::asyncrt::spawn(async move {
-                    let _ = runtime.sip(None, req_wire, peer_wire).await;
-                })
-                .detach();
+                self.on_message(bytes, from, now_ms);
+            }
+            SipCommand::InboundTcp {
+                conn_id,
+                bytes,
+                source,
+            } => {
+                let from = Inbound {
+                    transport: SipTransport::Tcp,
+                    source,
+                    local: self.tcp_listen,
+                    conn_id: Some(conn_id),
+                    sock_idx: None,
+                };
+                self.on_message(bytes, from, now_ms);
+            }
+            SipCommand::Respond {
+                tx_id,
+                response,
+                reply,
+            } => {
+                let _ = reply.send(self.respond(tx_id, response, now_ms));
+            }
+            SipCommand::SendRequest {
+                request,
+                destination,
+                forced_transport,
+                reply,
+            } => self.send_request(request, destination, forced_transport, reply, now_ms),
+            SipCommand::TcpClosed { conn_id } => {
+                self.net.tcp_writers.lock().await.remove(&conn_id);
+            }
+            SipCommand::Tick => self.on_tick(now_ms),
+        }
+    }
+
+    fn on_message(&mut self, bytes: Vec<u8>, from: Inbound, now_ms: u64) {
+        match parse_wire_message(&bytes) {
+            Ok(ParsedSipMessage::Request(req)) => self.on_request(req, from, now_ms),
+            Ok(ParsedSipMessage::Response(res)) => self.on_response(res, bytes, now_ms),
+            Err(err) => {
+                tracing::debug!(
+                    %err,
+                    source = %from.source,
+                    transport = from.transport.as_str(),
+                    "ignoring unparseable SIP message"
+                );
             }
         }
-        ServerTxRequestOutcome::CancelMatched { invite_tx_id } => {
-            let ok_cancel = build_wire_synthetic_response(req, 200, true, &[]);
-            spawn_send_response_target(target, ok_cancel, udp.clone(), writers.clone());
+    }
 
-            if let Some(invite_req) = server_reqs.get(&invite_tx_id) {
-                let resp_487 = build_wire_synthetic_response(invite_req, 487, true, &[]);
-                if let ServerTxResponseOutcome::Send {
-                    target: invite_target,
-                    response,
-                } = server_txs.on_response(invite_tx_id, 487, resp_487, now_ms)
-                {
-                    spawn_send_response_target(
-                        invite_target,
-                        response,
-                        cancel_invite_udp.clone(),
-                        writers.clone(),
+    fn on_request(&mut self, mut req: SipRequestWire, from: Inbound, now_ms: u64) {
+        if let Some(sock_idx) = from.sock_idx {
+            self.peer_udp_sock.insert(from.source, sock_idx);
+        }
+        let (sent_by_host, sent_by_port, has_rport, branch) =
+            extract_wire_via_details(&req.headers);
+        let fixup = sip::via_fixup(&sent_by_host, has_rport, from.source);
+        apply_wire_via_fixup(&mut req.headers, &fixup);
+        let target = sip::response_target(
+            from.transport,
+            from.conn_id,
+            None,
+            fixup.received,
+            fixup.rport,
+            sent_by_port,
+            from.source,
+        );
+        let sent_by = match sent_by_port {
+            Some(p) => format!("{sent_by_host}:{p}"),
+            None => sent_by_host,
+        };
+        let outcome = self.server_txs.on_request(
+            &branch,
+            &sent_by,
+            &req.method,
+            from.transport,
+            target.clone(),
+            now_ms,
+        );
+        self.on_request_outcome(outcome, req, from, target, now_ms);
+    }
+
+    fn on_request_outcome(
+        &mut self,
+        outcome: ServerTxRequestOutcome,
+        req: SipRequestWire,
+        from: Inbound,
+        target: ResponseTarget,
+        now_ms: u64,
+    ) {
+        let udp = self.net.udp_socket(from.sock_idx.unwrap_or(0)).1;
+        match outcome {
+            ServerTxRequestOutcome::New { tx_id, kind } => {
+                if let Some(sock_idx) = from.sock_idx {
+                    self.tx_udp_sock.insert(tx_id, sock_idx);
+                }
+                self.server_reqs.insert(tx_id, req.clone());
+                let Some(runtime) = (self.runtime_provider)() else {
+                    return;
+                };
+                if kind == ServerTxKind::Invite {
+                    // RFC 3261 §17.2.1: emit 100 Trying at once and cache it in the server
+                    // transaction, so a retransmitted INVITE replays it.
+                    let trying = build_wire_synthetic_response(&req, 100, false, &[]);
+                    self.submit_response(tx_id, 100, trying, now_ms);
+                }
+                self.dispatch(runtime, tx_id, req, from.peer());
+            }
+            ServerTxRequestOutcome::Replay(bytes) => {
+                self.net.send_response(target, bytes, udp);
+            }
+            ServerTxRequestOutcome::AckAbsorbed => {}
+            ServerTxRequestOutcome::AckToCore => {
+                if req.method.eq_ignore_ascii_case("ACK") {
+                    if let Some(dialog_key) = extract_wire_call_id_and_cseq_num(&req.headers) {
+                        if let Some(invite_tx_id) =
+                            self.accepted_invite_by_dialog.remove(&dialog_key)
+                        {
+                            self.accepted_dialog_by_tx.remove(&invite_tx_id);
+                            self.server_txs.stop_retransmit(invite_tx_id);
+                        }
+                    }
+                }
+                if let Some(runtime) = (self.runtime_provider)() {
+                    let peer = from.peer();
+                    crate::asyncrt::spawn(async move {
+                        let _ = runtime.sip(None, req, peer).await;
+                    })
+                    .detach();
+                }
+            }
+            ServerTxRequestOutcome::CancelMatched { invite_tx_id } => {
+                let ok_cancel = build_wire_synthetic_response(&req, 200, true, &[]);
+                self.net.send_response(target, ok_cancel, udp);
+                if let Some(invite_req) = self.server_reqs.get(&invite_tx_id) {
+                    let resp_487 = build_wire_synthetic_response(invite_req, 487, true, &[]);
+                    self.submit_response(invite_tx_id, 487, resp_487, now_ms);
+                }
+            }
+            ServerTxRequestOutcome::TableFull => {
+                let resp_503 =
+                    build_wire_synthetic_response(&req, 503, true, &[("Retry-After", "5")]);
+                self.net.send_response(target, resp_503, udp);
+            }
+        }
+    }
+
+    /// Run the Worker's `sip()` handler for a new transaction and submit what it returns.
+    fn dispatch(
+        &self,
+        runtime: crate::runtime::StatelessRuntime,
+        tx_id: u64,
+        req: SipRequestWire,
+        peer: SipPeerWire,
+    ) {
+        let cmd_tx = self.net.cmd_tx.clone();
+        let mut req_wire = req.clone();
+        req_wire.tx_id = tx_id;
+        crate::asyncrt::spawn(async move {
+            let response = match runtime.sip(None, req_wire, peer).await {
+                Ok(Some(response)) => response,
+                Ok(None) => return,
+                Err(err) => {
+                    tracing::warn!(
+                        tx_id,
+                        method = %req.method,
+                        %err,
+                        "SIP handler dispatch failed; returning 500"
                     );
+                    build_wire_synthetic_response_wire(&req, 500, "Server Internal Error", true, &[])
+                }
+            };
+            let (reply, _) = oneshot::channel();
+            let _ = cmd_tx.send(SipCommand::Respond {
+                tx_id,
+                response,
+                reply,
+            });
+        })
+        .detach();
+    }
+
+    fn on_response(&mut self, res: SipResponseWire, bytes: Vec<u8>, now_ms: u64) {
+        let (branch, cseq_method) = extract_wire_response_keys(&res.headers);
+        let (outcome, ack_effect) =
+            self.client_txs
+                .on_response(&branch, &cseq_method, res.status, bytes, now_ms);
+        if let Some(effect) = ack_effect {
+            self.on_client_effect(effect);
+        }
+        if let ClientTxResponseOutcome::Final { tx_id, .. } = outcome {
+            if let Some(reply) = self.pending_client_replies.remove(&tx_id) {
+                let _ = reply.send(Ok(res));
+            }
+        }
+    }
+
+    /// Submit an application response to a server transaction.
+    fn respond(&mut self, tx_id: u64, response: SipResponseWire, now_ms: u64) -> Result<()> {
+        let bytes = serialize_wire_response(&response)?;
+        anyhow::ensure!(
+            self.submit_response(tx_id, response.status, bytes, now_ms),
+            "transaction already closed or final"
+        );
+        if (200..300).contains(&response.status) {
+            if let Some(req) = self.server_reqs.get(&tx_id) {
+                if req.method.eq_ignore_ascii_case("INVITE") {
+                    if let Some(dialog_key) = extract_wire_call_id_and_cseq_num(&req.headers) {
+                        self.accepted_invite_by_dialog
+                            .insert(dialog_key.clone(), tx_id);
+                        self.accepted_dialog_by_tx.insert(tx_id, dialog_key);
+                    }
                 }
             }
         }
-        ServerTxRequestOutcome::TableFull => {
-            let resp_503 =
-                build_wire_synthetic_response(req, 503, true, &[("Retry-After", "5")]);
-            spawn_send_response_target(target, resp_503, udp.clone(), writers.clone());
+        Ok(())
+    }
+
+    /// Hand a response to the transaction and send it. Returns false when the
+    /// transaction is gone or already has a final response.
+    fn submit_response(&mut self, tx_id: u64, status: u16, bytes: Vec<u8>, now_ms: u64) -> bool {
+        match self.server_txs.on_response(tx_id, status, bytes, now_ms) {
+            ServerTxResponseOutcome::Send { target, response } => {
+                self.send_tx_response(tx_id, target, response);
+                true
+            }
+            ServerTxResponseOutcome::Drop => false,
+        }
+    }
+
+    fn send_tx_response(&self, tx_id: u64, target: ResponseTarget, bytes: Vec<u8>) {
+        let udp = self.net.resolve_tx_udp_socket(
+            tx_id,
+            &target,
+            &self.tx_udp_sock,
+            &self.peer_udp_sock,
+        );
+        self.net.send_response(target, bytes, udp);
+    }
+
+    fn send_request(
+        &mut self,
+        mut request: SipRequestWire,
+        destination: Option<String>,
+        forced_transport: Option<SipTransport>,
+        reply: oneshot::Sender<Result<SipResponseWire>>,
+        now_ms: u64,
+    ) {
+        let preliminary_len = estimate_wire_request_len(&request);
+        let target = sip::request_target(
+            destination.as_deref(),
+            None,
+            &request.uri,
+            forced_transport,
+            preliminary_len,
+        );
+
+        // Ensure a valid RFC 3261 Via header with a unique z9hG4bK branch is present.
+        let branch = match extract_wire_via_branch(&request.headers) {
+            Some(b) => b,
+            None => {
+                let mut entropy = [0u8; 16];
+                crate::asyncrt::rng("sip.branch").fill_bytes(&mut entropy);
+                let generated = sip::format_branch(entropy);
+                let (proto, via_addr) = match target.transport {
+                    SipTransport::Udp => {
+                        let want_v6 = target
+                            .host
+                            .parse::<std::net::IpAddr>()
+                            .map(|ip| ip.is_ipv6())
+                            .unwrap_or_else(|_| target.host.ends_with(".internal"));
+                        let addr = self
+                            .net
+                            .outbound_udp(want_v6)
+                            .map(|(addr, _)| addr)
+                            .unwrap_or_else(|_| self.net.udp_socket(0).0);
+                        ("UDP", addr)
+                    }
+                    SipTransport::Tcp => ("TCP", self.tcp_listen),
+                };
+                let via_val = format!("SIP/2.0/{proto} {via_addr};branch={generated};rport");
+                request.headers.insert(0, ("Via".to_string(), via_val));
+                generated
+            }
+        };
+
+        let req_bytes = match serialize_wire_request(&request) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let _ = reply.send(Err(e));
+                return;
+            }
+        };
+
+        // RFC 3261 §17.1.1.2: a 2xx ACK is not a client transaction and gets no response.
+        if request.method.eq_ignore_ascii_case("ACK") {
+            self.net.send_request(target, req_bytes);
+            let _ = reply.send(Ok(SipResponseWire {
+                status: 200,
+                reason: "OK".to_string(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            }));
+            return;
+        }
+
+        match self.client_txs.start(
+            &branch,
+            &request.method,
+            target.clone(),
+            req_bytes.clone(),
+            now_ms,
+        ) {
+            Ok(tx_id) => {
+                self.pending_client_replies.insert(tx_id, reply);
+                self.net.send_request(target, req_bytes);
+            }
+            Err(err) => {
+                let _ = reply.send(Err(anyhow!(err)));
+            }
+        }
+    }
+
+    fn on_tick(&mut self, now_ms: u64) {
+        for effect in self.server_txs.on_tick(now_ms) {
+            self.on_server_effect(effect, now_ms);
+        }
+        for effect in self.client_txs.on_tick(now_ms) {
+            self.on_client_effect(effect);
+        }
+    }
+
+    fn on_server_effect(&mut self, effect: ServerTxEffect, now_ms: u64) {
+        match effect {
+            ServerTxEffect::SendAuto100Trying { tx_id, .. } => {
+                if let Some(req) = self.server_reqs.get(&tx_id) {
+                    let trying = build_wire_synthetic_response(req, 100, false, &[]);
+                    self.submit_response(tx_id, 100, trying, now_ms);
+                }
+            }
+            ServerTxEffect::SendResponse {
+                tx_id,
+                target,
+                response,
+            } => {
+                if !response.is_empty() {
+                    self.send_tx_response(tx_id, target, response);
+                }
+            }
+            ServerTxEffect::SendTimeoutResponse { tx_id, target } => {
+                let timeout_resp = match self.server_reqs.get(&tx_id) {
+                    Some(req) => build_wire_synthetic_response(req, 408, true, &[]),
+                    None => {
+                        b"SIP/2.0 408 Request Timeout\r\nContent-Length: 0\r\n\r\n".to_vec()
+                    }
+                };
+                self.send_tx_response(tx_id, target, timeout_resp);
+            }
+            ServerTxEffect::Terminated { tx_id } => {
+                self.server_reqs.remove(&tx_id);
+                self.tx_udp_sock.remove(&tx_id);
+                if let Some(dialog_key) = self.accepted_dialog_by_tx.remove(&tx_id) {
+                    if self.accepted_invite_by_dialog.get(&dialog_key) == Some(&tx_id) {
+                        self.accepted_invite_by_dialog.remove(&dialog_key);
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_client_effect(&mut self, effect: ClientTxEffect) {
+        match effect {
+            ClientTxEffect::SendRequest { target, request } => {
+                self.net.send_request(target, request);
+            }
+            ClientTxEffect::SendAck {
+                target,
+                request,
+                response,
+            } => {
+                if let Some(ack_bytes) = build_ack_for_non_2xx(&request, &response) {
+                    self.net.send_request(target, ack_bytes);
+                }
+            }
+            ClientTxEffect::Timeout { tx_id } => {
+                if let Some(reply) = self.pending_client_replies.remove(&tx_id) {
+                    let _ = reply.send(Err(anyhow!("SIP client transaction {tx_id} timed out")));
+                }
+            }
+            ClientTxEffect::Terminated { .. } => {}
         }
     }
 }
