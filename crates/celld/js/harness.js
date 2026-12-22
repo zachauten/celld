@@ -5654,6 +5654,7 @@ __celld.__sipPeer = (peerObj) => {
     port: peerObj.port || (lastColon > 0
       ? Number(remoteAddress.slice(lastColon + 1)) || 5060
       : 5060),
+    // The runtime decides this, never the message.
     trusted: peerObj.trusted === true,
   };
 };

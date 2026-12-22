@@ -1233,6 +1233,8 @@ impl SipActor {
 }
 
 #[cfg(test)]
+mod auth_tests;
+#[cfg(test)]
 mod call_tests;
 #[cfg(test)]
 mod network_tests;
