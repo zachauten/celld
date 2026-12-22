@@ -39,7 +39,7 @@ export default {
 ```
 
 The [sip-registrar example](../../examples/sip-registrar) is a complete one that
-also looks up registered users for calls.
+also looks up registered users for calls, and reaches phones behind a NAT.
 
 ## API
 
@@ -80,6 +80,7 @@ Represents an inbound or outbound SIP request.
 - `request.createResponse(status, reason, headers, body)`: builds a response that carries the request's `Via`, `From`, `To`, `Call-ID` and `CSeq`. Every response to one request gets the same `To` tag. A 101-299 response to an `INVITE` also copies its `Record-Route` headers, so later requests in the call pass through the same proxies.
 - `request.toTag`: our tag in the call. That is the one the peer sent back in `To` or, before that, the one that every response to this request gets. Set it before the first response to choose the tag. It cannot be set on a request that already has one in `To`.
 - `request.peer.trusted`: `true` when the request came from a source that the operator trusts, such as a carrier trunk.
+- `request.flow`: the way back to whoever sent the request, as an opaque string for the `flow` option of `send()`. See [Phones behind a NAT](#phones-behind-a-nat).
 - `request.synthetic`: `true` when celld itself reports the end of a call. See [Calls that end early](#calls-that-end-early).
 
 #### `SipResponse`
@@ -126,10 +127,12 @@ console.log("Remote PBX status:", response.status);
 - Options:
   - `destination`: optional URI, `"host"` or `"host:port"` to send to instead of the first `Route` or the request URI.
   - `transport`: optional `"udp"`, `"tcp"` or `"tls"`. Any other value is an error. See [Where a request goes](#where-a-request-goes).
+  - `flow`: the `flow` of an earlier `SipRequest`, to send over the way that request came. It cannot be combined with `destination` or `transport`. See [Phones behind a NAT](#phones-behind-a-nat).
   - `auth`: optional `{ username, password }` (or `{ user, password }`) for digest authentication. On a `401` or `407`, `send()` answers the challenge, increments `CSeq`, and retries once. Of several challenges it takes the strongest it supports: `SHA-256` before `MD5`, each also as `-sess`, and `qop=auth` before none. It rejects with an error that lists the offers when it supports none of them, as with `SHA-512-256` or `qop=auth-int` alone.
   - `onProvisional`: called with each 101-199 `SipResponse`, such as `180 Ringing` or `183 Session Progress`. celld waits for the promise it returns before it delivers the next one. If it throws, `send()` cancels the call and rejects with that error.
   - `signal`: an `AbortSignal`. Aborting it cancels an `INVITE` (RFC 3261 `CANCEL`), and `send()` rejects with the abort reason at once. Another event can abort it, for example the one that handles the caller's own `CANCEL`.
   - `ringTimeoutMs`: how long an `INVITE` may go without a final response. The default is 32 seconds until the first provisional response, then 180 seconds after each one.
+- Adds the headers that every request needs if yours leaves them out: `From` (anonymous), `To`, `Call-ID`, `CSeq` and `Max-Forwards`, besides `Via`, which is always celld's own.
 - Rejects with a `DOMException` named `TimeoutError` when no final response arrives in time.
 - When `send()` ends without a final response, or its event ends first, celld cancels the `INVITE`. If the peer had already answered, celld acknowledges the answer and hangs up, so no call is left open.
 - On UDP, automatically executes RFC 3261 client transaction timers (Timer A retransmissions and Timer B timeout).
@@ -159,6 +162,32 @@ When a server refuses the connection, answers `503`, or stays silent for 8 secon
 A request of more than 1300 bytes goes over TCP if nothing names a transport, and over UDP if the server does not accept TCP.
 
 `sips:` URIs always use TLS, on port 5061 by default, and never fall back to another transport. The server's certificate must be valid for the host name in the URI, whatever DNS says. celld trusts the public certificate authorities and those in `CELLD_SIP_TLS_CA`.
+
+#### Phones behind a NAT
+
+A phone at home writes a private address in its `Contact`, and its router lets nothing in but answers from the address and port it called. So store `request.flow` with each registration, and send calls over it:
+
+```js
+// REGISTER
+await ctx.storage.put(`user:${user}`, { contact, flow: request.flow, expiresAt });
+
+// INVITE for that user, on any node
+try {
+  response = await send(invite, { flow: phone.flow });
+} catch (error) {
+  if (error.code !== "SIP_FLOW_CLOSED") throw error;
+  return request.createResponse(480, "Temporarily Unavailable");
+}
+```
+
+The request leaves through the node, socket and connection that the phone used, whichever node runs the application.
+
+- **UDP**: a flow survives a restart of the node, if the node keeps its `CELLD_NODE` name and SIP address. Without `CELLD_NODE`, the name is new at each start.
+- **TCP and TLS**: a flow ends with its connection. `send()` then rejects at once with an error whose `code` is `"SIP_FLOW_CLOSED"`. It does the same when the node of the phone is not in the fleet any more.
+- A flow is signed, so a changed one is refused. Whoever has it can reach the phone, so do not show it to others.
+- celld sends each registered UDP phone an empty line every 25 seconds, which keeps the router's port open, and answers the keepalives of phones on TCP and TLS. It keeps that list in memory, so after a restart a phone gets keepalives again from its next `REGISTER`. Grant a short `Expires`, such as 120 seconds.
+
+A `SipDialog` keeps the flow of the call. Its `BYE` and re-`INVITE` reach a caller behind a NAT without any code of yours.
 
 #### `SipUri`
 
@@ -209,6 +238,7 @@ const restored = SipDialog.fromJSON(await ctx.storage.get("dialog"));
 - `SipDialog.fromClientTransaction(inviteRequest, response, sendOptions?)`
 - `SipDialog.generateTag(prefix?)`
 - `dialog.routeSet`: the proxies that asked to stay on the path (`Record-Route`). Requests go to the first one. A dialog saved without this field loads with an empty route set.
+- `dialog.flow`: the way back to the peer, taken from the `INVITE` that came in, or from the `flow` option in `sendOptions`. `ACK`, `BYE` and other requests use it, unless the call has a route set or you pass a `destination` or `transport`. When the flow has closed, they go to the address in the dialog. If the peer opens a new connection during a call, set `dialog.flow = request.flow` from its latest request.
 - `dialog.remoteCSeq`: the `CSeq` number of the peer's `INVITE`, or `null` when celld started the call.
 - `SipDialog.fromJSON(obj)` / `dialog.toJSON()`
 - `dialog.createRequest(method, init?)`
@@ -381,6 +411,28 @@ For long-running or asynchronous operations (e.g., ringing, database lookups, or
 2. Keep a reference to `request`.
 3. Call `await request.respond(response)` or `await request.reply(status, reason, headers, body)` when ready.
 
+### More than one node
+
+Phones and carriers must reach each node directly. Give each node a public address of its own, set it in `CELLD_SIP_ADVERTISE_ADDR`, and list the nodes in DNS: `SRV` records, or several `A` records. A load balancer in front of SIP is not supported. The retransmissions, `CANCEL`, `ACK` and `BYE` of a call have to reach the node that has the call, and a phone behind a NAT accepts packets only from the address it registered with.
+
+The application can run anywhere. When a Durable Object on another node answers a request, now or later, the answer goes back over the internal network to the node that received the request, and leaves from there. `respond()` rejects if that node restarted in the meantime. During a rolling upgrade, it also rejects when the other node runs a version without this feature.
+
+Verify logins in the Worker, before you call a Durable Object. The node that received the request counts failed logins against their source, and it does not hear of those that another node checked.
+
+### Stopping a node
+
+By default a node that is told to stop drops its calls. Set `CELLD_SIP_DRAIN_MAX_S` to let them finish first, and give the process manager more time than that before it kills the process:
+
+| Part of the stop | Longest time |
+| --- | --- |
+| Calls finish | `CELLD_SIP_DRAIN_MAX_S` |
+| Applications hang up on the calls that are left | 5 seconds |
+| Cells are handed over and the process ends | `CELLD_SHUTDOWN_TOTAL_MS` |
+
+While calls finish, the health check fails, new `INVITE` and `REGISTER` requests get `503`, and requests inside a call work as usual. The node goes on as soon as no `INVITE` is unanswered in either direction and no media session is open. At the limit, calls that still ring get `503` and the application a synthetic `CANCEL`, and each open media session gets a [`draining` event](./media.md#mediasession) so that the application can send `BYE`. A second stop signal skips the wait.
+
+**celld does not wait for an answered call whose audio does not pass through this node**, because it cannot tell that the call is still up. Nothing plays or breaks on this node then, but the `BYE` of such a call finds the node gone.
+
 ## On the open internet
 
 A public SIP port is scanned and attacked within hours. Before you open one:
@@ -389,6 +441,7 @@ A public SIP port is scanned and attacked within hours. Before you open one:
 2. List the networks of your carriers in `CELLD_SIP_TRUSTED`. A busy trunk sends more from one address than the limit per source allows.
 3. Prefer TLS for trunks and phones.
 4. Set `CELLD_SIP_ADVERTISE_ADDR` to the public address of the node.
+5. Set `CELLD_SIP_DRAIN_MAX_S`, so that a restart does not cut calls off. See [Stopping a node](#stopping-a-node).
 
 ### Limits
 
@@ -436,6 +489,7 @@ Give a peer on TCP or TLS a `Contact` that names its transport, as in `<sip:me@p
 | | `CELLD_SIP_MAX_DISPATCHES` | `sip()` handlers running at once (default: `4096`) |
 | | `CELLD_SIP_MAX_CONNECTIONS` | Inbound TCP and TLS connections (default: `4096`) |
 | | `CELLD_SIP_MAX_CONNECTIONS_PER_IP` | The same from one address (default: `64`) |
+| | `CELLD_SIP_DRAIN_MAX_S` | How long a stopping node waits for its calls, in seconds (default: `0`, with a warning at startup) |
 | `--no-sip` | `CELLD_NO_SIP=1` | Disable SIP listener |
 
 ## Real-Time Media (RTP / SRTP)

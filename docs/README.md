@@ -482,7 +482,10 @@ default 10 seconds) hands off without the snapshot. Busy cells move first.
 
 You must set the orchestrator stop grace (systemd `TimeoutStopSec`,
 Kubernetes `terminationGracePeriodSeconds`) above
-`CELLD_SHUTDOWN_TOTAL_MS`, or SIGKILL can interrupt the handoff. celld
+`CELLD_SHUTDOWN_TOTAL_MS`, or SIGKILL can interrupt the handoff. A node
+that takes SIP calls can also wait for them to finish before all this, for
+up to `CELLD_SIP_DRAIN_MAX_S`, and then needs that much more, and 5
+seconds. See [Stopping a node](services/sip.md#stopping-a-node). celld
 rejects the removed `CELLD_SHUTDOWN_DRAIN_MS` and
 `CELLD_DRAIN_TOKEN_WAIT_MS` at startup.
 
@@ -657,6 +660,7 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_SIP_TRUSTED`, `CELLD_SIP_ALLOW`, `CELLD_SIP_DENY` | Comma-separated networks. See [SIP on the open internet](services/sip.md#on-the-open-internet) |
 | `CELLD_SIP_SOURCE_RATE` | SIP messages per second from one source (default: `100`) |
 | `CELLD_SIP_MAX_TRANSACTIONS`, `CELLD_SIP_MAX_DISPATCHES`, `CELLD_SIP_MAX_CONNECTIONS`, `CELLD_SIP_MAX_CONNECTIONS_PER_IP` | How much of the node SIP peers may use (defaults: `65536`, `4096`, `4096`, `64`) |
+| `CELLD_SIP_DRAIN_MAX_S` | How long a stopping node waits for its SIP calls, in seconds (default: `0`, with a warning at startup). See [Stopping a node](services/sip.md#stopping-a-node) |
 | `CELLD_NO_SIP` | Set to `1` to disable the SIP listener entirely. The same as `--no-sip` |
 | `CELLD_INTERNAL_ADDR` | The peer and operator listener. The same as `--internal-listen` |
 | `CELLD_ADVERTISE` | The internal address that peers can reach. The same as `--advertise` |
