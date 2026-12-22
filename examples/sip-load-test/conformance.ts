@@ -892,7 +892,6 @@ const cases: Case[] = [
   },
   {
     name: "sips-never-plaintext",
-    expectFail: { task: "3.1", error: /sent over UDP/ },
     run: async (ctx) => {
       const udp = await Udp.open();
       const first: Buffer[] = [];

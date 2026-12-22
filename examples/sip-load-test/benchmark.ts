@@ -810,6 +810,8 @@ async function main() {
       env: {
         ...Deno.env.toObject(),
         CELLD_SIP_ADDR: `127.0.0.1:${cfg.sipPort}`,
+        // Every call comes from one address here.
+        CELLD_SIP_SOURCE_RATE: "1000000",
       },
       stdout: "null",
       stderr: "piped",
