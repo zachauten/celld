@@ -169,6 +169,11 @@ pub(crate) enum SipCommand {
         reply: oneshot::Sender<Result<()>>,
     },
     SendRequest(OutboundStart),
+    /// The Worker's handler for a request has ended.
+    Returned {
+        tx_id: u64,
+        response: Option<SipResponseWire>,
+    },
     /// The host name of a waiting request was looked up.
     Resolved {
         id: u64,
@@ -251,6 +256,7 @@ pub async fn start_sip_server_multi(
         server_txs: ServerTransactions::new(65_536, 32_000).with_max_ring_ms(config.max_ring_ms),
         calls: HashMap::new(),
         accepted_invite_by_dialog: HashMap::new(),
+        ended_early: HashMap::new(),
         client_txs: ClientTransactions::new(65_536),
         resolving: HashMap::new(),
         explicit_destinations: HashMap::new(),
@@ -300,7 +306,16 @@ struct ServerCall {
     /// Index of the UDP socket to answer from.
     sock_idx: usize,
     /// Set once an INVITE got a 2xx, to find it again by the ACK.
-    accepted_dialog: Option<(String, u32)>,
+    accepted_dialog: Option<AckKey>,
+}
+
+/// What an ACK for a 2xx has in common with its INVITE: Call-ID, CSeq number and
+/// our tag. Two branches of a forked INVITE differ only in the tag.
+type AckKey = (String, u32, String);
+
+fn ack_key(headers: &[(String, String)], our_tag: &str) -> Option<AckKey> {
+    let (call_id, cseq) = extract_wire_call_id_and_cseq_num(headers)?;
+    Some((call_id, cseq, our_tag.to_string()))
 }
 
 /// Where the application asked an INVITE to go, for the requests the runtime may
@@ -317,7 +332,10 @@ struct SipActor {
     runtime_provider: RuntimeProvider,
     server_txs: ServerTransactions,
     calls: HashMap<u64, ServerCall>,
-    accepted_invite_by_dialog: HashMap<(String, u32), u64>,
+    accepted_invite_by_dialog: HashMap<AckKey, u64>,
+    /// New calls that ended while the Worker's INVITE handler still ran. If it
+    /// answers after all, it has to learn that there is no call.
+    ended_early: HashMap<u64, (SipRequestWire, SipPeerWire)>,
     client_txs: ClientTransactions,
     /// Requests that wait for a DNS answer.
     resolving: HashMap<u64, (OutboundStart, RequestTarget)>,
@@ -370,6 +388,7 @@ impl SipActor {
             } => {
                 let _ = reply.send(self.respond(tx_id, response, now_ms));
             }
+            SipCommand::Returned { tx_id, response } => self.on_returned(tx_id, response, now_ms),
             SipCommand::SendRequest(start) => self.send_request(start, now_ms),
             SipCommand::Resolved { id, address } => {
                 let Some((start, mut target)) = self.resolving.remove(&id) else {
@@ -484,7 +503,8 @@ impl SipActor {
             }
             ServerTxRequestOutcome::AckAbsorbed => {}
             ServerTxRequestOutcome::AckToCore => {
-                if let Some(dialog) = extract_wire_call_id_and_cseq_num(&req.headers) {
+                let our_tag = header(&req.headers, "to").and_then(tag_param).unwrap_or_default();
+                if let Some(dialog) = ack_key(&req.headers, our_tag) {
                     if let Some(invite_tx_id) = self.accepted_invite_by_dialog.remove(&dialog) {
                         self.server_txs.on_ack(invite_tx_id);
                     }
@@ -503,6 +523,7 @@ impl SipActor {
                 // Refused when the call already has a final response. Then the CANCEL
                 // came too late, or is a repeat, and the Worker must not see it.
                 if self.submit_response(invite_tx_id, 487, terminated, now_ms) {
+                    self.note_early_end(invite_tx_id);
                     self.notify_worker(req, self.peer(&from));
                 }
             }
@@ -519,10 +540,17 @@ impl SipActor {
             return;
         };
         let request = &call.request;
+        // RFC 3261 §9.2: a CANCEL that matches no INVITE has nothing to cancel. The
+        // Worker must not take it for the end of an answered call.
+        if request.method == "CANCEL" {
+            let unknown = build_wire_synthetic_response(request, 481, &[]);
+            self.submit_response(tx_id, 481, unknown, now_ms);
+            return;
+        }
         let unsupported =
             sip::unsupported_extensions(header_values(&request.headers, "require")).join(", ");
-        // RFC 3261 §8.2.2.3: Require is ignored in a CANCEL. An ACK never gets here.
-        if !unsupported.is_empty() && request.method != "CANCEL" {
+        // An ACK never gets here, and must not be answered.
+        if !unsupported.is_empty() {
             let refusal =
                 build_wire_synthetic_response(request, 420, &[("Unsupported", &unsupported)]);
             self.submit_response(tx_id, 420, refusal, now_ms);
@@ -562,8 +590,7 @@ impl SipActor {
         let cmd_tx = self.net.cmd_tx.clone();
         crate::asyncrt::spawn(async move {
             let response = match runtime.sip(None, req.clone(), peer).await {
-                Ok(Some(response)) => response,
-                Ok(None) => return,
+                Ok(response) => response,
                 Err(err) => {
                     tracing::warn!(
                         tx_id,
@@ -571,15 +598,10 @@ impl SipActor {
                         %err,
                         "SIP handler dispatch failed; returning 500"
                     );
-                    build_wire_synthetic_response_wire(&req, 500, &[])
+                    Some(build_wire_synthetic_response_wire(&req, 500, &[]))
                 }
             };
-            let (reply, _) = oneshot::channel();
-            let _ = cmd_tx.send(SipCommand::Respond {
-                tx_id,
-                response,
-                reply,
-            });
+            let _ = cmd_tx.send(SipCommand::Returned { tx_id, response });
         })
         .detach();
     }
@@ -629,8 +651,39 @@ impl SipActor {
         }
     }
 
+    /// The runtime gave the caller a final response while the handler was running.
+    fn note_early_end(&mut self, tx_id: u64) {
+        // Without a To tag there was no call before this INVITE.
+        if let Some(call) = self.calls.get(&tx_id).filter(|call| {
+            call.request.method == "INVITE" && call.request.to_tag.is_some()
+        }) {
+            let ended = (call.request.clone(), call.peer.clone());
+            self.ended_early.insert(tx_id, ended);
+        }
+    }
+
+    fn on_returned(&mut self, tx_id: u64, response: Option<SipResponseWire>, now_ms: u64) {
+        let ended_early = self.ended_early.remove(&tx_id);
+        let Some(response) = response else {
+            return;
+        };
+        let answered = (200..300).contains(&response.status);
+        if let Some((invite, peer)) = ended_early.filter(|_| answered) {
+            // The CANCEL overtook the INVITE on its way to the Worker, or the
+            // Worker did not act on it. It now believes that the call is up.
+            self.notify_worker(build_synthetic_ending(&invite, Ending::AnsweredTooLate), peer);
+            return;
+        }
+        if let Err(err) = self.respond(tx_id, response, now_ms) {
+            tracing::debug!(tx_id, %err, "SIP response from the handler was not sent");
+        }
+    }
+
     /// Submit an application response to a server transaction.
-    fn respond(&mut self, tx_id: u64, response: SipResponseWire, now_ms: u64) -> Result<()> {
+    fn respond(&mut self, tx_id: u64, mut response: SipResponseWire, now_ms: u64) -> Result<()> {
+        if let Some(call) = self.calls.get(&tx_id) {
+            complete_response(&mut response, &call.request);
+        }
         let bytes = serialize_wire_response(&response)?;
         anyhow::ensure!(
             self.submit_response(tx_id, response.status, bytes, now_ms),
@@ -646,7 +699,8 @@ impl SipActor {
             }
         }
         if (200..300).contains(&response.status) && call.request.method == "INVITE" {
-            call.accepted_dialog = extract_wire_call_id_and_cseq_num(&call.request.headers);
+            let our_tag = header(&response.headers, "to").and_then(tag_param).unwrap_or_default();
+            call.accepted_dialog = ack_key(&call.request.headers, our_tag);
             if let Some(dialog) = &call.accepted_dialog {
                 self.accepted_invite_by_dialog.insert(dialog.clone(), tx_id);
             }
@@ -773,6 +827,7 @@ impl SipActor {
                 target: target.clone(),
                 bytes: bytes.clone(),
                 ring_timeout_ms,
+                in_dialog: header(&request.headers, "to").and_then(tag_param).is_some(),
             },
             now_ms,
         );
@@ -832,7 +887,8 @@ impl SipActor {
                 let timeout = build_wire_synthetic_response(&request, 408, &[]);
                 self.submit_response(tx_id, 408, timeout, now_ms);
                 if request.method == "INVITE" {
-                    self.notify_worker(build_synthetic_ending(&request, false), peer);
+                    self.note_early_end(tx_id);
+                    self.notify_worker(build_synthetic_ending(&request, Ending::RingTimeout), peer);
                 }
             }
             ServerTxEffect::AckTimeout { tx_id } => {
@@ -852,7 +908,7 @@ impl SipActor {
                     };
                     self.send_own_request(bye, Some(destination), transport, now_ms);
                 }
-                self.notify_worker(build_synthetic_ending(&request, true), peer);
+                self.notify_worker(build_synthetic_ending(&request, Ending::AckTimeout), peer);
             }
             ServerTxEffect::Terminated { tx_id } => {
                 let dialog = self.calls.remove(&tx_id).and_then(|call| call.accepted_dialog);

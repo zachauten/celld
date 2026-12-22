@@ -288,7 +288,9 @@
         // 3. To (add tag for non-100 if none exists)
         if (!this.headers.has("to") && req.headers.has("to")) {
           let toVal = req.headers.get("to");
-          if (this.status !== 100 && !toVal.toLowerCase().includes(";tag=")) {
+          // Only what follows the brackets belongs to the header.
+          const params = toVal.slice(toVal.lastIndexOf(">") + 1);
+          if (this.status !== 100 && !/;\s*tag\s*=/i.test(params)) {
             req._toTag ??= generateHex(4);
             toVal += `;tag=${req._toTag}`;
           }

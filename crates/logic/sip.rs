@@ -133,7 +133,8 @@ pub fn frame(buf: &[u8], max_bytes: usize) -> FrameDecision {
         Err(err) => return FrameDecision::Reject(err),
     };
 
-    let total_len = header_end + 4 + content_length;
+    // A length near `usize::MAX` must not wrap around to a small one.
+    let total_len = (header_end + 4).saturating_add(content_length);
     if total_len > max_bytes {
         return FrameDecision::Reject(FrameError::Oversize {
             max: max_bytes,
@@ -1031,6 +1032,9 @@ pub struct ClientRequest {
     pub bytes: Vec<u8>,
     /// How long an INVITE may ring, counted from the start.
     pub ring_timeout_ms: Option<u64>,
+    /// The request belongs to an existing call. Giving up a re-INVITE must not
+    /// end that call.
+    pub in_dialog: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1091,8 +1095,7 @@ struct Answer {
     discarded: bool,
 }
 
-/// Answers remembered per INVITE. Later forks are still discarded, but a repeat
-/// of their 2xx gets another BYE.
+/// Answers handled per INVITE. Later forks are ignored.
 const MAX_ANSWERS: usize = 16;
 
 struct ClientTx {
@@ -1102,6 +1105,7 @@ struct ClientTx {
     target: RequestTarget,
     request_bytes: Vec<u8>,
     dialog: (String, u32),
+    in_dialog: bool,
     started_ms: u64,
     ring_timeout_ms: Option<u64>,
     cancel: Cancel,
@@ -1128,7 +1132,7 @@ impl ClientTx {
             target: self.target.clone(),
             invite: self.request_bytes.clone(),
             response,
-            bye,
+            bye: bye && !self.in_dialog,
         }
     }
 
@@ -1146,7 +1150,14 @@ impl ClientTx {
             }
         };
         self.state = ClientTxState::Proceeding;
-        self.next_retransmit_ms = None; // Stop retransmitting request
+        // An INVITE is no longer repeated. Other requests go on at a slower pace,
+        // because only a repeat recovers a lost final response (RFC 3261 §17.1.2.2).
+        if self.kind == ClientTxKind::NonInvite && self.next_retransmit_ms.is_some() {
+            self.retransmit_interval_ms = DEFAULT_T2_MS;
+            self.next_retransmit_ms = Some(now_ms + DEFAULT_T2_MS);
+        } else {
+            self.next_retransmit_ms = None;
+        }
         match self.cancel {
             Cancel::Wanted => {
                 return (ClientTxResponseOutcome::Absorbed, Some(self.send_cancel(now_ms)));
@@ -1194,14 +1205,16 @@ impl ClientTx {
             self.next_retransmit_ms = None;
             self.deadline_ms = now_ms + DEFAULT_TIMER_L_MS;
         }
-        if self.answers.len() < MAX_ANSWERS {
-            self.answers.push(Answer {
-                to_tag: to_tag.to_string(),
-                response: response.clone(),
-                ack: None,
-                discarded: !wanted,
-            });
+        // Every answer costs an ACK and a BYE to an address the peer picks.
+        if self.answers.len() >= MAX_ANSWERS {
+            return (ClientTxResponseOutcome::Absorbed, None);
         }
+        self.answers.push(Answer {
+            to_tag: to_tag.to_string(),
+            response: response.clone(),
+            ack: None,
+            discarded: !wanted,
+        });
         if wanted {
             let tx_id = self.id;
             (ClientTxResponseOutcome::Final { tx_id, response }, None)
@@ -1292,6 +1305,7 @@ impl ClientTransactions {
             target: request.target,
             request_bytes: request.bytes,
             dialog,
+            in_dialog: request.in_dialog,
             started_ms: now_ms,
             ring_timeout_ms,
             cancel: Cancel::No,
@@ -1317,6 +1331,9 @@ impl ClientTransactions {
         match tx.state {
             ClientTxState::Calling if tx.cancel == Cancel::No => {
                 tx.cancel = Cancel::Wanted;
+                // However short the ring limit was, a phone that reacts late must
+                // still find the transaction and be told to stop.
+                tx.deadline_ms = tx.deadline_ms.max(now_ms + DEFAULT_TIMER_H_MS);
                 None
             }
             ClientTxState::Proceeding if tx.cancel == Cancel::No => Some(tx.send_cancel(now_ms)),

@@ -487,3 +487,90 @@ fn unread_provisionals_are_bounded_and_the_answer_is_kept() {
         assert_eq!((&*seen[0], &*seen[32]), ("68", "100"));
     });
 }
+
+#[test]
+fn a_cancel_without_an_invite_gets_a_481_and_no_handler() {
+    with_worker(
+        r#"return request.createResponse(200);"#,
+        |peer, server| async move {
+            peer.send(&peer.request("CANCEL", server, ""), server).await;
+            let (response, _) = peer.expect("SIP/2.0").await;
+            assert!(response.starts_with("SIP/2.0 481"), "{response}");
+        },
+    );
+}
+
+#[test]
+fn both_branches_of_a_forked_invite_can_be_answered() {
+    with_worker(
+        r#"if (request.method === "INVITE") return request.createResponse(200);"#,
+        |peer, server| async move {
+            let mut confirmed = Vec::new();
+            for branch in ["one", "two"] {
+                let invite = peer.request("INVITE", server, "").replace("z9hG4bK-", &format!("z9hG4bK-{branch}-"));
+                peer.send(&invite, server).await;
+                confirmed.push(line(&peer.expect("200").await.0, "To").to_string());
+            }
+            assert_ne!(confirmed[0], confirmed[1]);
+            for (n, to) in confirmed.iter().enumerate() {
+                let ack = peer
+                    .request("ACK", server, "")
+                    .replace("z9hG4bK-", &format!("z9hG4bK-ack-{n}-"))
+                    .replace(&format!("To: <sip:worker@{server}>"), &format!("To: {to}"));
+                peer.send(&ack, server).await;
+            }
+            // Without its ACK, a 200 is repeated after 500ms. One may have been on
+            // its way before the ACKs, so only count what comes after a pause.
+            crate::asyncrt::sleep(Duration::from_millis(100)).await;
+            let mut buf = vec![0u8; 8192];
+            while peer.socket.try_recv_from(&mut buf).is_ok() {}
+            let repeat = crate::asyncrt::timeout(
+                Duration::from_millis(1200),
+                peer.socket.recv_from(&mut buf),
+            );
+            assert!(repeat.await.is_err(), "a confirmed 200 was repeated");
+        },
+    );
+}
+
+#[test]
+fn a_worker_that_answers_a_cancelled_call_is_told_that_it_is_over() {
+    with_worker(
+        r#"
+        if (request.method === "INVITE") {
+            await new Promise((resolve) => setTimeout(resolve, 500));
+            return request.createResponse(200);
+        }
+        if (request.method === "BYE" && request.synthetic) {
+            await send(new SipRequest("INFO", `sip:peer@${request.headers.get("Via").match(/UDP ([^;]+)/)[1]}`, {
+                headers: {
+                    From: "<sip:w@x>;tag=1", To: "<sip:p@x>", "Call-ID": "report", CSeq: "1 INFO",
+                    "X-Reason": request.headers.get("Reason"),
+                },
+            }));
+        }
+        "#,
+        |peer, server| async move {
+            peer.send(&peer.request("INVITE", server, ""), server).await;
+            peer.expect("100").await;
+            peer.send(&peer.request("CANCEL", server, ""), server).await;
+            peer.expect("487").await;
+            let (report, celld) = peer.expect("INFO").await;
+            assert!(line(&report, "X-Reason").contains("after the caller gave up"), "{report}");
+            peer.send(&peer.response(&report, "200 OK"), celld).await;
+        },
+    );
+}
+
+#[test]
+fn an_unconfirmed_reinvite_is_hung_up_with_the_tag_it_came_with() {
+    let raw = b"INVITE sip:a@b SIP/2.0\r\nVia: SIP/2.0/UDP a;branch=z1\r\nFrom: <sip:p@h>;tag=peer\r\n\
+        To: <sip:w@h>;tag=ours\r\nCall-ID: c\r\nCSeq: 2 INVITE\r\nContact: <sip:p@phone>\r\n\r\n";
+    let Ok(ParsedSipMessage::Request(reinvite)) = parse_wire_message(raw) else {
+        panic!("expected a request");
+    };
+    let (bye, _) = build_ack_timeout_bye(&reinvite).expect("a BYE");
+    assert_eq!(bye.uri, "sip:p@phone");
+    assert_eq!(header(&bye.headers, "from"), Some("<sip:w@h>;tag=ours"));
+    assert_eq!(header(&bye.headers, "to"), Some("<sip:p@h>;tag=peer"));
+}

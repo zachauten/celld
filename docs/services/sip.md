@@ -212,8 +212,11 @@ celld answers a `CANCEL` with `200` and the `INVITE` with `487`, and then passes
 | The caller cancels | `200`, and `487` for the `INVITE` | the `CANCEL` |
 | The call rings for too long | `408` | a synthetic `CANCEL` |
 | No `ACK` arrives within 32 seconds of a 2xx | `BYE` | a synthetic `BYE` |
+| The handler returns a 2xx after the caller cancelled or the ringing expired | nothing more | a synthetic `BYE` |
 
 Return values for these requests are ignored. The same cleanup code can serve real and synthetic requests.
+
+A `CANCEL` whose `To` header has a tag ends a re-`INVITE`, not the call: `SipUri.parse(request.headers.get("To"))?.tag`. celld answers a `CANCEL` that matches no pending `INVITE` with `481` and does not pass it on.
 
 An inbound `INVITE` has 32 seconds to get its first 101-199 response from the application. After that it may ring for 180 seconds, restarted by each further one, up to `CELLD_SIP_MAX_RING_S` in total. celld repeats the last one every 60 seconds so that proxies on the path keep the call. A handler that waits longer than `CELLD_HANDLER_BUDGET_S` for the call to be answered is stopped, so raise that limit too for longer ringing.
 

@@ -1114,9 +1114,15 @@ fn test_sip_udp_200_ok_retransmits_until_ack_with_different_branch() {
         let ok2 = String::from_utf8_lossy(&buf[..n]);
         assert!(ok2.starts_with("SIP/2.0 200"), "expected retransmitted 200 OK, got: {ok2}");
 
+        // The Worker returned a bare `SipResponse`. The runtime adds what a peer
+        // needs to match it, including our tag.
+        let to = ok1.lines().find_map(|line| line.strip_prefix("To: ")).expect("a To header");
+        assert!(to.starts_with("<sip:uas@test>;tag="), "{to}");
+        assert!(ok1.contains("branch=z9hG4bK-retx-inv"), "{ok1}");
+
         // Send end-to-end 2xx ACK with a NEW Via branch (RFC 3261 §13.2.2.4).
         let ack = format!(
-            "ACK sip:uas@{listen_addr} SIP/2.0\r\nVia: SIP/2.0/UDP {uac_addr};branch=z9hG4bK-retx-ack;rport\r\nFrom: <sip:uac@test>;tag=uac1\r\nTo: <sip:uas@test>;tag=uas1\r\nCall-ID: call-retx-200\r\nCSeq: 1 ACK\r\nContent-Length: 0\r\n\r\n"
+            "ACK sip:uas@{listen_addr} SIP/2.0\r\nVia: SIP/2.0/UDP {uac_addr};branch=z9hG4bK-retx-ack;rport\r\nFrom: <sip:uac@test>;tag=uac1\r\nTo: {to}\r\nCall-ID: call-retx-200\r\nCSeq: 1 ACK\r\nContent-Length: 0\r\n\r\n"
         );
         uac.send_to(ack.as_bytes(), listen_addr).await.unwrap();
 

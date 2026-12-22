@@ -21,6 +21,7 @@ fn started(method: &str, ring_timeout_ms: Option<u64>) -> ClientTransactions {
         target: client_target(),
         bytes: method.as_bytes().to_vec(),
         ring_timeout_ms,
+        in_dialog: false,
     };
     ctx.start(7, request, 0).unwrap();
     ctx
@@ -90,6 +91,7 @@ fn a_branch_in_use_is_refused() {
         target: client_target(),
         bytes: Vec::new(),
         ring_timeout_ms: None,
+        in_dialog: false,
     };
     assert!(ctx.start(8, request, 0).is_err());
     assert_eq!(ctx.len(), 1);
@@ -275,4 +277,51 @@ fn a_non_invite_cannot_be_cancelled_and_reports_its_timeout() {
     assert_eq!(ctx.cancel(7, 100), None);
     assert_eq!(without_retransmits(ctx.on_tick(32_000)), [TIMEOUT, TERMINATED]);
     assert!(ctx.is_empty());
+}
+
+#[test]
+fn giving_up_a_reinvite_does_not_end_its_call() {
+    let mut ctx = ClientTransactions::new(100);
+    let request = ClientRequest {
+        branch: "z9hG4bK-c".into(),
+        method: "INVITE".into(),
+        call_id: "call".into(),
+        cseq: 2,
+        target: client_target(),
+        bytes: INVITE.to_vec(),
+        ring_timeout_ms: None,
+        in_dialog: true,
+    };
+    ctx.start(7, request, 0).unwrap();
+    receive(&mut ctx, "INVITE", 100, "", 100);
+    ctx.cancel(7, 1_000);
+    assert_eq!(receive(&mut ctx, "INVITE", 200, "t", 1_100).1, Some(discard("200/t", false)));
+}
+
+#[test]
+fn a_cancel_outlives_a_short_ring_timeout() {
+    let mut ctx = started("INVITE", Some(5_000));
+    assert_eq!(ctx.cancel(7, 4_900), None);
+    assert_eq!(without_retransmits(ctx.on_tick(5_000)), []);
+    // The phone wakes up slowly, and has to stop ringing.
+    assert_eq!(receive(&mut ctx, "INVITE", 180, "t", 6_000).1, Some(invite_cancel()));
+}
+
+#[test]
+fn a_non_invite_is_repeated_slowly_after_a_100() {
+    let mut ctx = started("OPTIONS", None);
+    receive(&mut ctx, "OPTIONS", 100, "", 100);
+    assert!(ctx.on_tick(4_099).is_empty());
+    assert_eq!(ctx.on_tick(4_100).len(), 1);
+    assert!(ctx.on_tick(8_099).is_empty());
+    assert_eq!(ctx.on_tick(8_100).len(), 1);
+}
+
+#[test]
+fn a_peer_cannot_make_us_answer_endless_forks() {
+    let mut ctx = started("INVITE", None);
+    let sent = (0..100)
+        .filter(|n| receive(&mut ctx, "INVITE", 200, &format!("fork-{n}"), 1_000).1.is_some())
+        .count();
+    assert_eq!(sent, 15);
 }

@@ -488,29 +488,45 @@ pub(super) fn build_wire_synthetic_response_wire(
     status: u16,
     extra_headers: &[(&str, &str)],
 ) -> SipResponseWire {
-    let mut headers = Vec::new();
-    for via in header_values(&req.headers, "via") {
-        headers.push(("Via".to_string(), via.to_string()));
-    }
-    for (full, name) in [("from", "From"), ("to", "To"), ("call-id", "Call-ID"), ("cseq", "CSeq")] {
-        let Some(value) = header(&req.headers, full) else {
-            continue;
-        };
-        let value = match &req.to_tag {
-            Some(tag) if full == "to" && status > 100 => with_tag(value, tag),
-            _ => value.to_string(),
-        };
-        headers.push((name.to_string(), value));
-    }
-    for (k, v) in extra_headers {
-        headers.push(((*k).to_string(), (*v).to_string()));
-    }
-    SipResponseWire {
+    let mut response = SipResponseWire {
         status,
         reason: String::new(),
-        headers,
+        headers: extra_headers
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect(),
         body: Vec::new(),
+    };
+    complete_response(&mut response, req);
+    response
+}
+
+/// Add what every response must repeat from its request (RFC 3261 §8.2.6.2) and
+/// `response` does not have. `new SipResponse(200)` starts without any of it.
+pub(super) fn complete_response(response: &mut SipResponseWire, req: &SipRequestWire) {
+    let mut repeated = Vec::new();
+    for (full, name) in [
+        ("via", "Via"),
+        ("from", "From"),
+        ("to", "To"),
+        ("call-id", "Call-ID"),
+        ("cseq", "CSeq"),
+    ] {
+        if header(&response.headers, full).is_some() {
+            continue;
+        }
+        for value in header_values(&req.headers, full) {
+            let value = match &req.to_tag {
+                Some(tag) if full == "to" && response.status > 100 => with_tag(value, tag),
+                _ => value.to_string(),
+            };
+            repeated.push((name.to_string(), value));
+            if full != "via" {
+                break;
+            }
+        }
     }
+    response.headers.splice(0..0, repeated);
 }
 
 fn with_tag(value: &str, tag: &str) -> String {
@@ -640,6 +656,16 @@ pub(super) fn build_answer_hangup(invite: &[u8], response: &[u8]) -> Option<Hang
 const CALL_NOT_WANTED: &str = "SIP ;cause=487 ;text=\"Call no longer wanted\"";
 const RING_TIMEOUT: &str = "SIP ;cause=408 ;text=\"Ring timeout\"";
 const ACK_TIMEOUT: &str = "SIP ;cause=408 ;text=\"ACK timeout\"";
+const ANSWERED_TOO_LATE: &str = "SIP ;cause=487 ;text=\"Answered after the caller gave up\"";
+
+/// Why the runtime reports the end of a call to the Worker.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ending {
+    RingTimeout,
+    AckTimeout,
+    /// The Worker returned a 2xx that could not be sent any more.
+    AnsweredTooLate,
+}
 
 /// Our CSeq space in a call we answered is separate from the peer's, and the
 /// application may have used some of it. This is above anything it plausibly sent.
@@ -650,11 +676,12 @@ const ACK_TIMEOUT_CSEQ: u32 = 1_000_000;
 pub(super) fn build_ack_timeout_bye(
     invite: &SipRequestWire,
 ) -> Option<(SipRequestWire, Option<String>)> {
-    let tag = invite.to_tag.as_deref()?;
+    let to = header(&invite.headers, "to")?;
     let from = header(&invite.headers, "from")?;
     let dialog = Dialog {
         call_id: header(&invite.headers, "call-id")?,
-        local: with_tag(header(&invite.headers, "to")?, tag),
+        // A re-INVITE already has our tag.
+        local: invite.to_tag.as_ref().map_or(to.to_string(), |tag| with_tag(to, tag)),
         remote: from,
         remote_target: header_uri(header(&invite.headers, "contact").unwrap_or(from)),
         route_set: header_values(&invite.headers, "record-route")
@@ -666,13 +693,14 @@ pub(super) fn build_ack_timeout_bye(
 
 /// What the Worker sees when the runtime ends a call: the CANCEL or BYE that the
 /// caller would have sent.
-pub(super) fn build_synthetic_ending(invite: &SipRequestWire, answered: bool) -> SipRequestWire {
+pub(super) fn build_synthetic_ending(invite: &SipRequestWire, ending: Ending) -> SipRequestWire {
     let from_invite = |full| header(&invite.headers, full).unwrap_or_default().to_string();
     let cseq = extract_wire_call_id_and_cseq_num(&invite.headers).map_or(1, |(_, cseq)| cseq);
-    let (method, cseq, reason) = if answered {
-        ("BYE", cseq.saturating_add(1), ACK_TIMEOUT)
-    } else {
-        ("CANCEL", cseq, RING_TIMEOUT)
+    let answered = ending != Ending::RingTimeout;
+    let (method, cseq, reason) = match ending {
+        Ending::RingTimeout => ("CANCEL", cseq, RING_TIMEOUT),
+        Ending::AckTimeout => ("BYE", cseq.saturating_add(1), ACK_TIMEOUT),
+        Ending::AnsweredTooLate => ("BYE", cseq.saturating_add(1), ANSWERED_TOO_LATE),
     };
     let to = match &invite.to_tag {
         Some(tag) if answered => with_tag(&from_invite("to"), tag),

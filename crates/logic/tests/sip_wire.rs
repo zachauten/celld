@@ -190,3 +190,16 @@ fn no_route_set_leaves_the_request_alone() {
     assert!(routed.routes.is_empty());
     assert_eq!(routed.next_hop, None);
 }
+
+#[test]
+fn a_huge_content_length_is_rejected() {
+    // Added to the header length, this one wraps around to zero.
+    let head = "OPTIONS sip:a SIP/2.0\r\nContent-Length: ";
+    for length in [usize::MAX, usize::MAX - 65] {
+        let message = format!("{head}{length}\r\n\r\n");
+        assert!(matches!(
+            frame(message.as_bytes(), 65_535),
+            FrameDecision::Reject(FrameError::Oversize { .. })
+        ));
+    }
+}
