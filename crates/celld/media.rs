@@ -3455,7 +3455,10 @@ mod tests {
             let session = session_with(MediaSessionOptions::default()).await;
             let mut peer = Peer::open().await;
             session.create_offer(CreateOfferOptions::default());
-            let answer = sdp("127.0.0.1", peer.port(), &[]).replace("101", "96");
+            // Not every "101", which could be a part of the port.
+            let answer = sdp("127.0.0.1", peer.port(), &[])
+                .replace("RTP/AVP 0 101", "RTP/AVP 0 96")
+                .replace("rtpmap:101", "rtpmap:96");
             // An early answer and the final one both answer the same offer.
             for _ in 0..2 {
                 session
