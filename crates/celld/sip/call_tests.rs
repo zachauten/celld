@@ -473,6 +473,7 @@ fn unread_provisionals_are_bounded_and_the_answer_is_kept() {
             reason: reason.to_string(),
             headers: Vec::new(),
             body: Vec::new(),
+            peer: None,
         };
         for n in 0..100 {
             outbound::deliver(guard.id(), Ok(response(180, n)));

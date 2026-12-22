@@ -5638,30 +5638,28 @@ __celld.__dispatchEntrypointConnect = async (name, socketMetaJson) => {
   const socket = __celld.__fromInboundSocket(JSON.parse(socketMetaJson));
   await __dispatchEntrypointMethodInCurrentEvent(name, "connect", socket);
 };
+// The `peer` of a SIP request or response.
+__celld.__sipPeer = (peerObj) => {
+  if (!peerObj) return undefined;
+  const remoteAddress = peerObj.remote_address || peerObj.remoteAddress || peerObj.address || "127.0.0.1:5060";
+  const localAddress = peerObj.local_address || peerObj.localAddress || "127.0.0.1:5060";
+  const lastColon = remoteAddress.lastIndexOf(":");
+  return {
+    transport: peerObj.transport || "udp",
+    remoteAddress,
+    localAddress,
+    address: peerObj.address || (lastColon > 0
+      ? remoteAddress.slice(0, lastColon).replace(/^\[|\]$/g, "")
+      : remoteAddress),
+    port: peerObj.port || (lastColon > 0
+      ? Number(remoteAddress.slice(lastColon + 1)) || 5060
+      : 5060),
+  };
+};
 __celld.__dispatchEntrypointSip = async (name, reqJson, peerJson, bodyBytes) => {
   if (!__celld.SipRequest) __builtin_module("celld:sip");
   const reqObj = JSON.parse(reqJson);
-  const peerObj = peerJson ? JSON.parse(peerJson) : null;
-  let peer;
-  if (peerObj) {
-    const remoteAddress = peerObj.remote_address || peerObj.remoteAddress || peerObj.address || "127.0.0.1:5060";
-    const localAddress = peerObj.local_address || peerObj.localAddress || "127.0.0.1:5060";
-    const transport = peerObj.transport || "udp";
-    const lastColon = remoteAddress.lastIndexOf(":");
-    const address = peerObj.address || (lastColon > 0
-      ? remoteAddress.slice(0, lastColon).replace(/^\[|\]$/g, "")
-      : remoteAddress);
-    const port = peerObj.port || (lastColon > 0
-      ? Number(remoteAddress.slice(lastColon + 1)) || 5060
-      : 5060);
-    peer = {
-      transport,
-      remoteAddress,
-      localAddress,
-      address,
-      port,
-    };
-  }
+  const peer = __celld.__sipPeer(peerJson && JSON.parse(peerJson));
   const req = new __celld.SipRequest(reqObj.uri, {
     method: reqObj.method,
     headers: reqObj.headers,
