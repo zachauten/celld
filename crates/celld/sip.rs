@@ -1068,10 +1068,9 @@ impl SipActor {
             now_ms,
         );
         started.map_err(|err| anyhow!(err))?;
-        if start.destination.is_some() || start.forced_transport.is_some() {
-            if request_method == "INVITE" {
-                self.explicitly_routed.insert(tx_id);
-            }
+        let explicit = start.destination.is_some() || start.forced_transport.is_some();
+        if explicit && request_method == "INVITE" {
+            self.explicitly_routed.insert(tx_id);
         }
         self.net.send_request(&hop, bytes, Some(tx_id));
         Ok(Sent::Started)
