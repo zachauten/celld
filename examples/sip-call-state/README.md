@@ -71,7 +71,7 @@ celld dev .
 
 By default, celld binds:
 - **HTTP**: `http://127.0.0.1:9876` (or `--port 8080`)
-- **SIP**: `0.0.0.0:5060` (listening on both UDP and TCP)
+- **SIP**: `127.0.0.1:5060` (UDP and TCP). Set `CELLD_SIP_ADDR=0.0.0.0:5060` for a phone on another machine
 
 ---
 

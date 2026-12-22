@@ -1112,14 +1112,19 @@ fn test_sip_udp_200_ok_retransmits_until_ack_with_different_branch() {
 
         // Do not send ACK yet -> UAS must retransmit 200 OK at T1 (~500ms).
         let mut buf = vec![0u8; 4096];
-        let (n, _) = crate::asyncrt::timeout(
-            std::time::Duration::from_millis(1200),
-            uac.recv_from(&mut buf),
-        )
-        .await
-        .expect("expected 200 OK retransmission when ACK withheld")
-        .unwrap();
-        let ok2 = String::from_utf8_lossy(&buf[..n]);
+        // Nodes of earlier tests may still repeat something to a port that is ours now.
+        let own_message = async {
+            loop {
+                let (n, _) = uac.recv_from(&mut buf).await.unwrap();
+                let message = String::from_utf8_lossy(&buf[..n]).to_string();
+                if message.contains("call-retx-200") {
+                    return message;
+                }
+            }
+        };
+        let ok2 = crate::asyncrt::timeout(std::time::Duration::from_millis(1200), own_message)
+            .await
+            .expect("expected 200 OK retransmission when ACK withheld");
         assert!(ok2.starts_with("SIP/2.0 200"), "expected retransmitted 200 OK, got: {ok2}");
 
         // The Worker returned a bare `SipResponse`. The runtime adds what a peer

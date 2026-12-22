@@ -733,25 +733,27 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dual_stack_tcp_listener_accepts_ipv4_on_unspecified_v6() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
+        crate::asyncrt::test_runtime().block_on(async {
             let addr: SocketAddr = "[::]:0".parse().unwrap();
-            let listener = match bind_tcp_listener(addr) {
-                Ok(l) => l,
-                Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => return,
-                Err(e) => panic!("bind [::]:0 failed: {e}"),
-            };
-            let port = listener.local_addr().unwrap().port();
-            let v4_target = SocketAddr::from(([127, 0, 0, 1], port));
-            let (accepted, connected) = tokio::join!(
-                listener.accept(),
-                tokio::net::TcpStream::connect(v4_target)
-            );
-            accepted.unwrap();
-            connected.unwrap();
+            // Another test may listen on 127.0.0.1 with the same port. It then gets
+            // the connection, so try again with another one.
+            for _ in 0..5 {
+                let listener = match bind_tcp_listener(addr) {
+                    Ok(l) => l,
+                    Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => return,
+                    Err(e) => panic!("bind [::]:0 failed: {e}"),
+                };
+                let port = listener.local_addr().unwrap().port();
+                let v4_target = SocketAddr::from(([127, 0, 0, 1], port));
+                let _connected = tokio::net::TcpStream::connect(v4_target).await.unwrap();
+                let accepted =
+                    crate::asyncrt::timeout(std::time::Duration::from_secs(1), listener.accept()).await;
+                if let Ok(accepted) = accepted {
+                    accepted.unwrap();
+                    return;
+                }
+            }
+            panic!("no IPv4 connection arrived");
         });
     }
 }

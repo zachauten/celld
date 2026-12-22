@@ -238,7 +238,7 @@ const restored = SipDialog.fromJSON(await ctx.storage.get("dialog"));
 - `SipDialog.fromClientTransaction(inviteRequest, response, sendOptions?)`
 - `SipDialog.generateTag(prefix?)`
 - `dialog.routeSet`: the proxies that asked to stay on the path (`Record-Route`). Requests go to the first one. A dialog saved without this field loads with an empty route set.
-- `dialog.flow`: the way back to the peer, taken from the `INVITE` that came in, or from the `flow` option in `sendOptions`. `ACK`, `BYE` and other requests use it, unless the call has a route set or you pass a `destination` or `transport`. When the flow has closed, a UDP peer is tried at the address in the dialog, and a TCP or TLS peer at its `Contact`, since the port it connected from was for that connection only. A call that began over TLS stays on TLS or fails. If the peer opens a new connection during a call, set `dialog.flow = request.flow` from its latest request.
+- `dialog.flow`: the way back to the peer, taken from the `INVITE` that came in, or from the `flow` option in `sendOptions`. `ACK`, `BYE` and other requests use it, unless the call has a route set or you pass a `destination` or `transport`. When the flow has closed, a UDP peer is tried at the address in the dialog, and a TCP or TLS peer at its `Contact`, since the port it connected from was for that connection only. A call that began over TLS stays on TLS or fails, with or without a flow. If the peer opens a new connection during a call, set `dialog.flow = request.flow` from its latest request.
 - `dialog.remoteCSeq`: the `CSeq` number of the peer's `INVITE`, or `null` when celld started the call.
 - `SipDialog.fromJSON(obj)` / `dialog.toJSON()`
 - `dialog.createRequest(method, init?)`
@@ -433,6 +433,23 @@ While calls finish, the health check fails, new `INVITE`, `REGISTER` and `OPTION
 
 **celld does not wait for an answered call whose audio does not pass through this node**, because it cannot tell that the call is still up. Nothing plays or breaks on this node then, but the `BYE` of such a call finds the node gone.
 
+### Metrics
+
+`GET /metrics` on the internal listener has these numbers for Prometheus, next to those of the [audio](./media.md#metrics). `/state` has some of them as JSON. No label tells who called or which call it was.
+
+| Metric | Meaning |
+| --- | --- |
+| `celld_sip_calls_total{direction,result}` | First `INVITE`s by how they ended. `result` is `answered`, `busy`, `cancelled`, `no_answer`, `not_found`, `declined`, `redirected`, `refused`, `challenged` (asked to log in first), `unavailable` (`503`), `server_error`, or, for outbound calls that no server took, `failed` |
+| `celld_sip_call_setup_seconds{direction}` | Histogram of the time from the `INVITE` until the call rings or is answered |
+| `celld_sip_logins_total{result}` | Logins that `verify()` checked, `passed` or `failed` |
+| `celld_sip_messages_dropped_total{reason}` | Messages turned away: `denied`, `rate_limited`, `queue_full`, `transactions_full`, `dispatches_full`, `connections_full`, `malformed` |
+| `celld_sip_active_calls` | Answered calls. One that this node passes on counts twice |
+| `celld_sip_transactions`, `celld_sip_dispatches`, `celld_sip_connections` | What the limits below apply to |
+| `celld_sip_sources` | Addresses that have a limit of their own at the moment |
+| `celld_sip_draining` | `1` while the node waits for its calls before it stops |
+
+Watch for calls that end `unavailable`, `server_error` or `failed`, for failed logins that jump, and for `transactions_full` or `dispatches_full`. An inbound call refused at a limit is in the last two only.
+
 ## On the open internet
 
 A public SIP port is scanned and attacked within hours. Before you open one:
@@ -455,7 +472,19 @@ A flood can invent a new source address for each UDP packet, so celld does not a
 
 A UDP transaction stays open for 32 seconds after it ends, so 65,536 transactions allow about 1,000 calls per second of one `INVITE` and one `BYE` each. Under a flood they take a few hundred MB of memory. Lower `CELLD_SIP_MAX_TRANSACTIONS` on a small machine.
 
-`/state` on the internal listener has a `sip` object with the answered calls, open transactions, running handlers, connections, and dropped messages by reason.
+[`/metrics`](#metrics) shows how close the node is to these limits, and what it dropped.
+
+A malformed request does not reach the application. That is one without a `Via`, `From`, `To`, `Call-ID` or `CSeq` that fits, with two of the last four, or with a wrong `Content-Length`. celld answers `400` where it answers `503` above, and counts it as `malformed`.
+
+### Before launch
+
+celld is tested with SIPp and with test phones on one machine. Before you depend on it for real calls:
+
+1. Run the [conformance, flood and fleet checks](../../examples/sip-load-test/README.md) on your hardware.
+2. Run twice your busiest hour for 24 hours. Memory, `celld_media_ports_in_use` and open file descriptors must stay flat.
+3. Have someone else review the security of your SIP and audio setup, and of celld.
+4. Test with your carrier and at least two kinds of phone, behind a NAT too, with hold and transfer.
+5. Start with a few numbers, alerts on the [metrics](#metrics), and a spending limit with the carrier.
 
 ### What `trusted` means over UDP
 

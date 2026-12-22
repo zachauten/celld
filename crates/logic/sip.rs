@@ -179,8 +179,9 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     None
 }
 
-/// Extract and validate Content-Length (or compact `l:`) from headers.
-fn parse_content_length(headers: &[u8]) -> Result<Option<usize>, FrameError> {
+/// Extract and validate Content-Length (or compact `l:`) from the bytes of the
+/// headers. Every transport must use this, so that all agree where a message ends.
+pub fn parse_content_length(headers: &[u8]) -> Result<Option<usize>, FrameError> {
     let mut found: Option<usize> = None;
     let mut cursor = headers;
 
@@ -196,6 +197,10 @@ fn parse_content_length(headers: &[u8]) -> Result<Option<usize>, FrameError> {
             &[]
         };
 
+        // A folded line goes on with the value of the header above it.
+        if matches!(line.first(), Some(b' ' | b'\t')) {
+            continue;
+        }
         if let Some(colon) = line.iter().position(|&b| b == b':') {
             let name = &line[..colon];
             let name_trimmed = trim_ascii(name);
@@ -205,9 +210,11 @@ fn parse_content_length(headers: &[u8]) -> Result<Option<usize>, FrameError> {
                 let value_raw = trim_ascii(&line[colon + 1..]);
                 let value_str = std::str::from_utf8(value_raw)
                     .map_err(|_| FrameError::MalformedContentLength)?;
-                let len: usize = value_str
-                    .parse()
-                    .map_err(|_| FrameError::MalformedContentLength)?;
+                // Unlike `parse`, the grammar has no sign.
+                let len = Some(value_str)
+                    .filter(|digits| digits.bytes().all(|digit| digit.is_ascii_digit()))
+                    .and_then(|digits| digits.parse().ok())
+                    .ok_or(FrameError::MalformedContentLength)?;
                 if let Some(existing) = found {
                     if existing != len {
                         return Err(FrameError::ConflictingContentLength);
@@ -580,7 +587,8 @@ pub const RFC3261_BRANCH_PREFIX: &str = "z9hG4bK";
 
 #[inline]
 pub fn is_rfc3261_branch(branch: &str) -> bool {
-    branch.starts_with(RFC3261_BRANCH_PREFIX)
+    // The prefix alone tells no two requests apart.
+    branch.len() > RFC3261_BRANCH_PREFIX.len() && branch.starts_with(RFC3261_BRANCH_PREFIX)
 }
 
 /// The branch that identifies a request's server transaction.
@@ -1663,6 +1671,12 @@ impl ClientTransactions {
             .get(&tx_id)
             .and_then(|key| self.table.get(key))
             .is_some_and(|tx| matches!(tx.state, ClientTxState::Calling | ClientTxState::Trying))
+    }
+
+    /// The server that took the INVITE which an ACK with this Call-ID and CSeq is for.
+    pub fn invite_target(&self, call_id: &str, cseq: u32) -> Option<&Hop> {
+        let tx_id = self.invite_by_dialog.get(&(call_id.to_string(), cseq))?;
+        self.table.get(self.by_id.get(tx_id)?).map(|tx| &tx.target)
     }
 
     /// Remember the application's ACK for a 2xx, to resend if the 2xx repeats.

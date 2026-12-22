@@ -352,6 +352,8 @@ fn a_node_calls_its_phone_for_another_one_and_hangs_up_when_that_one_vanishes() 
                 panic!("no answer");
             };
             assert_eq!(answer.status, 200);
+            // By this a dialog on the other node knows how the call began.
+            assert_eq!(answer.peer.unwrap().transport, "udp");
             write(&mut stream, &ToPeer::Finish, &[]).await.unwrap();
         }
     });
@@ -520,6 +522,54 @@ fn a_dialog_whose_connection_closed_goes_to_the_contact_and_never_below_tls() {
         assert_eq!(line(&seen, "X-Seen"), "202 200 refused tls");
         let mut buf = [0; 16];
         assert!(contact.socket.try_recv_from(&mut buf).is_err(), "it went out in the clear");
+    });
+}
+
+#[test]
+fn a_call_goes_on_over_the_transport_that_it_began_on() {
+    let handler = r#"
+        const peer = request.headers.get("X-Peer");
+        const outbound = new SipRequest("INVITE", `sip:peer@${peer};transport=tcp`);
+        const answer = await send(outbound);
+        await SipDialog.fromClientTransaction(outbound, answer).ack();
+
+        // Over TLS it stays, whatever the Contact and the proxies on the path say.
+        const secured = (headers) => SipDialog.fromClientTransaction(outbound,
+            new SipResponse(200, { headers, peer: { transport: "tls" } })).send("INFO");
+        const failed = [];
+        for (const headers of [
+            { Contact: `<sip:peer@${peer};transport=udp>` },
+            { Contact: `<sip:peer@${peer}>`, "Record-Route": `<sip:${peer};lr>` },
+        ]) {
+            await secured(headers).catch(() => failed.push("refused"));
+        }
+        return request.createResponse(200, "OK", { "X-Result": failed.join(" ") });
+    "#;
+    on_node_a(handler, |phone, server, _| async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Whoever wrongly uses UDP ends up here.
+        let clear = tokio::net::UdpSocket::bind(addr).await.unwrap();
+        ask(&phone, server, 1, &format!("X-Peer: {addr}\r\n")).await;
+
+        let accepted = crate::asyncrt::timeout(LIMIT, listener.accept()).await;
+        let (mut stream, _) = accepted.expect("no connection").unwrap();
+        let mut buf = vec![0; 8192];
+        let n = crate::asyncrt::timeout(LIMIT, stream.read(&mut buf)).await.unwrap().unwrap();
+        let invite = String::from_utf8_lossy(&buf[..n]).to_string();
+        let answer = phone.response(&invite, "200 OK");
+        let contact = format!("Contact: <sip:peer@{}>", phone.addr);
+        assert!(answer.contains(&contact), "{answer}");
+        let answer = answer.replace(&contact, &format!("Contact: <sip:peer@{addr};transport=tcp>"));
+        stream.write_all(answer.as_bytes()).await.unwrap();
+        let read = crate::asyncrt::timeout(Duration::from_secs(1), stream.read(&mut buf)).await;
+        let n = read.expect("the ACK took another way").unwrap();
+        assert!(buf[..n].starts_with(b"ACK "));
+
+        // The connections that it then tries end without TLS.
+        drop((stream, listener));
+        assert_eq!(result(&phone).await, "refused refused");
+        assert!(clear.try_recv_from(&mut buf).is_err(), "it went out in the clear");
     });
 }
 

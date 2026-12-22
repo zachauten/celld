@@ -722,6 +722,7 @@ fn a_login_over_the_network_earns_the_reserved_capacity() {
         let register = phone.request("REGISTER", server, &extra);
         phone.send(&register.replace("branch=z9hG4bK", "branch=z9hG4bK2"), server).await;
         phone.expect("200 digest alice").await;
+        assert!(crate::metrics::render().contains("celld_sip_logins_total{result=\"passed\"} 1\n"));
 
         let four_running = async {
             for call in 3..7 {

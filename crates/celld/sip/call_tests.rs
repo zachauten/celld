@@ -619,6 +619,88 @@ fn a_request_gets_the_headers_that_the_application_left_out() {
 }
 
 #[test]
+fn metrics_tell_how_calls_end_without_naming_anyone() {
+    with_worker(
+        r#"
+        if (request.method === "INFO") {
+            const peer = `sip:12125550123@${request.peer.remoteAddress}`;
+            const call = new SipRequest("INVITE", peer, { headers: { Contact: "<sip:w@test>" } });
+            const answer = await send(call);
+            await send(new SipRequest("ACK", peer, { headers: {
+                "Call-ID": answer.headers.get("Call-ID"), CSeq: "1 ACK",
+                From: answer.headers.get("From"), To: answer.headers.get("To"),
+            } }));
+            await send(new SipRequest("INVITE", "sip:x", { headers: { Contact: "<sip:w@test>" } }),
+                { destination: "127.0.0.1:1", transport: "tcp" }).catch(() => {});
+            return request.createResponse(202);
+        }
+        if (request.method !== "INVITE") return;
+        if (request.toTag === "inside") return request.createResponse(200);
+        await request.reply(180);
+        return request.createResponse(486);
+        "#,
+        |peer, server| async move {
+            peer.send(&peer.request("INVITE", server, ""), server).await;
+            peer.expect("180").await;
+            let (busy, _) = peer.expect("486").await;
+            let ack = peer.request("ACK", server, "").replace("To: ", &format!("To: {}\r\nX: ", line(&busy, "To")));
+            peer.send(&ack, server).await;
+            // A re-INVITE is not another call.
+            let again = peer.request("INVITE", server, "").replace("\r\nCall-ID", ";tag=inside\r\nCall-ID");
+            peer.send(&again.replace("branch=z9hG4bK", "branch=z9hG4bK2"), server).await;
+            peer.expect("200").await;
+
+            peer.send(&peer.request("INFO", server, "").replace("branch=z9hG4bK", "branch=z9hG4bK3"), server).await;
+            let (invite, celld) = peer.expect("INVITE").await;
+            peer.send(&peer.response(&invite, "200 OK"), celld).await;
+            peer.expect("SIP/2.0 202").await;
+
+            let metrics = crate::metrics::render();
+            for expected in [
+                "celld_sip_calls_total{direction=\"inbound\",result=\"busy\"} 1",
+                "celld_sip_calls_total{direction=\"outbound\",result=\"answered\"} 1",
+                "celld_sip_calls_total{direction=\"outbound\",result=\"failed\"} 1",
+                "celld_sip_call_setup_seconds_count{direction=\"inbound\"} 1",
+                "celld_sip_call_setup_seconds_count{direction=\"outbound\"} 1",
+                "celld_sip_messages_dropped_total{reason=\"malformed\"} 0",
+                "celld_sip_active_calls 2",
+            ] {
+                assert!(metrics.contains(&format!("{expected}\n")), "no {expected} in\n{metrics}");
+            }
+            assert!(!metrics.contains("result=\"answered\"} 2"), "{metrics}");
+            assert!(!metrics.contains("2125550123") && !metrics.contains("call-"), "{metrics}");
+        },
+    );
+}
+
+#[test]
+fn a_malformed_request_never_reaches_the_worker() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    with_worker("return request.createResponse(200);", |peer, server| async move {
+        let mut phone = tokio::net::TcpStream::connect(server).await.unwrap();
+        let good = peer.request("OPTIONS", server, "").replace("SIP/2.0/UDP", "SIP/2.0/TCP");
+        let twice = good.replace("CSeq:", "Call-ID: other\r\nCSeq:");
+        phone.write_all(twice.as_bytes()).await.unwrap();
+        phone.write_all(good.as_bytes()).await.unwrap();
+        let mut answers = String::new();
+        let both = async {
+            while !answers.contains("SIP/2.0 200") {
+                let mut buf = [0u8; 4096];
+                let n = phone.read(&mut buf).await.unwrap();
+                answers.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+            }
+        };
+        crate::asyncrt::timeout(Duration::from_secs(5), both).await.expect("no 200");
+        assert!(answers.starts_with("SIP/2.0 400 Bad Request"), "{answers}");
+        assert_eq!(stats().unwrap().admission.transactions, 1);
+        // A stranger's address may be invented, so there is no answer over UDP.
+        peer.send(&peer.request("OPTIONS", server, "X: \r\nTo: <sip:b@b>\r\n"), server).await;
+        peer.send(&peer.request("OPTIONS", server, ""), server).await;
+        assert!(peer.expect("SIP/2.0").await.0.starts_with("SIP/2.0 200"));
+    });
+}
+
+#[test]
 fn an_unconfirmed_reinvite_is_hung_up_with_the_tag_it_came_with() {
     let raw = b"INVITE sip:a@b SIP/2.0\r\nVia: SIP/2.0/UDP a;branch=z1\r\nFrom: <sip:p@h>;tag=peer\r\n\
         To: <sip:w@h>;tag=ours\r\nCall-ID: c\r\nCSeq: 2 INVITE\r\nContact: <sip:p@phone>\r\n\r\n";

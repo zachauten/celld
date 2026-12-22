@@ -14,6 +14,7 @@
 mod codec;
 mod config;
 mod flow;
+mod metrics;
 mod net;
 mod outbound;
 mod peers;
@@ -33,6 +34,7 @@ use celld_logic::sip_dns;
 use celld_logic::sip_flow::{registration_ttl_s, Drain, DrainStep, Flow, Keepalives, Registration};
 use codec::*;
 use flow::Identity;
+use metrics::{call_result, Direction, SipMetrics};
 use net::*;
 use peers::PeerLinks;
 use rand::RngCore;
@@ -171,6 +173,7 @@ struct SipService {
     identity: Arc<Identity>,
     links: Option<Arc<PeerLinks>>,
     draining: AtomicBool,
+    metrics: Arc<Mutex<SipMetrics>>,
 }
 
 static SERVICE: RwLock<Option<SipService>> = RwLock::new(None);
@@ -186,6 +189,8 @@ pub struct SipStats {
     /// Answered calls. One that this node passes on counts twice, once per side.
     pub active_calls: usize,
     pub admission: AdmissionStats,
+    draining: bool,
+    metrics: SipMetrics,
 }
 
 impl SipStats {
@@ -206,6 +211,35 @@ impl SipStats {
             "dropped": dropped,
         })
     }
+
+    pub(crate) fn write_metrics(&self, text: &mut crate::metrics::Text) {
+        self.metrics.write(text);
+        text.gauge(
+            "celld_sip_active_calls",
+            "Answered calls. One that this node passes on counts twice, once per side.",
+            self.active_calls,
+        );
+        let now = &self.admission;
+        text.gauge("celld_sip_transactions", "Open inbound transactions.", now.transactions);
+        text.gauge("celld_sip_dispatches", "Running sip() handlers.", now.dispatches);
+        text.gauge("celld_sip_connections", "Inbound TCP and TLS connections.", now.connections);
+        text.gauge("celld_sip_sources", "Sources with limits of their own.", now.sources);
+        text.gauge(
+            "celld_sip_draining",
+            "1 while the node waits for its calls before it stops.",
+            u8::from(self.draining),
+        );
+        let dropped: Vec<_> = now
+            .dropped
+            .iter()
+            .map(|(reason, count)| ([("reason", reason.as_str())], *count))
+            .collect();
+        text.counter(
+            "celld_sip_messages_dropped_total",
+            "Messages that the limits turned away, and those that are not SIP.",
+            dropped.iter().map(|(labels, count)| (&labels[..], count)),
+        );
+    }
 }
 
 /// `None` while the SIP service does not run.
@@ -213,9 +247,12 @@ pub fn stats() -> Option<SipStats> {
     let service = SERVICE.read().unwrap();
     let service = service.as_ref()?;
     let admission = service.admission.lock().unwrap().stats();
+    let metrics = service.metrics.lock().unwrap().clone();
     Some(SipStats {
         active_calls: service.active_calls.load(Ordering::Relaxed),
         admission,
+        draining: service.draining.load(Ordering::Relaxed),
+        metrics,
     })
 }
 
@@ -328,6 +365,7 @@ pub async fn start_sip_server_multi(
         tls_connector: tls::connector(config.extra_ca.as_deref())?,
     };
     let identity = Arc::new(Identity::new(config.fleet.as_ref()));
+    let metrics = Arc::<Mutex<SipMetrics>>::default();
     *SERVICE.write().unwrap() = Some(SipService {
         cmd_tx: cmd_tx.clone(),
         admission,
@@ -335,6 +373,7 @@ pub async fn start_sip_server_multi(
         identity: identity.clone(),
         links: config.fleet.map(|fleet| Arc::new(PeerLinks::new(fleet.peers))),
         draining: AtomicBool::new(false),
+        metrics: metrics.clone(),
     });
 
     for (sock_idx, (_, udp)) in udp_pool.into_iter().enumerate() {
@@ -348,6 +387,7 @@ pub async fn start_sip_server_multi(
 
     let mut actor = SipActor {
         net,
+        metrics,
         identity,
         keepalives: Keepalives::new(MAX_KEEPALIVES),
         runtime_provider,
@@ -412,6 +452,9 @@ struct ServerCall {
     /// What the transaction takes from the node's capacity, and as whom.
     class: SourceClass,
     slots: usize,
+    started_ms: u64,
+    /// The caller knows that it rings, or has the answer.
+    is_set_up: bool,
     /// Set once an INVITE got a 2xx, to find it again by the ACK.
     accepted_dialog: Option<AckKey>,
 }
@@ -443,6 +486,14 @@ struct Attempt {
     /// The transaction of the current try.
     tx_id: u64,
     started_ms: u64,
+    /// It rings, or was answered.
+    is_set_up: bool,
+}
+
+/// Whether this is the first INVITE of a call, and not one inside it.
+fn is_new_call(request: &SipRequestWire) -> bool {
+    request.method.eq_ignore_ascii_case("INVITE")
+        && header(&request.headers, "to").and_then(tag_param).is_none()
 }
 
 enum Sent {
@@ -455,8 +506,14 @@ enum Sent {
 /// Where to send a request that the runtime makes itself.
 enum OwnRoute {
     Hop(Hop),
-    /// A URI, or else the one in the request.
-    Uri(Option<String>),
+    /// A URI, or else the one in the request, and the transport if that is fixed.
+    Uri(Option<String>, Option<SipTransport>),
+}
+
+/// The transport to insist on for the rest of a call. One that began over TLS does
+/// not go on without it, whatever a Contact says.
+fn only_tls(began_on: Option<SipTransport>) -> Option<SipTransport> {
+    began_on.filter(|transport| *transport == SipTransport::Tls)
 }
 
 fn contacts(headers: &[(String, String)]) -> Vec<&str> {
@@ -477,6 +534,7 @@ const STOPPING: &str = "the node is about to stop";
 /// The single owner of every SIP transaction on this node.
 struct SipActor {
     net: SipNet,
+    metrics: Arc<Mutex<SipMetrics>>,
     identity: Arc<Identity>,
     keepalives: Keepalives,
     runtime_provider: RuntimeProvider,
@@ -545,6 +603,7 @@ impl SipActor {
                 match hops {
                     Ok(hops) => self.start_request(start, hops, now_ms),
                     Err(err) => {
+                        self.count_outbound(&start.request, "failed");
                         outbound::deliver(id, Err(format!("{err:#}")));
                     }
                 }
@@ -594,6 +653,7 @@ impl SipActor {
         else {
             return;
         };
+        self.metrics.lock().unwrap().login(passed);
         let mut admission = self.net.admission.lock().unwrap();
         admission.on_auth_result(address.ip(), passed, now_ms);
         if !passed || call.class != SourceClass::Unknown {
@@ -645,6 +705,15 @@ impl SipActor {
             via.port,
             from.source,
         );
+        if let Err(err) = check_wire_request(&req) {
+            self.admission().count(DropReason::Malformed);
+            tracing::debug!(%err, source = %from.source, "refusing a malformed SIP request");
+            // An ACK gets no answer, whatever is wrong with it.
+            if req.method != "ACK" && !via.host.is_empty() {
+                self.refuse(&req, 400, target, &from);
+            }
+            return;
+        }
         let (call_id, cseq) =
             extract_wire_call_id_and_cseq_num(&req.headers).unwrap_or_default();
         let from_tag = header(&req.headers, "from").and_then(tag_param);
@@ -670,10 +739,7 @@ impl SipActor {
             let refused = self.admission().check_request(from.class, slots);
             if let Err(reason) = refused {
                 self.admission().count(reason);
-                // A flood over UDP invents its sources. Answers would hit bystanders.
-                if transport.is_reliable() || from.class != SourceClass::Unknown {
-                    self.refuse_busy(&req, target, &from);
-                }
+                self.refuse(&req, 503, target, &from);
                 return;
             }
         }
@@ -688,10 +754,15 @@ impl SipActor {
         self.on_request_outcome(outcome, req, from, target, now_ms);
     }
 
-    /// Answer `503` without keeping anything about the request.
-    fn refuse_busy(&self, req: &SipRequestWire, target: ResponseTarget, from: &InboundMessage) {
-        let busy = build_wire_synthetic_response(req, 503, &[("Retry-After", "5")]);
-        self.net.send_response(target, busy, sock_idx(from));
+    /// Answer without keeping anything about the request.
+    fn refuse(&self, req: &SipRequestWire, status: u16, target: ResponseTarget, from: &InboundMessage) {
+        // A flood over UDP invents its sources. Answers would hit bystanders.
+        if matches!(from.arrival, Arrival::Udp { .. }) && from.class == SourceClass::Unknown {
+            return;
+        }
+        let retry: &[_] = if status == 503 { &[("Retry-After", "5")] } else { &[] };
+        let refusal = build_wire_synthetic_response(req, status, retry);
+        self.net.send_response(target, refusal, sock_idx(from));
     }
 
     fn on_request_outcome(
@@ -722,6 +793,8 @@ impl SipActor {
                         flow: self.net.flow(&from.arrival),
                         class: from.class,
                         slots,
+                        started_ms: now_ms,
+                        is_set_up: false,
                         accepted_dialog: None,
                     },
                 );
@@ -761,7 +834,7 @@ impl SipActor {
                     self.notify_worker(req, self.peer(&from), from.class);
                 }
             }
-            ServerTxRequestOutcome::TableFull => self.refuse_busy(&req, target, &from),
+            ServerTxRequestOutcome::TableFull => self.refuse(&req, 503, target, &from),
         }
     }
 
@@ -882,6 +955,7 @@ impl SipActor {
         else {
             return;
         };
+        let metrics = self.metrics.clone();
         let Some((id, attempt)) = self.current_attempt(tx_id) else {
             // The answer of a server that was given up on.
             self.cancel(tx_id, now_ms);
@@ -896,6 +970,16 @@ impl SipActor {
             status => {
                 // Another server would ring the same phone again.
                 attempt.hops.clear();
+                if is_new_call(&attempt.start.request) {
+                    let mut metrics = metrics.lock().unwrap();
+                    if matches!(status, 180..=299) && !attempt.is_set_up {
+                        attempt.is_set_up = true;
+                        metrics.call_set_up(Direction::Outbound, now_ms - attempt.started_ms);
+                    }
+                    if status >= 200 {
+                        metrics.call_ended(Direction::Outbound, call_result(status));
+                    }
+                }
                 if !(200..300).contains(&status) || cseq_method != "INVITE" {
                     outbound::deliver(id, Ok(res));
                 } else {
@@ -1020,9 +1104,33 @@ impl SipActor {
         match self.server_txs.on_response(tx_id, status, bytes, now_ms) {
             ServerTxResponseOutcome::Send { target, response } => {
                 self.send_tx_response(tx_id, target, response);
+                self.count_inbound(tx_id, status, now_ms);
                 true
             }
             ServerTxResponseOutcome::Drop => false,
+        }
+    }
+
+    /// The caller got this response, which the transaction lets through only once if
+    /// it is final.
+    fn count_inbound(&mut self, tx_id: u64, status: u16, now_ms: u64) {
+        let Some(call) = self.calls.get_mut(&tx_id).filter(|call| is_new_call(&call.request))
+        else {
+            return;
+        };
+        let mut metrics = self.metrics.lock().unwrap();
+        if matches!(status, 180..=299) && !call.is_set_up {
+            call.is_set_up = true;
+            metrics.call_set_up(Direction::Inbound, now_ms - call.started_ms);
+        }
+        if status >= 200 {
+            metrics.call_ended(Direction::Inbound, call_result(status));
+        }
+    }
+
+    fn count_outbound(&self, request: &SipRequestWire, result: &'static str) {
+        if is_new_call(request) {
+            self.metrics.lock().unwrap().call_ended(Direction::Outbound, result);
         }
     }
 
@@ -1038,6 +1146,7 @@ impl SipActor {
             match self.flow_hop(flow, &start.request.uri) {
                 Ok(hop) => self.start_request(start, vec![hop], now_ms),
                 Err(err) => {
+                    self.count_outbound(&start.request, "failed");
                     outbound::deliver(id, Err(format!("{err:#}")));
                 }
             }
@@ -1053,6 +1162,7 @@ impl SipActor {
         let target = match target {
             Ok(target) => target,
             Err(err) => {
+                self.count_outbound(&start.request, "failed");
                 outbound::deliver(id, Err(err.to_string()));
                 return;
             }
@@ -1083,12 +1193,24 @@ impl SipActor {
         Ok(hop)
     }
 
-    fn start_request(&mut self, start: OutboundStart, hops: Vec<Hop>, now_ms: u64) {
+    fn start_request(&mut self, start: OutboundStart, mut hops: Vec<Hop>, now_ms: u64) {
+        // Nothing tells whether an ACK arrived, so it cannot move on to the next
+        // address of a name. The one that answered the INVITE is known to work.
+        if start.request.method.eq_ignore_ascii_case("ACK") {
+            let invite = extract_wire_call_id_and_cseq_num(&start.request.headers)
+                .and_then(|(call_id, cseq)| self.client_txs.invite_target(&call_id, cseq));
+            if let Some(invite) = invite {
+                let same = |hop: &Hop| (hop.addr, hop.transport) == (invite.addr, invite.transport);
+                // Stable, so the others keep their order.
+                hops.sort_by_key(|hop| !same(hop));
+            }
+        }
         let attempt = Attempt {
             tx_id: start.id,
             start,
             hops: hops.into(),
             started_ms: now_ms,
+            is_set_up: false,
         };
         self.try_hops(attempt, "no address to send to".to_string(), now_ms);
     }
@@ -1134,6 +1256,7 @@ impl SipActor {
                 }
             }
         }
+        self.count_outbound(&attempt.start.request, "failed");
         outbound::deliver(id, Err(error));
     }
 
@@ -1237,8 +1360,9 @@ impl SipActor {
         };
         match route {
             OwnRoute::Hop(hop) => self.start_request(start, vec![hop], now_ms),
-            OwnRoute::Uri(uri) => {
+            OwnRoute::Uri(uri, transport) => {
                 start.destination = uri;
+                start.forced_transport = transport;
                 self.send_request(start, now_ms);
             }
         }
@@ -1364,7 +1488,8 @@ impl SipActor {
                 if let Some((bye, next_hop)) = build_ack_timeout_bye(&request) {
                     // Without a route, reply to where the call came from: the Contact
                     // of a phone behind NAT is a private address.
-                    let back = SipTransport::from_name(&peer.transport)
+                    let back_transport = SipTransport::from_name(&peer.transport);
+                    let back = back_transport
                         .zip(peer.remote_address.parse::<SocketAddr>().ok())
                         .map(|(transport, addr)| Hop {
                             addr,
@@ -1374,7 +1499,7 @@ impl SipActor {
                         });
                     let route = match (next_hop, back) {
                         (None, Some(back)) => OwnRoute::Hop(back),
-                        (next_hop, _) => OwnRoute::Uri(next_hop),
+                        (next_hop, _) => OwnRoute::Uri(next_hop, only_tls(back_transport)),
                     };
                     self.send_own_request(bye, route, now_ms);
                 }
@@ -1428,7 +1553,7 @@ impl SipActor {
                 let explicit = self.explicitly_routed.contains(&tx_id);
                 let route = || match &hangup.next_hop {
                     None if explicit => OwnRoute::Hop(target.clone()),
-                    next_hop => OwnRoute::Uri(next_hop.clone()),
+                    next_hop => OwnRoute::Uri(next_hop.clone(), only_tls(Some(target.transport))),
                 };
                 let (to_ack, to_bye) = (route(), route());
                 self.send_own_request(hangup.ack, to_ack, now_ms);
@@ -1441,6 +1566,7 @@ impl SipActor {
             }
             ClientTxEffect::Timeout { tx_id } => {
                 if let Some((id, _)) = self.current_attempt(tx_id) {
+                    self.count_outbound(&self.attempts[&id].start.request, "no_answer");
                     let error = format!("SIP client transaction {tx_id} timed out");
                     outbound::deliver(id, Err(error));
                 }
@@ -1464,6 +1590,8 @@ mod call_tests;
 mod fleet_tests;
 #[cfg(test)]
 mod network_tests;
+#[cfg(test)]
+mod hostile_tests;
 #[cfg(test)]
 mod test_certs;
 #[cfg(test)]

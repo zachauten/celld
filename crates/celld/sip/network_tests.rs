@@ -329,6 +329,53 @@ fn sips_checks_the_name_and_never_falls_back_to_plaintext() {
     });
 }
 
+/// The runtime hangs up when the answer crosses a CANCEL. The Contact in it names no
+/// transport, which would mean UDP.
+#[test]
+fn a_call_that_began_over_tls_is_hung_up_over_tls() {
+    let handler = r#"
+        const gone = new AbortController();
+        const outbound = new SipRequest("INVITE", request.headers.get("X-To"));
+        await send(outbound, { signal: gone.signal, onProvisional: () => gone.abort() })
+            .catch(() => {});
+        return request.createResponse(200, "OK", { "X-Result": "cancelled" });
+    "#;
+    test_runtime().block_on(async {
+        let _guard = TEST_SIP_SERVER_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let certificate = test_certs::write(dir.path(), "peer", "localhost");
+        let config = SipConfig {
+            extra_ca: Some(certificate.cert.clone()),
+            ..SipConfig::default()
+        };
+        let server = start(Some(worker(handler)), config).await;
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = target.local_addr().unwrap().port();
+        let acceptor = tls::acceptor(certificate).unwrap();
+        let caller = Peer::bind().await;
+        let serve = async {
+            let (stream, _) = target.accept().await.unwrap();
+            let mut stream = acceptor.accept(stream).await.unwrap();
+            let invite = read_message(&mut stream).await;
+            let answer = |status: &str| {
+                let contact = format!("sip:peer@{}>", caller.addr);
+                let here = format!("sip:peer@localhost:{port}>");
+                caller.response(&invite, status).replace(&contact, &here)
+            };
+            stream.write_all(answer("180 Ringing").as_bytes()).await.unwrap();
+            assert!(read_message(&mut stream).await.starts_with("CANCEL "));
+            stream.write_all(answer("200 OK").as_bytes()).await.unwrap();
+            // Each looks the name up for itself, so either can be first.
+            let mut both = [read_message(&mut stream).await, read_message(&mut stream).await];
+            both.sort();
+            assert!(both[0].starts_with("ACK ") && both[1].starts_with("BYE "), "{both:?}");
+        };
+        let to = format!("sip:x@localhost:{port};transport=tls");
+        let (result, ()) = tokio::join!(relay(&caller, server, &to, ""), serve);
+        assert_eq!(result, "cancelled");
+    });
+}
+
 fn dropped(reason: DropReason) -> u64 {
     let dropped = stats().unwrap().admission.dropped;
     dropped.iter().find(|(other, _)| *other == reason).unwrap().1

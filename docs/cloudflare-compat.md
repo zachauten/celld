@@ -90,7 +90,7 @@ Only the binding types in the [services table](#services) are available.
   UDP flows configured via `triggers.udp` in `wrangler.jsonc` or `--udp-listen`
   (`CELLD_UDP_ADDR`).
 - Workers and Durable Objects support `sip(request, env, ctx)` for inbound SIP
-  requests (RFC 3261) received over TCP or UDP on the node SIP listener.
+  requests (RFC 3261) received over UDP, TCP or TLS on the node SIP listener.
 - The `tail` and `email` handlers are unavailable.
 
 ### [RPC](https://developers.cloudflare.com/workers/runtime-apis/rpc/)
@@ -212,7 +212,7 @@ celld provides an always-miss cache because it has no shared edge cache.
 celld provides built-in SIP (Session Initiation Protocol, RFC 3261) support via
 the `celld:sip` module:
 
-- `import { SipRequest, SipResponse, SipHeaders, send } from "celld:sip"`
+- `import { SipRequest, SipResponse, SipHeaders, SipUri, SipDialog, send, createDigestAuthenticator } from "celld:sip"`
 - `SipRequest` and `SipResponse` provide standard access to SIP method, URI, status
   code, headers, and payload body.
 - Retransmission absorption: celld absorbs duplicate SIP requests (retransmitting the
