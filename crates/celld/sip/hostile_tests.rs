@@ -264,7 +264,7 @@ proptest! {
         let _ = (parse_via_host_port(&text), tag_param(&text), sip::split_header_list(&text));
         let _ = (sip::unsupported_extensions([text.as_str()]), parse_signaling_ip(&text));
         let _ = sip::request_target(Some(&text), Some(&text), &text, None, 100);
-        let _ = sip::route_request(&[text.clone()], &text);
+        let _ = sip::route_request(std::slice::from_ref(&text), &text);
     }
 
     /// Whatever comes out of the parser goes back in unchanged.
@@ -418,8 +418,8 @@ proptest! {
             ClientTxEffect::DiscardAnswer { bye: true, .. } => hung_up += 1,
             _ => {}
         };
-        let mut steps = steps.into_iter().chain([(4, 0, 0, 700_000); 4]);
-        while let Some((step, status, tag, wait_ms)) = steps.next() {
+        let steps = steps.into_iter().chain([(4, 0, 0, 700_000); 4]);
+        for (step, status, tag, wait_ms) in steps {
             match step {
                 0..=2 => {
                     let is_open = !table.is_empty();
