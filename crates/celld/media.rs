@@ -1634,19 +1634,19 @@ impl MediaSessionHandle {
                 return;
             }
             let now = crate::asyncrt::mono_ms();
-            if !state.receives(header.payload_type) {
-                // Unplayable, such as unnegotiated comfort noise, but the peer is still there.
-                if state.latch.is_locked_stream(src, header.ssrc) {
-                    state.last_rx_mono_ms = now;
-                }
-                return;
-            }
             let arrival = RtpArrival {
                 src,
                 ssrc: header.ssrc,
                 sequence: header.sequence,
                 authenticated,
             };
+            if !state.receives(header.payload_type) {
+                // Unplayable, such as unnegotiated comfort noise, but the peer is still there.
+                if state.latch.note_unplayable(arrival, now) {
+                    state.last_rx_mono_ms = now;
+                }
+                return;
+            }
             if !state.latch.accept_rtp(arrival, now) {
                 return;
             }
@@ -3165,6 +3165,24 @@ mod tests {
             old.talk(&session).await;
             settle().await;
             assert_eq!(received(&session), 2);
+            speak(&session).await;
+            assert!(new.hear().await.is_some());
+            assert!(old.hear().await.is_none());
+            close_session(session.id, "test");
+        });
+    }
+
+    #[test]
+    fn srtp_from_the_old_port_does_not_pull_the_audio_back() {
+        crate::asyncrt::test_runtime().block_on(async {
+            let session = srtp_session().await;
+            let (mut old, new) = (Peer::open().await, Peer::open().await);
+            let mut send = peer_context(PEER_KEY);
+            negotiate(&session, &srtp_offer(&old, PEER_KEY)).await;
+            talk_srtp(&mut old, &mut send, &session, 1).await;
+            // The peer keeps using its old port until our answer arrives.
+            negotiate(&session, &srtp_offer(&new, PEER_KEY)).await;
+            talk_srtp(&mut old, &mut send, &session, 1).await;
             speak(&session).await;
             assert!(new.hear().await.is_some());
             assert!(old.hear().await.is_none());

@@ -293,3 +293,40 @@ fn an_unspecified_connection_address_is_a_hold() {
         assert_eq!(negotiated.direction, expected, "{sdp}");
     }
 }
+
+#[test]
+fn an_authenticated_packet_from_the_old_port_is_heard_but_does_not_relock() {
+    let new_sdp = "198.51.100.2:6000";
+    let mut latch = locked_to(SDP);
+    latch.renegotiate(policy(new_sdp), 20);
+    assert!(latch.accept_rtp(srtp(SDP, PEER_SSRC, 101), 25));
+    assert_eq!(latch.locked_addr(), None);
+
+    // The new stream has its own SSRC, so sequence numbers cannot show which is older.
+    assert!(latch.accept_rtp(srtp(new_sdp, OTHER_SSRC, 1), 40));
+    assert!(latch.accept_rtp(srtp(SDP, PEER_SSRC, 102), 45));
+    assert_eq!(latch.locked_addr(), Some(addr(new_sdp)));
+}
+
+#[test]
+fn returning_to_the_previous_address_is_not_barred() {
+    let mut latch = locked_to(SDP);
+    latch.renegotiate(policy("198.51.100.2:6000"), 20);
+    latch.renegotiate(policy(SDP), 40);
+    assert!(latch.accept_rtp(rtp(SDP, PEER_SSRC, 101), 45));
+}
+
+#[test]
+fn unplayable_packets_from_the_locked_stream_break_its_silence() {
+    let silent = RTP_SILENCE_BEFORE_MOVE_MS;
+    let mut latch = locked_to(SDP);
+    assert!(!latch.note_unplayable(rtp(ATTACKER, PEER_SSRC, 101), 500));
+    assert!(!latch.note_unplayable(rtp(SDP, OTHER_SSRC, 101), 500));
+    assert!(latch.note_unplayable(rtp(SDP, PEER_SSRC, 101), 500));
+    assert!(!latch.accept_rtp(rtp(ATTACKER, PEER_SSRC, 102), silent));
+    assert!(latch.accept_rtp(rtp(NATTED, PEER_SSRC, 102), 500 + silent));
+
+    let mut latch = SourceLatch::new(policy(SDP));
+    assert!(!latch.note_unplayable(rtp(SDP, PEER_SSRC, 1), 0));
+    assert_eq!(latch.locked_addr(), None);
+}

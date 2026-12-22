@@ -145,7 +145,7 @@ Once locked, the source moves only when:
 - an SRTP-authenticated packet arrives from a new address;
 - the locked source has been silent for at least one second, and the same SSRC continues from elsewhere with a plausible sequence number.
 
-After a change of address, the old one is ignored for a second so that packets still in flight cannot claim the call.
+After a change of address, the old one cannot claim the call for a second, because packets from it may still be in flight. They are dropped, or played if SRTP authenticates them.
 
 Pass `signalingAddress` whenever callers may be behind a NAT. If a proxy or SBC relays the signalling, its IP is the one permitted, which helps only if it relays the media too.
 

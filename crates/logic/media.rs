@@ -742,7 +742,7 @@ struct ReplacedSource {
 pub struct SourceLatch {
     policy: SourcePolicy,
     locked: Option<LockedSource>,
-    /// Kept until another address locks the latch.
+    /// Kept while it is barred, and for as long as it then holds the latch.
     replaced: Option<ReplacedSource>,
     /// Where the locked peer's RTCP comes from when it is not on the RTP port.
     rtcp_source: Option<SocketAddr>,
@@ -779,10 +779,13 @@ impl SourceLatch {
         self.locked.map(|locked| locked.addr)
     }
 
-    /// Is this the stream the latch is locked to?
-    pub fn is_locked_stream(&self, src: SocketAddr, ssrc: u32) -> bool {
-        self.locked
-            .is_some_and(|locked| locked.ssrc == ssrc && same_endpoint(locked.addr, src))
+    /// Note a packet that cannot be played, such as unnegotiated comfort noise. Returns
+    /// whether it belongs to the locked stream, which then is not silent.
+    pub fn note_unplayable(&mut self, packet: RtpArrival, now_ms: u64) -> bool {
+        let is_locked_stream = self.locked.is_some_and(|locked| {
+            locked.ssrc == packet.ssrc && same_endpoint(locked.addr, packet.src)
+        });
+        is_locked_stream && self.accept_rtp(packet, now_ms)
     }
 
     /// Apply a new SDP negotiation. Only a changed address reopens the latch, so a session
@@ -810,13 +813,14 @@ impl SourceLatch {
 
     /// Whether to play this packet. An accepted packet may lock or move the latch.
     pub fn accept_rtp(&mut self, packet: RtpArrival, now_ms: u64) -> bool {
+        let barred = self.is_barred(packet.src, now_ms);
         let Some(locked) = self.locked else {
-            let permitted = packet.authenticated
-                || (self.permits(packet.src) && !self.is_barred(packet.src, now_ms));
-            if permitted {
+            // SRTP proves who sent a packet, not that it was sent after the renegotiation.
+            if !barred && (packet.authenticated || self.permits(packet.src)) {
                 self.lock(packet, now_ms);
+                return true;
             }
-            return permitted;
+            return packet.authenticated;
         };
 
         if same_endpoint(locked.addr, packet.src) {
@@ -830,7 +834,7 @@ impl SourceLatch {
         let ahead = packet.sequence.wrapping_sub(locked.sequence);
         if packet.authenticated {
             // A late packet from the old address must not pull the latch back.
-            if packet.ssrc != locked.ssrc || (1..0x8000).contains(&ahead) {
+            if !barred && (packet.ssrc != locked.ssrc || (1..0x8000).contains(&ahead)) {
                 self.lock(packet, now_ms);
             }
             return true;
@@ -910,9 +914,9 @@ impl SourceLatch {
             sequence: packet.sequence,
             last_ms: now_ms,
         });
-        self.replaced = self
-            .replaced
-            .filter(|replaced| same_endpoint(replaced.addr, packet.src));
+        self.replaced = self.replaced.filter(|replaced| {
+            now_ms < replaced.barred_until_ms || same_endpoint(replaced.addr, packet.src)
+        });
     }
 
     fn is_sdp_source(&self, src: SocketAddr) -> bool {
@@ -932,9 +936,11 @@ impl SourceLatch {
 
     /// Packets still in flight from the address the peer just left would otherwise win.
     fn is_barred(&self, src: SocketAddr, now_ms: u64) -> bool {
-        self.replaced.is_some_and(|replaced| {
-            now_ms < replaced.barred_until_ms && same_endpoint(replaced.addr, src)
-        })
+        let returned = self.policy.sdp.is_some_and(|sdp| same_endpoint(sdp, src));
+        !returned
+            && self.replaced.is_some_and(|replaced| {
+                now_ms < replaced.barred_until_ms && same_endpoint(replaced.addr, src)
+            })
     }
 }
 
