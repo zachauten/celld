@@ -61,7 +61,7 @@ export class Registrar extends DurableObject {
     // Without a Contact, it asks what is registered.
     const current = await this.find(user);
     return request.createResponse(200, "OK", {
-      ...(current ? { Contact: current.contact } : {}),
+      ...(current ? { Contact: granted(current) } : {}),
       Expires: String(expires),
     });
   }
@@ -81,6 +81,17 @@ export class Registrar extends DurableObject {
     }
     return Response.json({ service: "sip-registrar", registrations });
   }
+}
+
+/**
+ * The contact with the time that is left. Phones go by this parameter before the
+ * Expires header, and many send one that asks for an hour.
+ */
+function granted({ contact, expiresAt }) {
+  const end = contact.indexOf(">") + 1;
+  const params = contact.slice(end).replace(/;\s*expires\s*=[^;]*/gi, "");
+  const left = Math.max(1, Math.round((expiresAt - Date.now()) / 1000));
+  return `${contact.slice(0, end)}${params};expires=${left}`;
 }
 
 /** Ask a registered phone whether it is there. Null when it does not answer. */

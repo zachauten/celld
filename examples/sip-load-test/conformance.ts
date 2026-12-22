@@ -654,13 +654,15 @@ const RING_MS = 40_000;
 async function exchange(
   ctx: Context,
   udp: Udp,
-  { method, uri, to, id, call = id, headers = [] }: {
+  { method, uri, to, id, call = id, contact = "", headers = [] }: {
     method: string;
     uri: string;
     to: string;
     /** Tells the transaction from the others and, without `call`, the call too. */
     id: string;
     call?: string;
+    /** Parameters of the Contact. */
+    contact?: string;
     headers?: string[];
   },
 ): Promise<string> {
@@ -672,7 +674,7 @@ async function exchange(
       `To: ${to}`,
       `Call-ID: ${ctx.callId}-${call}`,
       `CSeq: 1 ${method}`,
-      `Contact: <sip:probe@${HOST}:${udp.port}>`,
+      `Contact: <sip:probe@${HOST}:${udp.port}>${contact}`,
       ...headers,
       "Content-Length: 0",
       "",
@@ -1210,7 +1212,7 @@ const cases: Case[] = [
       const loggedIn = async (
         account: Account,
         id: string,
-        request: { method: string; uri: string; to: string },
+        request: { method: string; uri: string; to: string; contact?: string },
         phone = udp,
       ) => {
         const first = await exchange(ctx, phone, { ...request, id: `${id}a` });
@@ -1224,6 +1226,7 @@ const cases: Case[] = [
         method: "REGISTER",
         uri,
         to: `<sip:${user}@${HOST}>`,
+        contact: ";expires=3600",
       });
       const bob = `sip:bob@${HOST}:${ctx.sipPort}`;
       const invite = { method: "INVITE", uri: bob, to: `<${bob}>` };
@@ -1247,6 +1250,8 @@ const cases: Case[] = [
         const own = await loggedIn(BOB, "own", register("bob"), phone);
         check(own.reply.startsWith("SIP/2.0 200"), `own: ${own.reply}`);
         check(/^Expires: 120\r$/m.test(own.reply), `own: ${own.reply}`);
+        // What a phone goes by. With its own hour it would be forgotten in between.
+        check(/^Contact: .*>;expires=120\r$/m.test(own.reply), `own: ${own.reply}`);
 
         const { reply } = await loggedIn(ALICE, "call", invite);
         check(reply.startsWith("SIP/2.0 200"), `call: ${reply}`);

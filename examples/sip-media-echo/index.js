@@ -125,7 +125,13 @@ export class MediaCall extends DurableObject {
   async hangUp() {
     const { dialog, media } = this;
     this.dialog = this.media = null;
-    await Promise.all([dialog?.bye(), media?.close()]);
+    // A node that stops waits for open media sessions. So the phone hears of the
+    // end first.
+    try {
+      await dialog?.bye();
+    } finally {
+      await media?.close();
+    }
   }
 
   async fetch() {
