@@ -1,6 +1,7 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
-//! Pure sans-IO SDP parsing/negotiation, RTP source latch, RTCP parsing, and RTP port-pool state machine.
+//! Pure sans-IO SDP parsing/negotiation, RTP source latch, SRTP replay window, RTCP parsing,
+//! and RTP port-pool state machine.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
@@ -994,4 +995,63 @@ pub fn parse_rtcp(datagram: &[u8]) -> Option<RtcpSummary> {
         rest = next;
     }
     Some(summary)
+}
+
+/// The SRTP replay window of RFC 3711 section 3.3.2, for one stream.
+///
+/// Look a packet up with [`is_fresh`](Self::is_fresh) before authenticating it, so that a
+/// replay never reaches the cipher's rollover state. [`record`](Self::record) it only once
+/// it has authenticated, so that a forgery never moves the window.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReplayWindow {
+    highest: Option<u64>,
+    /// Bit `n` is set when `highest - n` has been seen.
+    seen: u64,
+}
+
+impl ReplayWindow {
+    /// How far ahead a sequence number may jump. Less than half a cycle by twice the window,
+    /// so that a cipher whose rollover state trails by one late packet counts the same cycle.
+    const MAX_ADVANCE: i64 = 0x8000 - 2 * u64::BITS as i64;
+
+    /// The 48-bit packet index of an RTP sequence number, following it across wraps.
+    pub fn rtp_index(&self, sequence: u16) -> Option<u64> {
+        let Some(highest) = self.highest else {
+            return Some(u64::from(sequence));
+        };
+        let distance = i64::from(sequence.wrapping_sub(highest as u16).cast_signed());
+        if distance > Self::MAX_ADVANCE {
+            return None;
+        }
+        highest.checked_add_signed(distance)
+    }
+
+    /// Neither seen before nor too old to tell.
+    pub fn is_fresh(&self, index: u64) -> bool {
+        let Some(highest) = self.highest else {
+            return true;
+        };
+        match highest.checked_sub(index) {
+            None => true,
+            Some(age) => age < u64::from(u64::BITS) && self.seen & (1 << age) == 0,
+        }
+    }
+
+    /// Remember a fresh packet that has authenticated.
+    pub fn record(&mut self, index: u64) {
+        const WIDTH: u64 = u64::BITS as u64;
+        match self.highest {
+            Some(highest) if index <= highest => {
+                let age = highest - index;
+                if age < WIDTH {
+                    self.seen |= 1 << age;
+                }
+                return;
+            }
+            Some(highest) if index - highest < WIDTH => self.seen <<= index - highest,
+            _ => self.seen = 0,
+        }
+        self.seen |= 1;
+        self.highest = Some(index);
+    }
 }

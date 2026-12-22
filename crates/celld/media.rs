@@ -8,7 +8,7 @@
 
 use base64::Engine as _;
 use celld_logic::media::{
-    MediaCodec, MediaDirection, PortPoolState, RtcpArrival, RtpArrival,
+    MediaCodec, MediaDirection, PortPoolState, ReplayWindow, RtcpArrival, RtpArrival,
     SRTP_SUITE_AES_CM_128_HMAC_SHA1_80, SdpBuildParams, SourceLatch, SourcePolicy, SrtpMode,
     build_sdp, format_host_port, negotiate_answer, negotiate_offer, parse_rtcp, parse_sdp,
     parse_signaling_ip,
@@ -375,9 +375,11 @@ struct SessionMediaState {
     rx_dtmf_pts: [Option<u8>; 2],
     direction: MediaDirection,
     srtp_mode: SrtpMode,
-    srtp_tx: Option<SrtpContext>,
-    srtp_rx: Option<SrtpContext>,
-    local_srtp_key_b64: Option<String>,
+    srtp_tx: Option<SrtpSender>,
+    srtp_rx: Option<SrtpReceiver>,
+    /// Local keys that have protected packets and been replaced. They must not return,
+    /// because a new context would repeat their keystream.
+    retired_srtp_keys: Vec<SrtpKey>,
     rtcp_mux: bool,
     encoder: Box<dyn AudioEncoder>,
     decoder: Box<dyn AudioDecoder>,
@@ -401,6 +403,39 @@ impl SessionMediaState {
 
     fn receives(&self, payload_type: u8) -> bool {
         self.rx_audio_pts.contains(&payload_type) || self.receives_dtmf(payload_type)
+    }
+
+    fn srtp_active(&self) -> bool {
+        self.srtp_tx.as_ref().is_some_and(|tx| tx.active) && self.srtp_rx.is_some()
+    }
+
+    /// The bytes to put on the wire, encrypted if the call uses SRTP.
+    fn protect(
+        &mut self,
+        plain: Vec<u8>,
+        protect: fn(&mut SrtpContext, &[u8]) -> rtp_engine::error::Result<Vec<u8>>,
+    ) -> Option<Vec<u8>> {
+        let Some(tx) = self.srtp_tx.as_mut().filter(|tx| tx.active) else {
+            return Some(plain);
+        };
+        tx.used = true;
+        protect(&mut tx.context, &plain).ok()
+    }
+
+    /// The same key keeps its rollover count and replay windows.
+    fn set_srtp_rx(&mut self, rx: SrtpReceiver) {
+        if self.srtp_rx.as_ref().is_none_or(|old| old.key != rx.key) {
+            self.srtp_rx = Some(rx);
+        }
+    }
+
+    /// Replace our key. The old one never comes back if it protected anything.
+    fn set_srtp_tx(&mut self, tx: Option<SrtpSender>) {
+        if let Some(old) = std::mem::replace(&mut self.srtp_tx, tx) {
+            if old.used {
+                self.retired_srtp_keys.push(old.key);
+            }
+        }
     }
 
     /// Point our RTP at `sdp`, unless the latch already knows where the peer really is.
@@ -483,19 +518,122 @@ fn to_engine_codec(codec: MediaCodec) -> CodecType {
     }
 }
 
-fn generate_srtp_key_b64() -> Result<(SrtpContext, String), String> {
-    let mut material = [0u8; KEYING_MATERIAL_LEN];
-    crate::asyncrt::rng("media_srtp").fill_bytes(&mut material);
-    let b64 = base64::engine::general_purpose::STANDARD.encode(material);
-    let ctx = SrtpContext::new(&material[..16], &material[16..KEYING_MATERIAL_LEN])
-        .map_err(|e| format!("failed to initialize SRTP context: {e}"))?;
-    Ok((ctx, b64))
+type SrtpKey = [u8; KEYING_MATERIAL_LEN];
+
+fn parse_srtp_key(b64: &str) -> Result<SrtpKey, String> {
+    base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|e| format!("invalid SRTP key material: {e}"))?
+        .first_chunk()
+        .copied()
+        .ok_or_else(|| {
+            format!("invalid SRTP key material: shorter than {KEYING_MATERIAL_LEN} bytes")
+        })
 }
 
-fn srtp_from_key_input(raw: &str) -> Result<(SrtpContext, String), String> {
-    let ctx = SrtpContext::from_base64(raw.trim())
-        .map_err(|e| format!("invalid SRTP key material: {e}"))?;
-    Ok((ctx, raw.trim().to_string()))
+fn srtp_context(key: &SrtpKey) -> Result<SrtpContext, String> {
+    SrtpContext::new(&key[..16], &key[16..])
+        .map_err(|e| format!("failed to initialize SRTP context: {e}"))
+}
+
+/// Our half of SRTP. One key keeps one context for life, because a second context would
+/// start its packet index over and encrypt new audio with keystream already on the wire.
+struct SrtpSender {
+    key: SrtpKey,
+    key_b64: String,
+    context: SrtpContext,
+    /// False while the call is plain RTP. The key then only waits to be offered.
+    active: bool,
+    used: bool,
+}
+
+impl SrtpSender {
+    fn new(key_b64: &str, active: bool) -> Result<Self, String> {
+        let key = parse_srtp_key(key_b64)?;
+        Ok(Self {
+            key,
+            key_b64: key_b64.trim().to_string(),
+            context: srtp_context(&key)?,
+            active,
+            used: false,
+        })
+    }
+
+    fn generate(active: bool) -> Result<Self, String> {
+        let mut key = [0u8; KEYING_MATERIAL_LEN];
+        crate::asyncrt::rng("media_srtp").fill_bytes(&mut key);
+        Self::new(
+            &base64::engine::general_purpose::STANDARD.encode(key),
+            active,
+        )
+    }
+}
+
+/// The peer's half of SRTP. RFC 3711 counts rollovers and replays for each SSRC.
+struct SrtpReceiver {
+    key: SrtpKey,
+    /// Has seen no packet. It becomes the context of the next new stream.
+    fresh: SrtpContext,
+    rtp: HashMap<u32, (SrtpContext, ReplayWindow)>,
+    rtcp: HashMap<u32, ReplayWindow>,
+}
+
+impl SrtpReceiver {
+    /// Only an authenticated packet adds a stream, so this bounds a misbehaving peer.
+    const MAX_STREAMS: usize = 256;
+
+    fn new(key_b64: &str) -> Result<Self, String> {
+        let key = parse_srtp_key(key_b64)?;
+        Ok(Self {
+            key,
+            fresh: srtp_context(&key)?,
+            rtp: HashMap::new(),
+            rtcp: HashMap::new(),
+        })
+    }
+
+    fn unprotect_rtp(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
+        let sequence = u16::from_be_bytes(*packet.get(2..)?.first_chunk()?);
+        let ssrc = u32::from_be_bytes(*packet.get(8..)?.first_chunk()?);
+        if let Some((context, window)) = self.rtp.get_mut(&ssrc) {
+            let index = window.rtp_index(sequence)?;
+            if !window.is_fresh(index) {
+                return None;
+            }
+            let plain = context.unprotect_rtp(packet).ok()?;
+            window.record(index);
+            return Some(plain);
+        }
+        if self.rtp.len() >= Self::MAX_STREAMS {
+            return None;
+        }
+        let next = srtp_context(&self.key).ok()?;
+        let plain = self.fresh.unprotect_rtp(packet).ok()?;
+        let context = std::mem::replace(&mut self.fresh, next);
+        let mut window = ReplayWindow::default();
+        window.record(u64::from(sequence));
+        self.rtp.insert(ssrc, (context, window));
+        Some(plain)
+    }
+
+    fn unprotect_rtcp(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
+        const TAG_LEN: usize = 10;
+        let ssrc = u32::from_be_bytes(*packet.get(4..)?.first_chunk()?);
+        let trailer = packet.len().checked_sub(TAG_LEN + 4)?;
+        // The top bit says whether the packet is encrypted.
+        let index = u32::from_be_bytes(*packet.get(trailer..)?.first_chunk()?) & 0x7FFF_FFFF;
+        let index = u64::from(index);
+        let mut window = self.rtcp.get(&ssrc).copied().unwrap_or_default();
+        let has_room = self.rtcp.len() < Self::MAX_STREAMS || self.rtcp.contains_key(&ssrc);
+        if !has_room || !window.is_fresh(index) {
+            return None;
+        }
+        // SRTCP carries its index in the packet, so any context with this key will do.
+        let plain = self.fresh.unprotect_rtcp(packet).ok()?;
+        window.record(index);
+        self.rtcp.insert(ssrc, window);
+        Some(plain)
+    }
 }
 
 fn dtmf_char_to_code(c: char) -> Option<u8> {
@@ -745,7 +883,7 @@ impl MediaSessionHandle {
             ptime_ms: self.ptime_ms,
             read_frame_ms: self.read_frame_ms,
             direction: state.direction.as_str().to_string(),
-            srtp_active: state.srtp_tx.is_some() && state.srtp_rx.is_some(),
+            srtp_active: state.srtp_active(),
             rtcp_mux: state.rtcp_mux,
             dtmf_payload_type: state.dtmf_pt,
         }
@@ -773,7 +911,7 @@ impl MediaSessionHandle {
             codec: state.codec.as_str().to_string(),
             inbound_frames_dropped,
             outbound_buffered_ms,
-            srtp_active: state.srtp_tx.is_some() && state.srtp_rx.is_some(),
+            srtp_active: state.srtp_active(),
             remote_address: state.remote_addr.map(|a| a.to_string()),
         }
     }
@@ -1097,10 +1235,10 @@ impl MediaSessionHandle {
             .map(|c| (*c, c.static_payload_type()))
             .collect();
         let srtp_crypto = state
-            .local_srtp_key_b64
-            .as_deref()
+            .srtp_tx
+            .as_ref()
             .filter(|_| state.srtp_mode != SrtpMode::Disabled)
-            .map(|k| (1u32, k));
+            .map(|tx| (1u32, tx.key_b64.as_str()));
         let origin_user = opts.origin.as_deref().unwrap_or("celld");
         let session_name = opts.session_name.as_deref().unwrap_or("celld-media");
         build_sdp(&SdpBuildParams {
@@ -1136,11 +1274,13 @@ impl MediaSessionHandle {
         let answer_sdp = {
             let mut state = self.state.lock().unwrap();
             state.sdp_session_version = state.sdp_session_version.saturating_add(1);
-            let srtp_crypto = if negotiated.srtp_active {
-                state.local_srtp_key_b64.as_deref().map(|k| (1u32, k))
-            } else {
-                None
-            };
+            // The tag tells the offerer which of its keys we took.
+            let srtp_crypto = negotiated
+                .remote_crypto
+                .as_ref()
+                .zip(state.srtp_tx.as_ref())
+                .filter(|_| negotiated.srtp_active)
+                .map(|(chosen, tx)| (chosen.tag, tx.key_b64.as_str()));
             build_sdp(&SdpBuildParams {
                 origin_user: "celld",
                 session_id: state.sdp_session_id,
@@ -1228,7 +1368,7 @@ impl MediaSessionHandle {
         };
         let srtp_rx = match (&negotiated.remote_crypto, negotiated.srtp_active) {
             (Some(c), true) => Some(
-                SrtpContext::from_base64(&c.key_b64)
+                SrtpReceiver::new(&c.key_b64)
                     .map_err(|e| format!("invalid remote SRTP crypto key: {e}"))?,
             ),
             (None, true) => {
@@ -1272,16 +1412,21 @@ impl MediaSessionHandle {
                 remote_rtcp_addr
             };
         }
-        if negotiated.srtp_active {
-            if state.srtp_tx.is_none() {
-                let (ctx, b64) = generate_srtp_key_b64()?;
-                state.srtp_tx = Some(ctx);
-                state.local_srtp_key_b64 = Some(b64);
+        if let Some(rx) = srtp_rx {
+            match state.srtp_tx.as_mut() {
+                Some(tx) => tx.active = true,
+                None => state.set_srtp_tx(Some(SrtpSender::generate(true)?)),
             }
-            state.srtp_rx = srtp_rx;
+            state.set_srtp_rx(rx);
         } else {
-            state.srtp_tx = None;
             state.srtp_rx = None;
+            // Sequence numbers run on without SRTP, so a context left behind would miss a
+            // wrap. Have a new key ready in case a later offer needs one.
+            if state.srtp_tx.as_ref().is_some_and(|tx| tx.used) {
+                state.set_srtp_tx(Some(SrtpSender::generate(false)?));
+            } else if let Some(tx) = state.srtp_tx.as_mut() {
+                tx.active = false;
+            }
         }
         state.last_rx_mono_ms = now;
         Ok(())
@@ -1344,18 +1489,28 @@ impl MediaSessionHandle {
                 state.srtp_mode = SrtpMode::parse(mode_s)
                     .ok_or_else(|| format!("invalid SRTP mode: {mode_s}"))?;
                 if state.srtp_mode == SrtpMode::Disabled {
-                    state.srtp_tx = None;
+                    state.set_srtp_tx(None);
                     state.srtp_rx = None;
+                } else if state.srtp_tx.is_none() {
+                    // For the next offer. The call stays plain until the peer agrees.
+                    state.srtp_tx = Some(SrtpSender::generate(false)?);
                 }
             }
             if let Some(local_key) = &srtp.local_key {
-                let (ctx, b64) = srtp_from_key_input(local_key)?;
-                state.srtp_tx = Some(ctx);
-                state.local_srtp_key_b64 = Some(b64);
+                let new = SrtpSender::new(local_key, true)?;
+                if state.retired_srtp_keys.contains(&new.key) {
+                    return Err(
+                        "srtp.localKey was already used on this MediaSession; use a new key"
+                            .to_string(),
+                    );
+                }
+                match state.srtp_tx.as_mut().filter(|tx| tx.key == new.key) {
+                    Some(tx) => tx.active = true,
+                    None => state.set_srtp_tx(Some(new)),
+                }
             }
             if let Some(remote_key) = &srtp.remote_key {
-                let (ctx, _) = srtp_from_key_input(remote_key)?;
-                state.srtp_rx = Some(ctx);
+                state.set_srtp_rx(SrtpReceiver::new(remote_key)?);
             }
         }
         state.last_rx_mono_ms = crate::asyncrt::mono_ms();
@@ -1461,11 +1616,11 @@ impl MediaSessionHandle {
             let plaintext: Vec<u8>;
             let rtp_slice = if let Some(srtp_rx) = state.srtp_rx.as_mut() {
                 match srtp_rx.unprotect_rtp(data) {
-                    Ok(pt) => {
+                    Some(pt) => {
                         plaintext = pt;
                         plaintext.as_slice()
                     }
-                    Err(_) => return,
+                    None => return,
                 }
             } else {
                 data
@@ -1642,13 +1797,8 @@ impl MediaSessionHandle {
             let mut out_header = RtpHeader::new(out_pt, seq, ts, link.peer.ssrc);
             out_header.marker = in_header.marker;
             let raw = RtpPacket::new(out_header, payload.to_vec()).to_bytes();
-            let wire = if let Some(srtp_tx) = peer_state.srtp_tx.as_mut() {
-                match srtp_tx.protect_rtp(&raw) {
-                    Ok(enc) => enc,
-                    Err(_) => return,
-                }
-            } else {
-                raw
+            let Some(wire) = peer_state.protect(raw, SrtpContext::protect_rtp) else {
+                return;
             };
             (Some(remote), wire)
         };
@@ -1677,11 +1827,11 @@ impl MediaSessionHandle {
         let plain: Vec<u8>;
         let slice = if let Some(srtp_rx) = state.srtp_rx.as_mut() {
             match srtp_rx.unprotect_rtcp(data) {
-                Ok(pt) => {
+                Some(pt) => {
                     plain = pt;
                     plain.as_slice()
                 }
-                Err(_) => return,
+                None => return,
             }
         } else {
             data
@@ -1914,13 +2064,8 @@ impl MediaSessionHandle {
                     let mut hdr = RtpHeader::new(pt, seq, step.timestamp, self.ssrc);
                     hdr.marker = marker;
                     let raw = RtpPacket::new(hdr, dtmf_payload.clone()).to_bytes();
-                    let wire_bytes = if let Some(srtp_tx) = state.srtp_tx.as_mut() {
-                        match srtp_tx.protect_rtp(&raw) {
-                            Ok(enc) => enc,
-                            Err(_) => return,
-                        }
-                    } else {
-                        raw
+                    let Some(wire_bytes) = state.protect(raw, SrtpContext::protect_rtp) else {
+                        return;
                     };
                     if end_bit && step.end_repeats_left == 0 {
                         state.tx_timestamp =
@@ -1990,13 +2135,8 @@ impl MediaSessionHandle {
                     hdr.marker = talkspurt_marker;
                     let payload_len = payload.len();
                     let raw = RtpPacket::new(hdr, payload).to_bytes();
-                    let wire_bytes = if let Some(srtp_tx) = state.srtp_tx.as_mut() {
-                        match srtp_tx.protect_rtp(&raw) {
-                            Ok(enc) => enc,
-                            Err(_) => return,
-                        }
-                    } else {
-                        raw
+                    let Some(wire_bytes) = state.protect(raw, SrtpContext::protect_rtp) else {
+                        return;
                     };
                     TxPlan::Send {
                         remote,
@@ -2047,11 +2187,7 @@ impl MediaSessionHandle {
                     (stats.jitter_ms * (WIRE_CLOCK_RATE as f64 / 1000.0)) as u32,
                 )
             };
-            let wire = if let Some(srtp_tx) = state.srtp_tx.as_mut() {
-                srtp_tx.protect_rtcp(&raw).ok()
-            } else {
-                Some(raw)
-            };
+            let wire = state.protect(raw, SrtpContext::protect_rtcp);
             (Some(target), wire)
         };
         if let (Some(target), Some(wire)) = (target_opt, wire_opt) {
@@ -2067,11 +2203,7 @@ impl MediaSessionHandle {
                 return;
             };
             let raw = build_rtcp_bye(self.ssrc);
-            let wire = if let Some(srtp_tx) = state.srtp_tx.as_mut() {
-                srtp_tx.protect_rtcp(&raw).ok()
-            } else {
-                Some(raw)
-            };
+            let wire = state.protect(raw, SrtpContext::protect_rtcp);
             (Some(target), wire)
         };
         if let (Some(target), Some(wire)) = (target_opt, wire_opt) {
@@ -2195,23 +2327,21 @@ pub async fn create_session_with_id(
         }
     });
 
-    let (srtp_tx, local_srtp_key_b64) = if srtp_mode != SrtpMode::Disabled {
-        if let Some(k) = opts.srtp.as_ref().and_then(|s| s.local_key.as_deref()) {
-            let (ctx, b64) = srtp_from_key_input(k)?;
-            (Some(ctx), Some(b64))
-        } else {
-            let (ctx, b64) = generate_srtp_key_b64()?;
-            (Some(ctx), Some(b64))
-        }
-    } else {
-        (None, None)
-    };
-    let srtp_rx = if let Some(k) = opts.srtp.as_ref().and_then(|s| s.remote_key.as_deref()) {
-        let (ctx, _) = srtp_from_key_input(k)?;
-        Some(ctx)
-    } else {
+    let srtp_tx = if srtp_mode == SrtpMode::Disabled {
         None
+    } else {
+        let local_key = opts.srtp.as_ref().and_then(|s| s.local_key.as_deref());
+        Some(match local_key {
+            Some(key) => SrtpSender::new(key, true)?,
+            None => SrtpSender::generate(true)?,
+        })
     };
+    let srtp_rx = opts
+        .srtp
+        .as_ref()
+        .and_then(|s| s.remote_key.as_deref())
+        .map(SrtpReceiver::new)
+        .transpose()?;
 
     let jitter_opt = match opts
         .jitter_buffer
@@ -2374,7 +2504,7 @@ pub async fn create_session_with_id(
             srtp_mode,
             srtp_tx,
             srtp_rx,
-            local_srtp_key_b64,
+            retired_srtp_keys: Vec::new(),
             rtcp_mux,
             encoder,
             decoder,
@@ -3278,6 +3408,362 @@ mod tests {
                 );
                 close_session(session.id, "test");
             }
+        });
+    }
+
+    const PEER_KEY: SrtpKey = [7; KEYING_MATERIAL_LEN];
+    const OTHER_KEY: SrtpKey = [8; KEYING_MATERIAL_LEN];
+
+    fn key_b64(key: SrtpKey) -> String {
+        base64::engine::general_purpose::STANDARD.encode(key)
+    }
+
+    fn peer_context(key: SrtpKey) -> SrtpContext {
+        SrtpContext::from_base64(&key_b64(key)).unwrap()
+    }
+
+    fn crypto_line(key: SrtpKey) -> String {
+        format!("a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:{}", key_b64(key))
+    }
+
+    fn srtp_offer(peer: &Peer, key: SrtpKey) -> String {
+        sdp("127.0.0.1", peer.port(), &["a=rtcp-mux", &crypto_line(key)])
+    }
+
+    async fn srtp_session() -> Arc<MediaSessionHandle> {
+        session_with(MediaSessionOptions {
+            srtp: Some(SrtpOptionsInput {
+                mode: Some("optional".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+    }
+
+    /// Our side of an SRTP answer or offer, as the peer sees it.
+    fn receive_context(sdp: &str) -> SrtpContext {
+        SrtpContext::from_base64(&parse_sdp(sdp).unwrap().cryptos[0].key_b64).unwrap()
+    }
+
+    async fn negotiate(session: &MediaSessionHandle, offer: &str) -> String {
+        session
+            .accept_offer(offer, NegotiateOptions::default())
+            .await
+            .unwrap()
+            .0
+    }
+
+    async fn update_srtp(
+        session: &MediaSessionHandle,
+        srtp: SrtpOptionsInput,
+    ) -> Result<MediaSessionMeta, String> {
+        session
+            .update(MediaUpdatePatch {
+                srtp: Some(srtp),
+                ..Default::default()
+            })
+            .await
+    }
+
+    /// Send `count` protected packets and wait for each to be played.
+    async fn talk_srtp(
+        peer: &mut Peer,
+        context: &mut SrtpContext,
+        session: &MediaSessionHandle,
+        count: u64,
+    ) {
+        for _ in 0..count {
+            let before = received(session);
+            let packet = context.protect_rtp(&peer.packet(0, &[0x55; 160])).unwrap();
+            peer.send(session, &packet).await;
+            wait_received(session, before + 1).await;
+        }
+    }
+
+    /// Have the session say `count` frames and check that the peer can decrypt each one.
+    async fn hear_srtp(
+        peer: &Peer,
+        context: &mut SrtpContext,
+        session: &MediaSessionHandle,
+        count: usize,
+    ) {
+        session.write_bytes(vec![0x10; 320 * count]).await.unwrap();
+        for i in 0..count {
+            let packet = peer.hear().await.expect("audio from the session");
+            context
+                .unprotect_rtp(&packet)
+                .unwrap_or_else(|e| panic!("packet {i} of {count}: {e}"));
+        }
+    }
+
+    #[test]
+    fn srtp_survives_a_refresh_after_the_sequence_wraps() {
+        crate::asyncrt::test_runtime().block_on(async {
+            let session = srtp_session().await;
+            session.state.lock().unwrap().tx_seq = 65_530;
+            let mut peer = Peer::open().await;
+            peer.sequence = 65_530;
+            let mut send = peer_context(PEER_KEY);
+            let offer = srtp_offer(&peer, PEER_KEY);
+            let answer = negotiate(&session, &offer).await;
+            let mut receive = receive_context(&answer);
+            talk_srtp(&mut peer, &mut send, &session, 10).await;
+            hear_srtp(&peer, &mut receive, &session, 10).await;
+
+            let refreshed = negotiate(&session, &offer).await;
+            assert_eq!(
+                parse_sdp(&refreshed).unwrap().cryptos,
+                parse_sdp(&answer).unwrap().cryptos,
+                "the answer must keep our key"
+            );
+            talk_srtp(&mut peer, &mut send, &session, 3).await;
+            hear_srtp(&peer, &mut receive, &session, 3).await;
+            close_session(session.id, "test");
+        });
+    }
+
+    #[test]
+    fn srtp_follows_the_sequence_through_a_hold() {
+        crate::asyncrt::test_runtime().block_on(async {
+            let session = srtp_session().await;
+            let mut peer = Peer::open().await;
+            peer.sequence = 65_530;
+            let mut send = peer_context(PEER_KEY);
+            let offer = srtp_offer(&peer, PEER_KEY);
+            negotiate(&session, &offer).await;
+            talk_srtp(&mut peer, &mut send, &session, 1).await;
+
+            negotiate(&session, &format!("{offer}a=inactive\r\n")).await;
+            // The peer keeps sending, so its sequence wraps while nobody listens.
+            for _ in 0..10 {
+                let packet = send.protect_rtp(&peer.packet(0, &[0x55; 160])).unwrap();
+                peer.send(&session, &packet).await;
+            }
+            settle().await;
+            assert_eq!(received(&session), 1);
+            // Far enough on that a receiver still before the wrap would guess wrong.
+            for _ in 0..33_000 {
+                send.protect_rtp(&peer.packet(0, &[0x55; 160])).unwrap();
+                if peer.sequence % 1000 == 0 {
+                    let packet = send.protect_rtp(&peer.packet(0, &[0x55; 160])).unwrap();
+                    peer.send(&session, &packet).await;
+                    crate::asyncrt::sleep(Duration::from_millis(2)).await;
+                }
+            }
+            settle().await;
+            negotiate(&session, &offer).await;
+            talk_srtp(&mut peer, &mut send, &session, 2).await;
+            close_session(session.id, "test");
+        });
+    }
+
+    #[test]
+    fn a_replayed_srtp_packet_is_dropped() {
+        crate::asyncrt::test_runtime().block_on(async {
+            let session = srtp_session().await;
+            let (mut peer, stranger) = (Peer::open().await, Peer::open().await);
+            let mut send = peer_context(PEER_KEY);
+            negotiate(&session, &srtp_offer(&peer, PEER_KEY)).await;
+            let first = send.protect_rtp(&peer.packet(0, &[0x55; 160])).unwrap();
+            peer.send(&session, &first).await;
+            wait_received(&session, 1).await;
+            talk_srtp(&mut peer, &mut send, &session, 2).await;
+
+            for replay in [&peer, &stranger] {
+                replay.send(&session, &first).await;
+            }
+            settle().await;
+            assert_eq!(received(&session), 3);
+            let peer_address = format!("127.0.0.1:{}", peer.port());
+            assert_eq!(session.meta().remote_address, Some(peer_address));
+            close_session(session.id, "test");
+        });
+    }
+
+    /// The engine moves its rollover counter back for any authentic packet, so replaying one
+    /// from before the wrap would leave the session deaf to the real stream.
+    #[test]
+    fn a_replay_from_before_the_wrap_does_not_deafen_the_session() {
+        crate::asyncrt::test_runtime().block_on(async {
+            let session = srtp_session().await;
+            let mut peer = Peer::open().await;
+            let mut send = peer_context(PEER_KEY);
+            negotiate(&session, &srtp_offer(&peer, PEER_KEY)).await;
+            peer.sequence = 32_900;
+            let old = send.protect_rtp(&peer.packet(0, &[0x55; 160])).unwrap();
+            peer.send(&session, &old).await;
+            wait_received(&session, 1).await;
+            peer.sequence = 65_500;
+            talk_srtp(&mut peer, &mut send, &session, 140).await;
+            peer.send(&session, &old).await;
+            settle().await;
+            peer.sequence = peer.sequence.wrapping_add(100);
+            talk_srtp(&mut peer, &mut send, &session, 3).await;
+            close_session(session.id, "test");
+        });
+    }
+
+    #[test]
+    fn a_packet_reordered_across_the_wrap_is_still_heard() {
+        crate::asyncrt::test_runtime().block_on(async {
+            let session = srtp_session().await;
+            let mut peer = Peer::open().await;
+            peer.sequence = 65_533;
+            let mut send = peer_context(PEER_KEY);
+            negotiate(&session, &srtp_offer(&peer, PEER_KEY)).await;
+            talk_srtp(&mut peer, &mut send, &session, 1).await;
+            let late = send.protect_rtp(&peer.packet(0, &[0x55; 160])).unwrap();
+            talk_srtp(&mut peer, &mut send, &session, 2).await;
+            peer.send(&session, &late).await;
+            wait_received(&session, 4).await;
+            talk_srtp(&mut peer, &mut send, &session, 2).await;
+            close_session(session.id, "test");
+        });
+    }
+
+    #[test]
+    fn a_replayed_srtcp_packet_is_dropped() {
+        crate::asyncrt::test_runtime().block_on(async {
+            let session = srtp_session().await;
+            let mut peer = Peer::open().await;
+            let mut send = peer_context(PEER_KEY);
+            negotiate(&session, &srtp_offer(&peer, PEER_KEY)).await;
+            talk_srtp(&mut peer, &mut send, &session, 1).await;
+            let report = build_rtcp_rr(PEER_SSRC, 0, 0, 0, 0, 0);
+            let (first, second) = (
+                send.protect_rtcp(&report).unwrap(),
+                send.protect_rtcp(&report).unwrap(),
+            );
+            for packet in [&second, &first, &first, &second] {
+                peer.send(&session, packet).await;
+            }
+            settle().await;
+            assert_eq!(drain_events(&session).len(), 2);
+            close_session(session.id, "test");
+        });
+    }
+
+    #[test]
+    fn a_new_stream_on_the_same_key_is_heard() {
+        crate::asyncrt::test_runtime().block_on(async {
+            let session = srtp_session().await;
+            let mut peer = Peer::open().await;
+            peer.sequence = 65_530;
+            let mut send = peer_context(PEER_KEY);
+            negotiate(&session, &srtp_offer(&peer, PEER_KEY)).await;
+            talk_srtp(&mut peer, &mut send, &session, 10).await;
+            // Each SSRC counts its own rollovers, starting from zero.
+            peer.ssrc = 0x3333_3333;
+            peer.sequence = 50_000;
+            talk_srtp(&mut peer, &mut peer_context(PEER_KEY), &session, 2).await;
+            close_session(session.id, "test");
+        });
+    }
+
+    #[test]
+    fn a_new_peer_key_replaces_the_old_one() {
+        crate::asyncrt::test_runtime().block_on(async {
+            let session = srtp_session().await;
+            let mut peer = Peer::open().await;
+            let mut old = peer_context(PEER_KEY);
+            negotiate(&session, &srtp_offer(&peer, PEER_KEY)).await;
+            talk_srtp(&mut peer, &mut old, &session, 2).await;
+            negotiate(&session, &srtp_offer(&peer, OTHER_KEY)).await;
+            let stale = old.protect_rtp(&peer.packet(0, &[0x55; 160])).unwrap();
+            peer.send(&session, &stale).await;
+            settle().await;
+            assert_eq!(received(&session), 2);
+            talk_srtp(&mut peer, &mut peer_context(OTHER_KEY), &session, 2).await;
+            close_session(session.id, "test");
+        });
+    }
+
+    #[test]
+    fn the_answer_names_the_crypto_it_chose() {
+        crate::asyncrt::test_runtime().block_on(async {
+            let session = srtp_session().await;
+            let chosen = crypto_line(PEER_KEY).replace("crypto:1", "crypto:7");
+            let offer = sdp(
+                "127.0.0.1",
+                4000,
+                &["a=crypto:3 AEAD_AES_256_GCM inline:AAAA", &chosen],
+            );
+            let answer = negotiate(&session, &offer).await;
+            assert_eq!(parse_sdp(&answer).unwrap().cryptos[0].tag, 7, "{answer}");
+            close_session(session.id, "test");
+        });
+    }
+
+    #[test]
+    fn setting_the_same_local_key_does_not_restart_its_keystream() {
+        crate::asyncrt::test_runtime().block_on(async {
+            let session = srtp_session().await;
+            let local_key = |key| SrtpOptionsInput {
+                local_key: Some(key_b64(key)),
+                ..Default::default()
+            };
+            update_srtp(&session, local_key(PEER_KEY)).await.unwrap();
+            session.state.lock().unwrap().tx_seq = 65_530;
+            let peer = Peer::open().await;
+            negotiate(&session, &srtp_offer(&peer, OTHER_KEY)).await;
+            let mut receive = peer_context(PEER_KEY);
+            hear_srtp(&peer, &mut receive, &session, 10).await;
+            update_srtp(&session, local_key(PEER_KEY)).await.unwrap();
+            hear_srtp(&peer, &mut receive, &session, 2).await;
+
+            // Going back to a key that already protected packets would repeat its keystream.
+            update_srtp(&session, local_key([9; 30])).await.unwrap();
+            let error = update_srtp(&session, local_key(PEER_KEY)).await.unwrap_err();
+            assert!(error.contains("already used"), "{error}");
+            hear_srtp(&peer, &mut peer_context([9; 30]), &session, 1).await;
+            close_session(session.id, "test");
+        });
+    }
+
+    #[test]
+    fn setting_the_same_remote_key_keeps_its_rollover_count() {
+        crate::asyncrt::test_runtime().block_on(async {
+            let session = srtp_session().await;
+            let mut peer = Peer::open().await;
+            peer.sequence = 65_530;
+            let mut send = peer_context(PEER_KEY);
+            negotiate(&session, &srtp_offer(&peer, PEER_KEY)).await;
+            talk_srtp(&mut peer, &mut send, &session, 10).await;
+            let same_key = SrtpOptionsInput {
+                remote_key: Some(key_b64(PEER_KEY)),
+                ..Default::default()
+            };
+            update_srtp(&session, same_key).await.unwrap();
+            talk_srtp(&mut peer, &mut send, &session, 2).await;
+            close_session(session.id, "test");
+        });
+    }
+
+    #[test]
+    fn an_offer_after_a_plain_spell_advertises_the_key_in_use() {
+        crate::asyncrt::test_runtime().block_on(async {
+            let session = srtp_session().await;
+            let peer = Peer::open().await;
+            let secure = srtp_offer(&peer, PEER_KEY);
+            let first = negotiate(&session, &secure).await;
+            hear_srtp(&peer, &mut receive_context(&first), &session, 1).await;
+            negotiate(&session, &sdp("127.0.0.1", peer.port(), &[])).await;
+            speak(&session).await;
+            assert_eq!(peer.hear().await.unwrap().len(), 172, "plain RTP");
+
+            let offer = session.create_offer(CreateOfferOptions::default());
+            assert_ne!(
+                parse_sdp(&offer).unwrap().cryptos,
+                parse_sdp(&first).unwrap().cryptos,
+                "a key that protected packets must not start over"
+            );
+            session
+                .apply_answer(&secure, NegotiateOptions::default())
+                .await
+                .unwrap();
+            hear_srtp(&peer, &mut receive_context(&offer), &session, 2).await;
+            close_session(session.id, "test");
         });
     }
 

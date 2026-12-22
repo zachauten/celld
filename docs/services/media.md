@@ -86,7 +86,7 @@ Options:
 - `ptimeMs`: packetization interval in ms (`10`, `20`, `30`, `40`, or `60`; default `20`).
 - `readFrameMs`: PCM read batching interval in ms (must be a multiple of `ptimeMs` between `ptimeMs` and `1000`; default `ptimeMs`). Accumulates decoded PCM in Rust before resampling and waking `session.readable` (and flushes trailing samples on silence gaps or `close()`). Only supported for PCM formats (`pcm_s16le`, `pcm_f32le`).
 - `direction`: `"sendrecv"` (default), `"sendonly"`, `"recvonly"`, or `"inactive"`.
-- `srtp`: `"disabled"` (default), `"optional"`, `"required"`, or `{ mode, suite, localKey, remoteKey }`. Supports `AES_CM_128_HMAC_SHA1_80` (RFC 3711 / RFC 4568 SDES).
+- `srtp`: `"disabled"` (default), `"optional"`, `"required"`, or `{ mode, suite, localKey, remoteKey }`. Supports `AES_CM_128_HMAC_SHA1_80` (RFC 3711 / RFC 4568 SDES). See [SRTP keys](#srtp-keys).
 - `symmetricRtp`: boolean (default `true`). Sends audio to the address the peer's RTP comes from. When `false`, audio always goes to the SDP address, and the peer may send from any port on that host. See [Who is heard](#who-is-heard).
 - `allowAnySource`: boolean (default `false`). Lets the first RTP packet from any address claim the call. See the warning in [Who is heard](#who-is-heard).
 - `rtcpMux`: boolean (default `true`). Multiplexes RTCP on the RTP port (RFC 5761); `false` binds an even/odd port pair when using `CELLD_MEDIA_PORT_RANGE`.
@@ -158,6 +158,12 @@ RTCP counts only when it comes from the locked source: from its RTP address, or 
 Dropped RTP and RTCP never postpone `idleTimeoutMs`, and neither does an RTCP BYE. RTP from the locked stream does, even when its payload type is dropped, because some phones send comfort noise without negotiating it.
 
 An offer with `c=0.0.0.0` puts the call on hold: the session keeps listening, sends nothing, and answers `recvonly` or `inactive`.
+
+### SRTP keys
+
+A re-INVITE that repeats the peer's key keeps its rollover counter, so long calls survive session refreshes, and the answer repeats the session's own key. The answer names the `a=crypto` tag it chose. Each packet is played once: replays, and packets more than 64 behind the newest, are dropped.
+
+A local key that has encrypted anything is never restarted, because that would repeat its keystream. Setting the current `localKey` again changes nothing, and `update()` rejects one that this session used earlier and then replaced. After a spell of plain RTP, the next offer or answer carries a new key.
 
 ### Fast-Path `bridge(sessionA, sessionB, options?)`
 
