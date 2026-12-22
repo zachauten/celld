@@ -1,6 +1,6 @@
 # SIP (Session Initiation Protocol)
 
-celld provides native support for SIP 2.0 (RFC 3261) over both TCP and UDP.
+celld provides native support for SIP 2.0 (RFC 3261) over UDP, TCP and TLS.
 Inbound requests are handled by a `sip(request, env, ctx)` handler in Workers
 and Durable Objects, while outbound requests and responses use the `celld:sip`
 module.
@@ -111,8 +111,8 @@ console.log("Remote PBX status:", response.status);
 
 - Returns a `Promise<SipResponse>` resolving when the final response is received.
 - Options:
-  - `destination`: optional `"host:port"` override for transport routing.
-  - `transport`: optional `"udp"` or `"tcp"`.
+  - `destination`: optional URI, `"host"` or `"host:port"` to send to instead of the first `Route` or the request URI.
+  - `transport`: optional `"udp"`, `"tcp"` or `"tls"`. Any other value is an error. See [Where a request goes](#where-a-request-goes).
   - `auth`: optional `{ username, password }` (or `{ user, password }`) for automatic RFC 2617 / RFC 3261 §22.2 Digest authentication. On `401 Unauthorized` (`WWW-Authenticate`) or `407 Proxy Authentication Required` (`Proxy-Authenticate`), `send()` automatically computes the Digest response (`MD5`, `SHA-256`, `-sess`, `qop=auth`), increments `CSeq`, and retries once.
   - `onProvisional`: called with each 101-199 `SipResponse`, such as `180 Ringing` or `183 Session Progress`. celld waits for the promise it returns before it delivers the next one. If it throws, `send()` cancels the call and rejects with that error.
   - `signal`: an `AbortSignal`. Aborting it cancels an `INVITE` (RFC 3261 `CANCEL`), and `send()` rejects with the abort reason at once. Another event can abort it, for example the one that handles the caller's own `CANCEL`.
@@ -120,7 +120,8 @@ console.log("Remote PBX status:", response.status);
 - Rejects with a `DOMException` named `TimeoutError` when no final response arrives in time.
 - When `send()` ends without a final response, or its event ends first, celld cancels the `INVITE`. If the peer had already answered, celld acknowledges the answer and hangs up, so no call is left open.
 - On UDP, automatically executes RFC 3261 client transaction timers (Timer A retransmissions and Timer B timeout).
-- On TCP, writes to the target connection or establishes an outbound TCP connection.
+- On TCP and TLS, writes to an open connection to the target or opens one.
+- Rejects at once when a name does not resolve, a connection fails, or a certificate is not valid, and no other server is left to try.
 
 To pass ringing through a call forwarder:
 
@@ -135,6 +136,16 @@ const response = await send(invite, {
   ringTimeoutMs: 120_000,
 });
 ```
+
+#### Where a request goes
+
+Without a port in the URI, celld asks DNS for `NAPTR` and `SRV` records (RFC 3263), and orders them by priority and weight. With a port, or without such records, it uses the `A` and `AAAA` records. Note that `SipUri.hostPort` always has a port, so pass the URI or the bare host name to use `SRV`.
+
+When a server refuses the connection, answers `503`, or stays silent for 8 seconds, celld tries the next one, up to 8 in total. It does not once the call has had a 101-199 response, because the phone may already ring.
+
+A request of more than 1300 bytes goes over TCP if nothing names a transport, and over UDP if the server does not accept TCP.
+
+`sips:` URIs always use TLS, on port 5061 by default, and never fall back to another transport. The server's certificate must be valid for the host name in the URI, whatever DNS says. celld trusts the public certificate authorities and those in `CELLD_SIP_TLS_CA`.
 
 #### `SipUri`
 
@@ -197,7 +208,7 @@ const restored = SipDialog.fromJSON(await ctx.storage.get("dialog"));
 
 Workers and Durable Objects can export a `sip` handler:
 
-- `request`: the inbound `SipRequest`.
+- `request`: the inbound `SipRequest`. `request.peer` says who sent it: `transport`, `remoteAddress`, `localAddress`, `address`, `port`, and `trusted`, which is `true` for the networks in `CELLD_SIP_TRUSTED`.
 - `env`: worker environment bindings.
 - `ctx`: execution context (provides `ctx.waitUntil(promise)`).
 - Return value:
@@ -236,13 +247,16 @@ const response = await stub.sip(request);
 ## Architecture
 
 ```
-Peer (UDP/TCP :5060)
+Peer (UDP/TCP :5060, TLS :5061)
          │
          ▼
 [celld node-level listener]
          │
          ▼
 [logic/sip: framing & datagram gate]
+         │
+         ▼
+[logic/sip_admission: networks and limits per source]
          │
          ▼
 [rsip parser]
@@ -255,7 +269,7 @@ Peer (UDP/TCP :5060)
 ### Ingress Binding
 
 SIP is a node-level host service (analogous to HTTP ingress) bound when the celld process starts:
-- Port defaults to `5060` on both TCP and UDP.
+- The default address is `127.0.0.1:5060`, on both TCP and UDP. Nothing outside the machine can reach it.
 - Override with `--sip-listen <IP:PORT>` or `CELLD_SIP_ADDR=<IP:PORT>`.
 - Disable with `--no-sip` or `CELLD_NO_SIP=1`.
 
@@ -273,13 +287,59 @@ For long-running or asynchronous operations (e.g., ringing, database lookups, or
 2. Keep a reference to `request`.
 3. Call `await request.respond(response)` or `await request.reply(status, reason, headers, body)` when ready.
 
+## On the open internet
+
+A public SIP port is scanned and attacked within hours. Before you open one:
+
+1. Authenticate every request that is not from a trusted network.
+2. List the networks of your carriers in `CELLD_SIP_TRUSTED`. A busy trunk sends more from one address than the limit per source allows.
+3. Prefer TLS for trunks and phones.
+4. Set `CELLD_SIP_ADVERTISE_ADDR` to the public address of the node.
+
+### Limits
+
+celld checks the source of each message before it parses it.
+
+- A network in `CELLD_SIP_DENY` is refused. If `CELLD_SIP_ALLOW` is set, so is every network that is in neither that list nor `CELLD_SIP_TRUSTED`.
+- One source may send `CELLD_SIP_SOURCE_RATE` messages per second, and twice that in a burst. IPv6 addresses count by their /64. Excess datagrams are dropped, and a connection is read more slowly. Failed logins cost extra.
+- The node as a whole holds at most `CELLD_SIP_MAX_TRANSACTIONS` transactions, `CELLD_SIP_MAX_DISPATCHES` running handlers and `CELLD_SIP_MAX_CONNECTIONS` connections. A large request counts as several transactions. The last quarter of each is kept for trusted networks. Sources that logged in within the last hour, and requests inside an answered call, also get the last quarter of the first two.
+
+A flood can invent a new source address for each UDP packet, so celld does not answer datagrams from unknown sources that it has no room for. Known sources, and peers on TCP or TLS, get a `503`.
+
+A UDP transaction stays open for 32 seconds after it ends, so 65,536 transactions allow about 1,000 calls per second of one `INVITE` and one `BYE` each. Under a flood they take a few hundred MB of memory. Lower `CELLD_SIP_MAX_TRANSACTIONS` on a small machine.
+
+`/state` on the internal listener has a `sip` object with the answered calls, open transactions, running handlers, connections, and dropped messages by reason.
+
+### What `trusted` means over UDP
+
+`CELLD_SIP_TRUSTED` goes by the source address. Over TCP and TLS nobody can fake that. Over UDP anyone can, unless the network in front of the node drops packets that arrive from outside with your carrier's addresses. If you cannot be sure that it does, use TLS for the trunk, or have the application require credentials from UDP peers as well.
+
+### TLS
+
+Set `CELLD_SIP_TLS_ADDR`, `CELLD_SIP_TLS_CERT` and `CELLD_SIP_TLS_KEY` together. celld reads the files again every 30 seconds and uses a new certificate for new connections. If the files are missing or do not match, it logs a warning and keeps the old one.
+
+Connections close when a message takes more than 10 seconds to arrive, and after 15 minutes without one. A source that logged in gets 4 hours, and a trusted one is never cut off.
+
 ## Configuration
 
 | CLI Flag | Environment Variable | Purpose |
 | --- | --- | --- |
-| `--sip-listen IP:PORT` | `CELLD_SIP_ADDR` | SIP listener address for TCP and UDP (default: `0.0.0.0:5060`) |
-| `--sip-advertise HOST[:PORT]` | `CELLD_SIP_ADVERTISE_ADDR` | Address given to peers in `Via` and `request.peer.localAddress`. Set it when peers reach celld through a different address than the bound one. Without it, a wildcard listener uses the local address that reaches each peer |
+| `--sip-listen IP:PORT` | `CELLD_SIP_ADDR` | SIP listener address for TCP and UDP (default: `127.0.0.1:5060`) |
+| `--sip-udp-listen IP:PORT` | `CELLD_SIP_UDP_ADDR` | UDP listeners, if they differ. Repeat the flag, or separate addresses with commas |
+| `--sip-tcp-listen IP:PORT` | `CELLD_SIP_TCP_ADDR` | TCP listener, if it differs |
+| | `CELLD_SIP_TLS_ADDR` | TLS listener, usually on port 5061 (default: none) |
+| | `CELLD_SIP_TLS_CERT`, `CELLD_SIP_TLS_KEY` | PEM files with the certificate chain and private key of the TLS listener |
+| | `CELLD_SIP_TLS_CA` | PEM file with certificates to trust for outbound TLS, besides the public ones |
+| `--sip-advertise HOST[:PORT]` | `CELLD_SIP_ADVERTISE_ADDR` | Address given to peers in `Via` and `request.peer.localAddress`. Set it when peers reach celld through a different address than the bound one. Without it, a wildcard listener uses the local address that reaches each peer. The port is that of UDP and TCP; TLS uses the port of its listener |
 | | `CELLD_SIP_MAX_RING_S` | Longest time an inbound call may ring, in seconds (default: `600`) |
+| | `CELLD_SIP_TRUSTED` | Networks, such as `192.0.2.0/24,2001:db8::/32`, that skip the limits per source and have `request.peer.trusted` set |
+| | `CELLD_SIP_ALLOW` | If set, only these networks and the trusted ones may send SIP |
+| | `CELLD_SIP_DENY` | Networks that may never send SIP |
+| | `CELLD_SIP_SOURCE_RATE` | Messages per second from one source (default: `100`) |
+| | `CELLD_SIP_MAX_TRANSACTIONS` | Open inbound transactions (default: `65536`) |
+| | `CELLD_SIP_MAX_DISPATCHES` | `sip()` handlers running at once (default: `4096`) |
+| | `CELLD_SIP_MAX_CONNECTIONS` | Inbound TCP and TLS connections (default: `4096`) |
+| | `CELLD_SIP_MAX_CONNECTIONS_PER_IP` | The same from one address (default: `64`) |
 | `--no-sip` | `CELLD_NO_SIP=1` | Disable SIP listener |
 
 ## Real-Time Media (RTP / SRTP)
