@@ -1673,6 +1673,12 @@ impl ClientTransactions {
             .is_some_and(|tx| matches!(tx.state, ClientTxState::Calling | ClientTxState::Trying))
     }
 
+    /// The server that took the INVITE which an ACK with this Call-ID and CSeq is for.
+    pub fn invite_target(&self, call_id: &str, cseq: u32) -> Option<&Hop> {
+        let tx_id = self.invite_by_dialog.get(&(call_id.to_string(), cseq))?;
+        self.table.get(self.by_id.get(tx_id)?).map(|tx| &tx.target)
+    }
+
     /// Remember the application's ACK for a 2xx, to resend if the 2xx repeats.
     /// It has a branch of its own, so it is matched by dialog.
     pub fn on_app_ack(

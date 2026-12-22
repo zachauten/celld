@@ -1133,11 +1133,8 @@
       }
       const contactUri = SipUri.parse(response.headers.get("Contact"))?.uri;
       const remoteTarget = contactUri || inviteRequest.uri;
-      const destination =
-        sendOptions?.destination ||
-        SipUri.parse(remoteTarget)?.hostPort ||
-        SipUri.parse(inviteRequest.uri)?.hostPort ||
-        "";
+      // The whole URI, because it can name the transport too.
+      const destination = sendOptions?.destination || remoteTarget;
       const inviteCSeq = extractCSeqNumber(
         response.headers.get("CSeq") || inviteRequest.headers.get("CSeq"),
       );
@@ -1150,10 +1147,12 @@
         remoteParty: response.headers.get("To") || inviteRequest.headers.get("To") || "",
         remoteTarget,
         destination,
-        // For the day that the flow is gone: what it was, so that a call that began
-        // over TLS does not go on without it.
+        // A call that began over TLS does not go on without it. What else a flow was
+        // is for the day that it is gone. Otherwise the Contact decides.
         transport: sendOptions?.transport ||
-          (sendOptions?.flow ? response.peer?.transport : undefined) || undefined,
+          (sendOptions?.flow || response.peer?.transport === "tls"
+            ? response.peer?.transport
+            : undefined),
         localCSeq: inviteCSeq,
         inviteCSeq,
         contactHost: "",
@@ -1266,7 +1265,7 @@
         destination: sendOptions?.destination ??
           ((routed ? this._strictRoute()?.uri : this.destination) || undefined),
         transport: sendOptions?.transport ??
-          ((routed ? undefined : this.transport) || undefined),
+          ((routed && this.transport !== "tls" ? undefined : this.transport) || undefined),
       };
       // The application and a proxy on the path both say where to send, and they win.
       const flow = routed || sendOptions?.destination || sendOptions?.transport

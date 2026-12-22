@@ -238,7 +238,7 @@ const restored = SipDialog.fromJSON(await ctx.storage.get("dialog"));
 - `SipDialog.fromClientTransaction(inviteRequest, response, sendOptions?)`
 - `SipDialog.generateTag(prefix?)`
 - `dialog.routeSet`: the proxies that asked to stay on the path (`Record-Route`). Requests go to the first one. A dialog saved without this field loads with an empty route set.
-- `dialog.flow`: the way back to the peer, taken from the `INVITE` that came in, or from the `flow` option in `sendOptions`. `ACK`, `BYE` and other requests use it, unless the call has a route set or you pass a `destination` or `transport`. When the flow has closed, a UDP peer is tried at the address in the dialog, and a TCP or TLS peer at its `Contact`, since the port it connected from was for that connection only. A call that began over TLS stays on TLS or fails. If the peer opens a new connection during a call, set `dialog.flow = request.flow` from its latest request.
+- `dialog.flow`: the way back to the peer, taken from the `INVITE` that came in, or from the `flow` option in `sendOptions`. `ACK`, `BYE` and other requests use it, unless the call has a route set or you pass a `destination` or `transport`. When the flow has closed, a UDP peer is tried at the address in the dialog, and a TCP or TLS peer at its `Contact`, since the port it connected from was for that connection only. A call that began over TLS stays on TLS or fails, with or without a flow. If the peer opens a new connection during a call, set `dialog.flow = request.flow` from its latest request.
 - `dialog.remoteCSeq`: the `CSeq` number of the peer's `INVITE`, or `null` when celld started the call.
 - `SipDialog.fromJSON(obj)` / `dialog.toJSON()`
 - `dialog.createRequest(method, init?)`

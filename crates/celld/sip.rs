@@ -506,8 +506,14 @@ enum Sent {
 /// Where to send a request that the runtime makes itself.
 enum OwnRoute {
     Hop(Hop),
-    /// A URI, or else the one in the request.
-    Uri(Option<String>),
+    /// A URI, or else the one in the request, and the transport if that is fixed.
+    Uri(Option<String>, Option<SipTransport>),
+}
+
+/// The transport to insist on for the rest of a call. One that began over TLS does
+/// not go on without it, whatever a Contact says.
+fn only_tls(began_on: Option<SipTransport>) -> Option<SipTransport> {
+    began_on.filter(|transport| *transport == SipTransport::Tls)
 }
 
 fn contacts(headers: &[(String, String)]) -> Vec<&str> {
@@ -1187,7 +1193,18 @@ impl SipActor {
         Ok(hop)
     }
 
-    fn start_request(&mut self, start: OutboundStart, hops: Vec<Hop>, now_ms: u64) {
+    fn start_request(&mut self, start: OutboundStart, mut hops: Vec<Hop>, now_ms: u64) {
+        // Nothing tells whether an ACK arrived, so it cannot move on to the next
+        // address of a name. The one that answered the INVITE is known to work.
+        if start.request.method.eq_ignore_ascii_case("ACK") {
+            let invite = extract_wire_call_id_and_cseq_num(&start.request.headers)
+                .and_then(|(call_id, cseq)| self.client_txs.invite_target(&call_id, cseq));
+            if let Some(invite) = invite {
+                let same = |hop: &Hop| (hop.addr, hop.transport) == (invite.addr, invite.transport);
+                // Stable, so the others keep their order.
+                hops.sort_by_key(|hop| !same(hop));
+            }
+        }
         let attempt = Attempt {
             tx_id: start.id,
             start,
@@ -1343,8 +1360,9 @@ impl SipActor {
         };
         match route {
             OwnRoute::Hop(hop) => self.start_request(start, vec![hop], now_ms),
-            OwnRoute::Uri(uri) => {
+            OwnRoute::Uri(uri, transport) => {
                 start.destination = uri;
+                start.forced_transport = transport;
                 self.send_request(start, now_ms);
             }
         }
@@ -1470,7 +1488,8 @@ impl SipActor {
                 if let Some((bye, next_hop)) = build_ack_timeout_bye(&request) {
                     // Without a route, reply to where the call came from: the Contact
                     // of a phone behind NAT is a private address.
-                    let back = SipTransport::from_name(&peer.transport)
+                    let back_transport = SipTransport::from_name(&peer.transport);
+                    let back = back_transport
                         .zip(peer.remote_address.parse::<SocketAddr>().ok())
                         .map(|(transport, addr)| Hop {
                             addr,
@@ -1480,7 +1499,7 @@ impl SipActor {
                         });
                     let route = match (next_hop, back) {
                         (None, Some(back)) => OwnRoute::Hop(back),
-                        (next_hop, _) => OwnRoute::Uri(next_hop),
+                        (next_hop, _) => OwnRoute::Uri(next_hop, only_tls(back_transport)),
                     };
                     self.send_own_request(bye, route, now_ms);
                 }
@@ -1534,7 +1553,7 @@ impl SipActor {
                 let explicit = self.explicitly_routed.contains(&tx_id);
                 let route = || match &hangup.next_hop {
                     None if explicit => OwnRoute::Hop(target.clone()),
-                    next_hop => OwnRoute::Uri(next_hop.clone()),
+                    next_hop => OwnRoute::Uri(next_hop.clone(), only_tls(Some(target.transport))),
                 };
                 let (to_ack, to_bye) = (route(), route());
                 self.send_own_request(hangup.ack, to_ack, now_ms);
