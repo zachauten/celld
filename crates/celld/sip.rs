@@ -7,13 +7,16 @@
 //! - `net` owns sockets, connections, and writes.
 //! - `tls` loads certificates, and `resolve` asks DNS where a request goes.
 //! - `outbound` carries responses to whoever sent a request.
+//! - `flow` names requests and phones for other nodes, and `peers` talks to those.
 //! - Transaction decisions and timers live in `celld_logic::sip`, and limits in
 //!   `celld_logic::sip_admission`.
 
 mod codec;
 mod config;
+mod flow;
 mod net;
 mod outbound;
+mod peers;
 mod resolve;
 mod tls;
 
@@ -27,13 +30,16 @@ use celld_logic::sip_admission::{
     transaction_slots, ActiveCalls, Admission, AdmissionStats, DropReason, SourceClass,
 };
 use celld_logic::sip_dns;
+use celld_logic::sip_flow::{registration_ttl_s, Drain, DrainStep, Flow, Keepalives, Registration};
 use codec::*;
+use flow::Identity;
 use net::*;
+use peers::PeerLinks;
 use rand::RngCore;
 use resolve::SipResolver;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{mpsc, oneshot};
@@ -46,7 +52,10 @@ pub(crate) use outbound::{
     cancel_outbound, finish_outbound, next_outbound_response, start_outbound, OutboundGuard,
     OutboundStart,
 };
+pub(crate) use peers::{encode as encode_message, respond_to_request};
 pub use config::{SipAdvertise, SipCertificate, SipConfig};
+pub use flow::SipFleet;
+pub use peers::{serve_peer_response, serve_peer_stream, PeerIo, SipPeers, MAX_PEER_MESSAGE_BYTES};
 
 /// Request shape transferred across isolate boundaries and network hops.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -66,6 +75,12 @@ pub struct SipRequestWire {
     /// The runtime made this request to report that a call ended. No peer sent it.
     #[serde(default)]
     pub synthetic: bool,
+    /// Names this request on every node of the fleet, for answering it later.
+    #[serde(default)]
+    pub handle: Option<String>,
+    /// A token for sending requests back the way this one came.
+    #[serde(default)]
+    pub flow: Option<String>,
 }
 
 /// Response shape transferred across isolate boundaries and network hops.
@@ -140,6 +155,11 @@ pub(crate) enum SipCommand {
         source: String,
         passed: bool,
     },
+    /// Take no more calls, and tell `done` when the present ones are over.
+    Drain {
+        max_wait_ms: u64,
+        done: oneshot::Sender<()>,
+    },
     Tick,
 }
 
@@ -148,6 +168,9 @@ struct SipService {
     cmd_tx: mpsc::UnboundedSender<SipCommand>,
     admission: Arc<Mutex<Admission>>,
     active_calls: Arc<AtomicUsize>,
+    identity: Arc<Identity>,
+    links: Option<Arc<PeerLinks>>,
+    draining: AtomicBool,
 }
 
 static SERVICE: RwLock<Option<SipService>> = RwLock::new(None);
@@ -196,10 +219,33 @@ pub fn stats() -> Option<SipStats> {
     })
 }
 
-/// Tell the limits whether `source` gave the right credentials for a request.
-pub(crate) fn report_auth_result(tx_id: u64, source: &str, passed: bool) {
+/// Whether this node turns new calls away because it is about to stop.
+pub fn is_draining() -> bool {
+    let service = SERVICE.read().unwrap();
+    service.as_ref().is_some_and(|service| service.draining.load(Ordering::Relaxed))
+}
+
+/// Turn new calls away from now on. Resolves when no call rings and none has audio
+/// on this node, which takes `max_wait_ms` and a few seconds at most: whatever is
+/// left then is told to end.
+pub async fn drain(max_wait_ms: u64) {
+    let (done, drained) = oneshot::channel();
+    if let Some(service) = SERVICE.read().unwrap().as_ref() {
+        service.draining.store(true, Ordering::Relaxed);
+        let _ = service.cmd_tx.send(SipCommand::Drain { max_wait_ms, done });
+    }
+    // Without a service the sender is gone, and this returns at once.
+    let _ = drained.await;
+}
+
+/// Tell the limits whether `source` gave the right credentials for a request. Only
+/// the node that received the request counts them.
+pub(crate) fn report_auth_result(tx_id: u64, handle: &str, source: &str, passed: bool) {
     #[cfg(test)]
     auth_tests::note_auth_result(tx_id, source, passed);
+    if !peers::is_ours(handle) {
+        return;
+    }
     if let Some(actor) = sip_cmd_sender() {
         let source = source.to_string();
         let _ = actor.send(SipCommand::AuthResult {
@@ -281,10 +327,14 @@ pub async fn start_sip_server_multi(
         },
         tls_connector: tls::connector(config.extra_ca.as_deref())?,
     };
+    let identity = Arc::new(Identity::new(config.fleet.as_ref()));
     *SERVICE.write().unwrap() = Some(SipService {
         cmd_tx: cmd_tx.clone(),
         admission,
         active_calls: active_calls.clone(),
+        identity: identity.clone(),
+        links: config.fleet.map(|fleet| Arc::new(PeerLinks::new(fleet.peers))),
+        draining: AtomicBool::new(false),
     });
 
     for (sock_idx, (_, udp)) in udp_pool.into_iter().enumerate() {
@@ -298,6 +348,8 @@ pub async fn start_sip_server_multi(
 
     let mut actor = SipActor {
         net,
+        identity,
+        keepalives: Keepalives::new(MAX_KEEPALIVES),
         runtime_provider,
         resolver: Arc::new(SipResolver::new(config.dns_server)),
         server_txs: ServerTransactions::new(max_transactions, 32_000)
@@ -312,6 +364,7 @@ pub async fn start_sip_server_multi(
         attempts: HashMap::new(),
         attempt_by_tx: HashMap::new(),
         explicitly_routed: HashSet::new(),
+        draining: None,
     };
     crate::asyncrt::spawn(async move {
         loop {
@@ -356,6 +409,7 @@ struct ServerCall {
     peer: SipPeerWire,
     /// Index of the UDP socket to answer from.
     sock_idx: usize,
+    flow: Flow,
     /// What the transaction takes from the node's capacity, and as whom.
     class: SourceClass,
     slots: usize,
@@ -377,6 +431,9 @@ const FAILOVER_MS: u64 = 8_000;
 
 /// More calls than one node can carry. It only bounds what a leak could cost.
 const MAX_ACTIVE_CALLS: usize = 65_536;
+
+/// Phones that this node sends packets to so that their NAT lets calls in.
+const MAX_KEEPALIVES: usize = 65_536;
 
 /// An outbound request and the servers it can go to. Each try is a client
 /// transaction of its own.
@@ -403,6 +460,10 @@ enum OwnRoute {
     Uri(Option<String>),
 }
 
+fn contacts(headers: &[(String, String)]) -> Vec<&str> {
+    header_values(headers, "contact").flat_map(sip::split_header_list).collect()
+}
+
 /// Index of the UDP socket to answer a message from.
 fn sock_idx(message: &InboundMessage) -> usize {
     match message.arrival {
@@ -414,6 +475,8 @@ fn sock_idx(message: &InboundMessage) -> usize {
 /// The single owner of every SIP transaction on this node.
 struct SipActor {
     net: SipNet,
+    identity: Arc<Identity>,
+    keepalives: Keepalives,
     runtime_provider: RuntimeProvider,
     resolver: Arc<SipResolver>,
     server_txs: ServerTransactions,
@@ -434,6 +497,14 @@ struct SipActor {
     /// INVITE transactions whose destination the application chose. Requests that
     /// the runtime sends inside the resulting call go the same way.
     explicitly_routed: HashSet<u64>,
+    /// Set once the node is about to stop.
+    draining: Option<Draining>,
+}
+
+struct Draining {
+    calls: Drain,
+    /// Taken when there is nothing left to wait for.
+    done: Option<oneshot::Sender<()>>,
 }
 
 impl SipActor {
@@ -492,6 +563,13 @@ impl SipActor {
                 source,
                 passed,
             } => self.on_auth_result(tx_id, &source, passed, now_ms),
+            SipCommand::Drain { max_wait_ms, done } => {
+                self.draining = Some(Draining {
+                    calls: Drain::new(max_wait_ms, now_ms),
+                    done: Some(done),
+                });
+                self.drain(now_ms);
+            }
             SipCommand::Tick => self.on_tick(now_ms),
         }
     }
@@ -547,6 +625,8 @@ impl SipActor {
                 transport, conn_id, ..
             } => (transport, Some(conn_id)),
         };
+        let flow = self.net.flow(&from.arrival);
+        req.flow = Some(self.identity.flow_token(transport, from.source, flow));
         let target = sip::response_target(
             transport,
             conn_id,
@@ -621,6 +701,7 @@ impl SipActor {
                     req.to_tag = Some(sip::format_tag(entropy));
                 }
                 req.tx_id = tx_id;
+                req.handle = Some(self.identity.handle(tx_id));
                 let slots = transaction_slots(from.bytes.len());
                 self.admission().open_transaction(from.class, slots);
                 self.calls.insert(
@@ -629,6 +710,7 @@ impl SipActor {
                         request: req,
                         peer: self.peer(&from),
                         sock_idx: sock_idx(&from),
+                        flow: self.net.flow(&from.arrival),
                         class: from.class,
                         slots,
                         accepted_dialog: None,
@@ -685,6 +767,15 @@ impl SipActor {
         if request.method == "CANCEL" {
             let unknown = build_wire_synthetic_response(request, 481, &[]);
             self.submit_response(tx_id, 481, unknown, now_ms);
+            return;
+        }
+        // Other nodes take these. OPTIONS is how a carrier finds out which ones do.
+        if self.draining.is_some()
+            && request.to_tag.is_some()
+            && matches!(request.method.as_str(), "INVITE" | "REGISTER" | "OPTIONS")
+        {
+            let refusal = build_wire_synthetic_response(request, 503, &[("Retry-After", "5")]);
+            self.submit_response(tx_id, 503, refusal, now_ms);
             return;
         }
         let unsupported =
@@ -885,6 +976,25 @@ impl SipActor {
                 }
             }
             ("BYE", 200..=299 | 481) => self.active_calls.remove(call_id, our_tag),
+            ("REGISTER", 200..=299) => {
+                if let (Flow::Datagram { local }, Ok(remote)) =
+                    (call.flow, call.peer.remote_address.parse())
+                {
+                    let asked = contacts(&call.request.headers);
+                    let granted = contacts(&response.headers);
+                    let registration = |contacts, headers| Registration {
+                        contacts,
+                        expires: header(headers, "expires"),
+                    };
+                    let ttl_s = registration_ttl_s(
+                        registration(&asked, &call.request.headers),
+                        registration(&granted, &response.headers),
+                    );
+                    if let Some(ttl_s) = ttl_s {
+                        self.keepalives.register((local, remote), ttl_s * 1_000, now_ms);
+                    }
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -910,6 +1020,15 @@ impl SipActor {
     /// Work out where a request goes, and start it once that is an address.
     fn send_request(&mut self, start: OutboundStart, now_ms: u64) {
         let id = start.id;
+        if let Some(flow) = &start.flow {
+            match self.flow_hop(flow, &start.request.uri) {
+                Ok(hop) => self.start_request(start, vec![hop], now_ms),
+                Err(err) => {
+                    outbound::deliver(id, Err(format!("{err:#}")));
+                }
+            }
+            return;
+        }
         let target = sip::request_target(
             start.destination.as_deref(),
             header(&start.request.headers, "route"),
@@ -936,6 +1055,18 @@ impl SipActor {
             let _ = cmd_tx.send(SipCommand::Resolved { id, hops });
         })
         .detach();
+    }
+
+    /// The path that a `flow` token stands for.
+    fn flow_hop(&self, token: &str, uri: &str) -> Result<Hop> {
+        let hop = self.identity.hop(&self.identity.open_flow_token(token)?, &self.net)?;
+        let secure = uri.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("sips:"));
+        anyhow::ensure!(
+            !secure || hop.transport == SipTransport::Tls,
+            "a sips: request must not leave over the phone's {} flow",
+            hop.transport.as_str()
+        );
+        Ok(hop)
     }
 
     fn start_request(&mut self, start: OutboundStart, hops: Vec<Hop>, now_ms: u64) {
@@ -1070,7 +1201,9 @@ impl SipActor {
             now_ms,
         );
         started.map_err(|err| anyhow!(err))?;
-        let explicit = start.destination.is_some() || start.forced_transport.is_some();
+        let explicit = start.destination.is_some()
+            || start.forced_transport.is_some()
+            || start.flow.is_some();
         if explicit && request_method == "INVITE" {
             self.explicitly_routed.insert(tx_id);
         }
@@ -1085,6 +1218,7 @@ impl SipActor {
             request,
             destination: None,
             forced_transport: None,
+            flow: None,
             ring_timeout_ms: None,
         };
         match route {
@@ -1097,11 +1231,67 @@ impl SipActor {
     }
 
     fn on_tick(&mut self, now_ms: u64) {
+        for flow in self.keepalives.on_tick(now_ms) {
+            self.net.send_keepalive(flow);
+        }
         for effect in self.server_txs.on_tick(now_ms) {
             self.on_server_effect(effect, now_ms);
         }
         for effect in self.client_txs.on_tick(now_ms) {
             self.on_client_effect(effect, now_ms);
+        }
+        self.drain(now_ms);
+    }
+
+    /// See whether a node that is about to stop still has calls.
+    fn drain(&mut self, now_ms: u64) {
+        let Some(draining) = self.draining.as_mut().filter(|draining| draining.done.is_some())
+        else {
+            return;
+        };
+        let ringing = self.server_txs.ringing().len() + self.client_txs.ringing();
+        match draining.calls.step(ringing, crate::media::session_count(), now_ms) {
+            DrainStep::Wait => {}
+            DrainStep::EndCalls => self.end_calls(now_ms),
+            DrainStep::Done => {
+                if let Some(done) = draining.done.take() {
+                    let _ = done.send(());
+                }
+            }
+        }
+    }
+
+    /// The node can wait no longer. Ringing stops here; an answered call belongs to
+    /// the application, which hears of it from its media session.
+    fn end_calls(&mut self, now_ms: u64) {
+        crate::media::announce_draining();
+        for tx_id in self.server_txs.ringing() {
+            let Some(call) = self.calls.get(&tx_id) else {
+                continue;
+            };
+            let (request, peer) = (call.request.clone(), call.peer.clone());
+            let refusal = build_wire_synthetic_response(&request, 503, &[("Retry-After", "5")]);
+            if self.submit_response(tx_id, 503, refusal, now_ms) {
+                self.note_early_end(tx_id);
+                let ending = build_synthetic_ending(&request, Ending::NodeStopping);
+                self.notify_worker(ending, peer, SourceClass::InCall);
+            }
+        }
+        let outbound: Vec<_> = self
+            .attempts
+            .iter_mut()
+            .filter(|(_, attempt)| attempt.start.request.method.eq_ignore_ascii_case("INVITE"))
+            .map(|(id, attempt)| {
+                attempt.hops.clear();
+                (*id, attempt.tx_id)
+            })
+            .collect();
+        for (id, tx_id) in outbound {
+            // An answered INVITE is a call of its own now, and stays.
+            if self.client_txs.is_ringing(tx_id) {
+                outbound::deliver(id, Err("the node is about to stop".to_string()));
+                self.cancel(tx_id, now_ms);
+            }
         }
     }
 
@@ -1135,7 +1325,8 @@ impl SipActor {
                 let Some(call) = self.calls.get(&tx_id) else {
                     return;
                 };
-                let (request, peer) = (call.request.clone(), call.peer.clone());
+                let (request, peer, flow) =
+                    (call.request.clone(), call.peer.clone(), call.flow);
                 if let Some((_, _, our_tag)) = &call.accepted_dialog {
                     let call_id = header(&request.headers, "call-id").unwrap_or_default();
                     self.active_calls.remove(call_id, our_tag);
@@ -1149,7 +1340,7 @@ impl SipActor {
                             addr,
                             transport,
                             domain: addr.ip().to_string(),
-                            flow: None,
+                            flow: Some(flow),
                         });
                     let route = match (next_hop, back) {
                         (None, Some(back)) => OwnRoute::Hop(back),
@@ -1239,6 +1430,8 @@ impl SipActor {
 mod auth_tests;
 #[cfg(test)]
 mod call_tests;
+#[cfg(test)]
+mod fleet_tests;
 #[cfg(test)]
 mod network_tests;
 #[cfg(test)]

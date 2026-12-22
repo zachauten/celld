@@ -515,6 +515,17 @@ pub(crate) async fn live_node_lease(
     Ok(Some(node))
 }
 
+/// Where `peer` is, and until when that is known to hold. `None` when it has
+/// stopped.
+pub async fn live_node_address(
+    bucket: &Bucket,
+    peer: &str,
+) -> anyhow::Result<Option<(String, u64)>> {
+    crate::machine::validate_node_name(peer)?;
+    let lease = live_node_lease(bucket, peer).await?;
+    Ok(lease.map(|lease| (lease.addr, lease.expires_ms)))
+}
+
 pub(crate) async fn node_lease_ids(bucket: &Bucket) -> anyhow::Result<Vec<String>> {
     let mut nodes = Vec::new();
     for object in bucket

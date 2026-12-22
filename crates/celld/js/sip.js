@@ -184,6 +184,11 @@
       this._toTag = init.toTag || undefined;
       // Set by the runtime alone, when it reports the end of a call itself.
       this.synthetic = init.synthetic === true;
+      // Names the transaction in the whole fleet. `txId` means something only on
+      // the node that received the request.
+      this._handle = init.handle || undefined;
+      // The way back to whoever sent this, for the `flow` option of send().
+      this.flow = init.flow || undefined;
     }
 
     get body() {
@@ -262,7 +267,7 @@
         reason: response.reason,
         headers: [...response.headers],
       };
-      await __sip_respond(this.txId, JSON.stringify(raw), response._bodyBytes);
+      await __sip_respond(this._handle ?? "", JSON.stringify(raw), response._bodyBytes);
     }
 
     async reply(status, maybeReasonOrInit = {}, maybeHeaders, maybeBody) {
@@ -856,7 +861,7 @@
         if (expiresAt <= Date.now()) return await challenge(request, true);
 
         const report = (passed) =>
-          __sip_auth_result(request.txId, request.peer?.remoteAddress ?? "", passed);
+          __sip_auth_result(request.txId, request._handle ?? "", request.peer?.remoteAddress ?? "", passed);
         if (!await passwordIsRight(request, given)) {
           report(false);
           return await challenge(request);
@@ -927,6 +932,9 @@
     });
   }
 
+  /** The `code` of the error when a phone cannot be reached over its `flow`. */
+  const FLOW_CLOSED = "SIP_FLOW_CLOSED";
+
   async function _sendOnce(request, options, ringTimeoutMs) {
     const { signal, onProvisional } = options;
     signal?.throwIfAborted();
@@ -951,6 +959,7 @@
         options.destination || null,
         options.transport || null,
         ringTimeoutMs ?? null,
+        options.flow ?? null,
       );
       while (true) {
         const response = parseFramedResponse(await __sip_send_next(id));
@@ -966,6 +975,7 @@
       if (/ timed out$/.test(error?.message)) {
         throw new DOMException(error.message, "TimeoutError");
       }
+      if (error?.message?.includes("the SIP flow is closed")) error.code = FLOW_CLOSED;
       throw error;
     } finally {
       signal?.removeEventListener("abort", cancel);
@@ -983,6 +993,14 @@
     const ringTimeoutMs = options.ringTimeoutMs;
     if (ringTimeoutMs !== undefined && !(ringTimeoutMs > 0 && Number.isFinite(ringTimeoutMs))) {
       throw new TypeError("ringTimeoutMs must be a positive number");
+    }
+    if (options.flow !== undefined) {
+      if (typeof options.flow !== "string" || !options.flow) {
+        throw new TypeError("flow must be the `flow` of a SipRequest");
+      }
+      if (options.destination || options.transport) {
+        throw new TypeError("flow cannot be combined with destination or transport");
+      }
     }
     const started = Date.now();
     const res = await _sendOnce(request, options, ringTimeoutMs);
@@ -1042,6 +1060,9 @@
       // Dialogs saved before this field existed have no route set.
       this.routeSet = Array.isArray(state.routeSet) ? state.routeSet.map(String) : [];
       this.remoteCSeq = Number.isInteger(state.remoteCSeq) ? state.remoteCSeq : null;
+      // The connection or NAT mapping of a phone. Its Contact often names an
+      // address that only the phone can reach.
+      this.flow = state.flow ? String(state.flow) : undefined;
     }
 
     static generateTag(prefix = "celld") {
@@ -1076,6 +1097,7 @@
         contactHost: request.peer?.localAddress || "",
         routeSet: request.headers.getAll("Record-Route"),
         remoteCSeq: extractCSeqNumber(request.headers.get("CSeq")),
+        flow: request.flow,
       });
     }
 
@@ -1111,6 +1133,7 @@
         contactHost: "",
         // The caller sees the recorded route in reverse (RFC 3261 Section 12.1.2).
         routeSet: response.headers.getAll("Record-Route").reverse(),
+        flow: sendOptions?.flow,
       });
     }
 
@@ -1134,6 +1157,7 @@
         contactHost: this.contactHost,
         routeSet: [...this.routeSet],
         remoteCSeq: this.remoteCSeq,
+        flow: this.flow,
       };
     }
 
@@ -1193,14 +1217,28 @@
       // With a route set the first route decides both. The runtime reads it from
       // the Route header, except that a strict router is not listed there.
       const routed = this.routeSet.length > 0;
-      const opts = {
+      const direct = {
         ...(sendOptions || {}),
         destination: sendOptions?.destination ??
           ((routed ? this._strictRoute()?.uri : this.destination) || undefined),
         transport: sendOptions?.transport ??
           ((routed ? undefined : this.transport) || undefined),
       };
-      const res = await send(req, opts);
+      // The application and a proxy on the path both say where to send, and they win.
+      const flow = routed || sendOptions?.destination || sendOptions?.transport
+        ? undefined
+        : sendOptions?.flow ?? this.flow;
+      let res;
+      try {
+        res = await send(req, flow
+          ? { ...(sendOptions || {}), destination: undefined, transport: undefined, flow }
+          : { ...direct, flow: undefined });
+      } catch (error) {
+        // The request did not go out. A peer with an address of its own, such as a
+        // carrier that opens a connection for each call, is still there.
+        if (error?.code !== FLOW_CLOSED) throw error;
+        res = await send(req, { ...direct, flow: undefined });
+      }
       const resCSeq = res.headers.get("CSeq");
       if (resCSeq) {
         const used = extractCSeqNumber(resCSeq);

@@ -1296,6 +1296,12 @@ struct ClientTx {
 }
 
 impl ClientTx {
+    fn is_ringing(&self) -> bool {
+        matches!(self.state, ClientTxState::Calling | ClientTxState::Proceeding)
+            && self.kind == ClientTxKind::Invite
+            && self.cancel != Cancel::Wanted
+    }
+
     fn schedule(&mut self, wakeups: &mut Wakeups) {
         let at_ms = earliest([
             self.next_retransmit_ms,
@@ -1618,14 +1624,12 @@ impl ClientTransactions {
     /// How many INVITEs still wait for a final response that somebody wants, or
     /// that a CANCEL asked for.
     pub fn ringing(&self) -> usize {
-        self.table
-            .values()
-            .filter(|tx| {
-                matches!(tx.state, ClientTxState::Calling | ClientTxState::Proceeding)
-                    && tx.kind == ClientTxKind::Invite
-                    && tx.cancel != Cancel::Wanted
-            })
-            .count()
+        self.table.values().filter(|tx| tx.is_ringing()).count()
+    }
+
+    pub fn is_ringing(&self, tx_id: u64) -> bool {
+        let tx = self.by_id.get(&tx_id).and_then(|key| self.table.get(key));
+        tx.is_some_and(ClientTx::is_ringing)
     }
 
     /// Whether the server has sent nothing at all yet.

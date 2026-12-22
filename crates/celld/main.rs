@@ -2181,11 +2181,18 @@ pub(crate) async fn dispatch_forwarded_fetch(
     ForwardedFetchOutcome::Reply(peer_response(result))
 }
 
-async fn internal_abort(request: Request<Incoming>, app: AppHandle, path: String) -> HttpReply {
+/// Read the body of a POST from another node, and check that a node of the fleet
+/// signed it for this one. The error is the answer to give.
+async fn verified_peer_body(
+    request: Request<Incoming>,
+    app: &AppHandle,
+    max_bytes: usize,
+    what: &str,
+) -> Result<(hyper::http::request::Parts, Bytes), Box<HttpReply>> {
     let (parts, body) = request.into_parts();
-    let body = match collect_limited_body(body, MAX_PEER_CONTROL_BODY_BYTES).await {
+    let body = match collect_limited_body(body, max_bytes).await {
         Ok(body) => body,
-        Err(error) => return peer_response(body_read_error("abort", error)),
+        Err(error) => return Err(Box::new(peer_response(body_read_error(what, error)))),
     };
     let path_and_query = parts
         .uri
@@ -2205,13 +2212,22 @@ async fn internal_abort(request: Request<Incoming>, app: AppHandle, path: String
                 hyper::header::HeaderValue::from_static(STALE_ROUTE_VALUE),
             );
         }
-        return peer_response(denied);
+        return Err(Box::new(peer_response(denied)));
     }
     if parts.method != hyper::Method::POST {
-        return peer_response(response(
+        return Err(Box::new(peer_response(response(
             StatusCode::METHOD_NOT_ALLOWED,
             "method not allowed",
-        ));
+        ))));
+    }
+    Ok((parts, body))
+}
+
+async fn internal_abort(request: Request<Incoming>, app: AppHandle, path: String) -> HttpReply {
+    let verified =
+        verified_peer_body(request, &app, MAX_PEER_CONTROL_BODY_BYTES, "abort").await;
+    if let Err(denied) = verified {
+        return *denied;
     }
     let Some((encoded_scope, encoded_request)) = path
         .strip_prefix("/peer/abort/")
@@ -2322,6 +2338,10 @@ pub(crate) async fn dispatch_forwarded_rpc(
 
 #[path = "main/peer_tunnel.rs"]
 mod peer_tunnel;
+#[path = "main/sip_peers.rs"]
+mod sip_peers;
+#[path = "main/sip_stop.rs"]
+mod sip_stop;
 #[path = "main/websocket.rs"]
 mod websocket;
 use websocket::{handle_websocket, outbound_websocket_task, reply_without_upgrade};
@@ -2850,7 +2870,9 @@ async fn handle_public(
     }
     let mut result = match path.as_str() {
         "/.well-known/celld/health"
-            if !app.is_draining() && app.fleet_ready() && app.healthy().await =>
+            if !app.is_draining()
+                && !celld::sip::is_draining()
+                && app.fleet_ready() && app.healthy().await =>
         {
             response(StatusCode::OK, "{\"ok\":true}")
         }
@@ -2910,6 +2932,9 @@ async fn handle_internal(
         }
         _ if path.starts_with("/peer/abort/") && app.runtime.is_some() => {
             internal_abort(request, app, path).await
+        }
+        "/peer/sip/respond" if app.runtime.is_some() => {
+            sip_peers::internal_respond(request, app).await
         }
         "/peer/tunnel" if app.runtime.is_some() => {
             if peer_tunnel::is_tunnel_request(&request) {
@@ -4845,6 +4870,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             sip.describe(),
         ))?;
     }
+    let mut sip_stop = sip_stop::SipStop::default();
     if let Some(sip) = sip_listener {
         let sip_app = app.clone();
         let runtime_provider: Arc<dyn Fn() -> Option<celld::runtime::StatelessRuntime> + Send + Sync> =
@@ -4856,8 +4882,26 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         };
         let config = celld::sip::SipConfig {
             advertise: settings.sip_advertise.clone(),
+            fleet: fleet_bucket.clone().map(|bucket| celld::sip::SipFleet {
+                node: app.peer_auth.source().to_string(),
+                key: peer_key,
+                peers: Arc::new(sip_peers::FleetSipPeers::new(
+                    app.peer_http.clone(),
+                    app.peer_auth.clone(),
+                    bucket,
+                )),
+            }),
             ..celld::sip::SipConfig::from_env()?
         };
+        if config.drain_max_ms.is_none() && settings.sip_listen_configured {
+            tracing::warn!(
+                event = "sip_drain_unset",
+                "a restart of this node cuts its SIP calls off; set CELLD_SIP_DRAIN_MAX_S to the \
+                 seconds to wait for them and raise the stop timeout of the platform by as much, \
+                 or set it to 0"
+            );
+        }
+        sip_stop.max_wait_ms = config.drain_max_ms.unwrap_or(0);
         celld::sip::start_sip_server_multi(listeners, config, runtime_provider).await?;
     }
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel();
@@ -5016,9 +5060,23 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     }
                 }));
             }
-            mode = shutdown_rx.recv() => break mode.unwrap_or(ShutdownMode::Handoff),
-            _ = sigterm.recv() => break ShutdownMode::Handoff,
-            _ = sigint.recv() => break ShutdownMode::Handoff,
+            mode = shutdown_rx.recv() => {
+                let mode = mode.unwrap_or(ShutdownMode::Handoff);
+                if !sip_stop.waits_first(mode) {
+                    break mode;
+                }
+            }
+            _ = sigterm.recv() => {
+                if !sip_stop.waits_first(ShutdownMode::Handoff) {
+                    break ShutdownMode::Handoff;
+                }
+            }
+            _ = sigint.recv() => {
+                if !sip_stop.waits_first(ShutdownMode::Handoff) {
+                    break ShutdownMode::Handoff;
+                }
+            }
+            () = sip_stop.calls_over() => break ShutdownMode::Handoff,
             code = fence_rx.recv() => {
                 exit_flushed(code.unwrap_or(3));
             }

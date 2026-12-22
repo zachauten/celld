@@ -659,6 +659,7 @@ pub(super) fn build_answer_hangup(invite: &[u8], response: &[u8]) -> Option<Hang
 const CALL_NOT_WANTED: &str = "SIP ;cause=487 ;text=\"Call no longer wanted\"";
 const RING_TIMEOUT: &str = "SIP ;cause=408 ;text=\"Ring timeout\"";
 const ACK_TIMEOUT: &str = "SIP ;cause=408 ;text=\"ACK timeout\"";
+const NODE_STOPPING: &str = "SIP ;cause=503 ;text=\"Node stopping\"";
 const ANSWERED_TOO_LATE: &str = "SIP ;cause=487 ;text=\"Answered after the caller gave up\"";
 
 /// Why the runtime reports the end of a call to the Worker.
@@ -668,6 +669,8 @@ pub(super) enum Ending {
     AckTimeout,
     /// The Worker returned a 2xx that could not be sent any more.
     AnsweredTooLate,
+    /// The node stops while the phone still rings.
+    NodeStopping,
 }
 
 /// Our CSeq space in a call we answered is separate from the peer's, and the
@@ -699,9 +702,10 @@ pub(super) fn build_ack_timeout_bye(
 pub(super) fn build_synthetic_ending(invite: &SipRequestWire, ending: Ending) -> SipRequestWire {
     let from_invite = |full| header(&invite.headers, full).unwrap_or_default().to_string();
     let cseq = extract_wire_call_id_and_cseq_num(&invite.headers).map_or(1, |(_, cseq)| cseq);
-    let answered = ending != Ending::RingTimeout;
+    let answered = matches!(ending, Ending::AckTimeout | Ending::AnsweredTooLate);
     let (method, cseq, reason) = match ending {
         Ending::RingTimeout => ("CANCEL", cseq, RING_TIMEOUT),
+        Ending::NodeStopping => ("CANCEL", cseq, NODE_STOPPING),
         Ending::AckTimeout => ("BYE", cseq.saturating_add(1), ACK_TIMEOUT),
         Ending::AnsweredTooLate => ("BYE", cseq.saturating_add(1), ANSWERED_TOO_LATE),
     };

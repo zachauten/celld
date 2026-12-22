@@ -2,10 +2,12 @@
 
 //! SIP sockets: UDP receive loops, TCP and TLS connections, and outbound writes.
 
-use super::{SipAdvertise, SipCommand};
+use super::flow::flow_closed;
+use super::{PeerIo, SipAdvertise, SipCommand};
 use anyhow::{Context, Result};
 use bytes::BytesMut;
 use celld_logic::sip::{self, FrameDecision, Hop, ResponseTarget, SipTransport};
+use celld_logic::sip_flow::Flow;
 use celld_logic::sip_admission::{Admission, DropReason, MessageDecision, SourceClass};
 use std::collections::HashMap;
 use std::io;
@@ -36,9 +38,6 @@ const RETRY_MAX: Duration = Duration::from_secs(1);
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
 type UdpSocketPool = Arc<Mutex<Vec<(SocketAddr, Arc<UdpSocket>)>>>;
-
-trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
-impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 
 /// One message from the network that passed the limits of its source.
 pub(super) struct InboundMessage {
@@ -304,7 +303,7 @@ impl SipNet {
                 return;
             };
             let _ = stream.set_nodelay(true);
-            let (stream, transport): (Box<dyn Stream>, _) = match acceptor {
+            let (stream, transport): (Box<dyn PeerIo>, _) = match acceptor {
                 None => (Box::new(stream), SipTransport::Tcp),
                 Some(acceptor) => {
                     let handshake = acceptor.accept(stream);
@@ -334,7 +333,7 @@ impl SipNet {
         &self,
         conn_id: u64,
         key: &ConnKey,
-        stream: Box<dyn Stream>,
+        stream: Box<dyn PeerIo>,
         local_ip: IpAddr,
         mut queue: mpsc::Receiver<Outgoing>,
     ) {
@@ -371,11 +370,15 @@ impl SipNet {
                 Ok(Ok(len)) if len > 0 => {}
                 _ => return,
             }
+            let mut pinged = false;
             loop {
                 match sip::frame(&buffer, MAX_MESSAGE_BYTES) {
                     FrameDecision::NeedMore => break,
                     FrameDecision::KeepAlive { len } => {
                         let _ = buffer.split_to(len);
+                        // RFC 5626 §4.4.1: a double CRLF asks for a single one, by
+                        // which a phone knows that its connection still works.
+                        pinged |= len == 4;
                     }
                     FrameDecision::Message { len } => {
                         let Some(class) = self.admit(source.ip()).await else {
@@ -403,6 +406,13 @@ impl SipNet {
                     }
                 }
                 message_began_ms = None;
+            }
+            if pinged {
+                let pong = Outgoing {
+                    bytes: b"\r\n".to_vec(),
+                    tx_id: None,
+                };
+                let _ = self.connections.lock().unwrap().write(conn_id, pong);
             }
             if buffer.is_empty() {
                 message_began_ms = None;
@@ -482,6 +492,46 @@ impl SipNet {
         pool.get(idx).cloned().unwrap_or_else(|| pool[0].clone())
     }
 
+    /// The socket bound to `bound`. After a restart the machine may have another
+    /// address, but a NAT only goes by the one that packets leave from.
+    pub(super) fn udp_socket_at(&self, bound: SocketAddr) -> Option<(SocketAddr, Arc<UdpSocket>)> {
+        let pool = self.udp_pool.lock().unwrap();
+        let same_port = |addr: &SocketAddr| {
+            addr.port() == bound.port() && addr.is_ipv6() == bound.is_ipv6()
+        };
+        pool.iter()
+            .find(|(addr, _)| *addr == bound)
+            .or_else(|| pool.iter().find(|(addr, _)| same_port(addr)))
+            .cloned()
+    }
+
+    /// The path that a message took, for sending something back along it.
+    pub(super) fn flow(&self, arrival: &Arrival) -> Flow {
+        match *arrival {
+            Arrival::Udp { sock_idx } => Flow::Datagram {
+                local: self.udp_socket(sock_idx).0,
+            },
+            Arrival::Connection { conn_id, .. } => Flow::Connection(conn_id),
+        }
+    }
+
+    /// The socket for a request to `hop` over UDP.
+    fn udp_for(&self, hop: &Hop) -> Result<(SocketAddr, Arc<UdpSocket>)> {
+        match hop.flow {
+            Some(Flow::Datagram { local }) => self
+                .udp_socket_at(local)
+                .ok_or_else(|| flow_closed("the node no longer has that socket")),
+            _ => self.outbound_udp(hop.addr.is_ipv6()),
+        }
+    }
+
+    /// Keep the mapping of a phone's NAT alive.
+    pub(super) fn send_keepalive(&self, (local, remote): (SocketAddr, SocketAddr)) {
+        if let Some((_, udp)) = self.udp_socket_at(local) {
+            let _ = send_datagram(udp, b"\r\n".to_vec(), remote);
+        }
+    }
+
     /// The port that peers connect to for `transport`, even if we connected to them.
     fn listen_port(&self, transport: SipTransport) -> u16 {
         match (transport, self.tls_listen) {
@@ -511,7 +561,7 @@ impl SipNet {
     /// The `host:port` that a server at `hop` can reach us at, for a Via header.
     pub(super) fn sent_by(&self, hop: &Hop) -> Result<String> {
         let bound = match hop.transport {
-            SipTransport::Udp => self.outbound_udp(hop.addr.is_ipv6())?.0,
+            SipTransport::Udp => self.udp_for(hop)?.0,
             SipTransport::Tcp => self.tcp_listen,
             SipTransport::Tls => SocketAddr::new(
                 self.tls_listen.unwrap_or(self.tcp_listen).ip(),
@@ -564,7 +614,7 @@ impl SipNet {
     pub(super) fn send_request(&self, hop: &Hop, bytes: Vec<u8>, tx_id: Option<u64>) {
         if hop.transport == SipTransport::Udp {
             let sent = self
-                .outbound_udp(hop.addr.is_ipv6())
+                .udp_for(hop)
                 .and_then(|(_, udp)| Ok(send_datagram(udp, bytes, hop.addr)?));
             if let Err(err) = sent {
                 report_failure(&self.cmd_tx, tx_id, &format!("{err:#}"));
@@ -573,6 +623,14 @@ impl SipNet {
         }
         let mut outgoing = Outgoing { bytes, tx_id };
         let mut connections = self.connections.lock().unwrap();
+        if let Some(Flow::Connection(conn_id)) = hop.flow {
+            // A new connection would end at the phone's NAT.
+            if connections.write(conn_id, outgoing).is_err() {
+                let error = flow_closed("the phone disconnected").to_string();
+                report_failure(&self.cmd_tx, tx_id, &error);
+            }
+            return;
+        }
         if let Some(conn_id) = connections.find(hop) {
             match connections.write(conn_id, outgoing) {
                 Ok(()) => return,
@@ -617,7 +675,7 @@ impl SipNet {
         .detach();
     }
 
-    async fn connect(&self, key: &ConnKey, domain: String) -> Result<(Box<dyn Stream>, IpAddr)> {
+    async fn connect(&self, key: &ConnKey, domain: String) -> Result<(Box<dyn PeerIo>, IpAddr)> {
         let addr = key.addr;
         let stream = crate::asyncrt::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
             .await

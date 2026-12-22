@@ -3,13 +3,13 @@
 //! Outbound requests as their callers see them: a bounded queue of responses, and
 //! a guard that gives the request up when the caller goes away.
 
-use super::{sip_cmd_sender, SipCommand, SipRequestWire, SipResponseWire};
-use anyhow::{anyhow, Result};
+use super::{sip_cmd_sender, SipCommand, SipRequestWire, SipResponseWire, SERVICE};
+use anyhow::{anyhow, Context, Result};
 use celld_logic::sip::SipTransport;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 
 /// Unread provisional responses kept per request. The oldest goes first, since
 /// the latest one describes the call.
@@ -24,10 +24,22 @@ pub(super) fn next_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// What became of a request on the side of its caller.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Fate {
+    #[default]
+    Open,
+    /// The caller has the final response.
+    Finished,
+    Cancelled,
+}
+
 #[derive(Default)]
 struct Outbound {
     events: Mutex<Events>,
     notify: Notify,
+    /// For the relay to another node, which cannot see the calls below.
+    fate: watch::Sender<Fate>,
 }
 
 #[derive(Default)]
@@ -38,6 +50,17 @@ struct Events {
 }
 
 impl Outbound {
+    /// The first decision stands.
+    fn decide(&self, decided: Fate) {
+        self.fate.send_if_modified(|fate| {
+            let open = *fate == Fate::Open;
+            if open {
+                *fate = decided;
+            }
+            open
+        });
+    }
+
     fn push(&self, event: Result<SipResponseWire, String>) {
         {
             let mut events = self.events.lock().unwrap();
@@ -60,6 +83,8 @@ pub(crate) struct OutboundStart {
     pub(crate) request: SipRequestWire,
     pub(crate) destination: Option<String>,
     pub(crate) forced_transport: Option<SipTransport>,
+    /// A token from `request.flow`. The request takes that path and no other.
+    pub(crate) flow: Option<String>,
     pub(crate) ring_timeout_ms: Option<u64>,
 }
 
@@ -81,7 +106,8 @@ impl OutboundGuard {
 impl Drop for OutboundGuard {
     fn drop(&mut self) {
         let mut requests = REQUESTS.lock().unwrap();
-        if requests.remove(&self.0).is_some() {
+        if let Some(request) = requests.remove(&self.0) {
+            request.decide(Fate::Cancelled);
             send_cancel(self.0);
         }
     }
@@ -93,8 +119,34 @@ fn send_cancel(id: u64) {
     }
 }
 
-/// Hand a request to the SIP actor, unless it was cancelled first.
+/// Send a request from this node, or from the one that has its flow, unless it was
+/// cancelled first.
 pub(crate) fn start_outbound(start: OutboundStart) -> Result<()> {
+    let other_node = match &start.flow {
+        None => None,
+        Some(flow) => {
+            let service = SERVICE.read().unwrap();
+            let service = service.as_ref().context("SIP service not running")?;
+            let node = service.identity.open_flow_token(flow)?.node;
+            if node == service.identity.node {
+                None
+            } else {
+                let links = service.links.clone();
+                Some((node, links.context("this node is in no fleet")?))
+            }
+        }
+    };
+    let Some((node, links)) = other_node else {
+        return start_here(start);
+    };
+    // The relay learns of a cancel that came first from the fate itself.
+    let fate = REQUESTS.lock().unwrap().get(&start.id).map(|request| request.fate.subscribe());
+    links.spawn_relay(node, start, fate.context("SIP request was cancelled")?);
+    Ok(())
+}
+
+/// Hand a request to the SIP actor of this node.
+pub(super) fn start_here(start: OutboundStart) -> Result<()> {
     let actor = sip_cmd_sender().ok_or_else(|| anyhow!("SIP service not running"))?;
     // Cancelling takes the same lock, so a CANCEL cannot reach the actor first.
     let requests = REQUESTS.lock().unwrap();
@@ -126,7 +178,9 @@ pub(crate) async fn next_outbound_response(id: u64) -> Result<SipResponseWire> {
 
 /// The caller has seen the final response, so it owns the call from here.
 pub(crate) fn finish_outbound(id: u64) {
-    REQUESTS.lock().unwrap().remove(&id);
+    if let Some(request) = REQUESTS.lock().unwrap().remove(&id) {
+        request.decide(Fate::Finished);
+    }
 }
 
 /// Give a request up. Its reader gets an error at once; the CANCEL follows the
@@ -140,6 +194,7 @@ pub(crate) fn cancel_outbound(id: u64) {
             ended: true,
         };
         request.notify.notify_one();
+        request.decide(Fate::Cancelled);
         send_cancel(id);
     }
 }

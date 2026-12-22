@@ -254,6 +254,8 @@ pub enum MediaEvent {
     Rtcpbye {
         ssrc: u32,
     },
+    /// The node is about to stop. The application has a few seconds to hang up.
+    Draining,
     Error {
         message: String,
     },
@@ -2619,6 +2621,18 @@ pub async fn create_session_with_id(
 
 pub fn get_session(id: u64) -> Option<Arc<MediaSessionHandle>> {
     registry().read().unwrap().sessions.get(&id).cloned()
+}
+
+/// Calls whose audio runs through this node.
+pub fn session_count() -> usize {
+    registry().read().unwrap().sessions.len()
+}
+
+/// Tell every session that the node is about to stop.
+pub fn announce_draining() {
+    for session in registry().read().unwrap().sessions.values() {
+        session.push_event(MediaEvent::Draining);
+    }
 }
 
 pub fn close_session(id: u64, reason: &str) -> bool {

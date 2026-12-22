@@ -4339,6 +4339,8 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
         t: v.txId,
         p: v.peer,
         tt: v._toTag,
+        hd: v._handle,
+        f: v.flow,
         sy: v.synthetic,
       };
     } else if (__celld.SipResponse && v instanceof __celld.SipResponse) {
@@ -4555,6 +4557,8 @@ const __stubRevive = (value) => {
         peer: v.p,
         toTag: v.tt,
         synthetic: v.sy,
+        handle: v.hd,
+        flow: v.f,
       });
     }
     const sipRes = v["__celld$sipres"];
@@ -5672,6 +5676,8 @@ __celld.__dispatchEntrypointSip = async (name, reqJson, peerJson, bodyBytes) => 
     peer,
     toTag: reqObj.to_tag,
     synthetic: reqObj.synthetic,
+    handle: reqObj.handle,
+    flow: reqObj.flow,
   });
   return await __dispatchEntrypointMethodInCurrentEvent(name, "sip", req);
 };
