@@ -43,10 +43,11 @@ export class Dialog {
 
   /**
    * Our side of an INVITE that we sent to `destination` and that got a 2xx.
-   * `trunk` is the trunk that it went to, if any, and `mayUse(uri)` whether that
-   * leg may send to a URI.
+   * `trunk` is the trunk that it went to, if any, and `mayFollow(uri)` whether
+   * that leg may move its destination to a URI.
    */
-  static answered(invite, response, { destination, transport, contactHost, trunk, mayUse }) {
+  static answered(invite, response, options) {
+    const { destination, transport, contactHost, trunk, mayFollow } = options;
     const routes = routeSet(response.headers.getAll("record-route"), { reversed: true });
     const contact = contactTarget(response.headers.get("contact"));
     // A carrier without a route set can want the requests at its Contact, such
@@ -54,7 +55,7 @@ export class Dialog {
     const follow = Boolean(trunk) && !routes.length;
     let hop = null;
     if (trunk) hop = nextHop(routes);
-    if (follow && contact && mayUse(contact)) hop = targetHop(contact, transport);
+    if (follow && contact && mayFollow(contact)) hop = targetHop(contact, transport);
     const cseq = cseqNumber(response.headers.get("cseq")) || 1;
     return new Dialog({
       callId: invite.callId,
@@ -73,11 +74,13 @@ export class Dialog {
   }
 
   /** A target refresh: the Contact of a re-INVITE or of its 2xx. */
-  refresh(contact, mayUse) {
+  refresh(contact, { mayUse, mayFollow }) {
     const target = contactTarget(contact);
     if (!target || !mayUse(target)) return;
     this.state.remoteTarget = target;
-    if (this.state.follow) Object.assign(this.state, targetHop(target, this.state.transport));
+    if (this.state.follow && mayFollow(target)) {
+      Object.assign(this.state, targetHop(target, this.state.transport));
+    }
   }
 
   /**

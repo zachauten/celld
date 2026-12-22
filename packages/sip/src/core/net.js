@@ -53,6 +53,21 @@ export function parseAddress(text) {
 
 const toInt = (ipv4) => ipv4.split(".").reduce((n, octet) => n * 256 + Number(octet), 0);
 
+const PRIVATE_V4 = [
+  "10.0.0.0/8",
+  "172.16.0.0/12",
+  "192.168.0.0/16",
+  "100.64.0.0/10",
+  "169.254.0.0/16",
+];
+
+/** Whether `host` is an address that is only good inside its own network. */
+export function isPrivate(host) {
+  const ip = canonicalHost(host);
+  if (IPV4.test(ip)) return matchSource(ip, PRIVATE_V4);
+  return /^(f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):/.test(ip);
+}
+
 /** A host name or address written one way, to compare. */
 export function canonicalHost(host) {
   const text = String(host).replace(/^\[(.*)\]$/, "$1").toLowerCase().replace(/\.$/, "");

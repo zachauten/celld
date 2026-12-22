@@ -36,7 +36,7 @@ import {
   uriCandidate,
   userAor,
 } from "./core/call.js";
-import { contactValue, mayReach } from "./core/dialog.js";
+import { contactValue, mayReach, targetHop, withinReach } from "./core/dialog.js";
 import { hostPort, uriHost } from "./core/gateways.js";
 import { parseUri, tagOf } from "./core/headers.js";
 import { splitHostPort, trunksAt } from "./core/net.js";
@@ -163,12 +163,27 @@ export class CallEngine {
   /** A target refresh of one side. A Contact that it may not use is ignored. */
   refresh(call, side, contact) {
     const leg = call.legs[side];
-    new Dialog(leg.dialog).refresh(contact, this.#mayUse(leg.trunk));
+    const { trunk, dialog } = leg;
+    // What a private address may be named for depends on where a leg of no
+    // trunk is sent. A trunk's leg is judged by the address alone.
+    const destination = trunk ? undefined : dialog.destination;
+    new Dialog(dialog).refresh(contact, {
+      mayUse: (uri) => mayReach({ destination, remoteTarget: uri }, this.config.trunks, trunk),
+      mayFollow: this.#mayFollow(trunk),
+    });
   }
 
-  // Whether a leg of `trunk`, or of no trunk, may send to a URI.
-  #mayUse(trunk) {
-    return (uri) => mayReach({ remoteTarget: uri }, this.config.trunks, trunk);
+  // Whether a leg of `trunk` may move its destination to a Contact URI: not to
+  // another trunk's address, and with credentials only to one of its own, since
+  // a challenge from elsewhere must not get them.
+  #mayFollow(trunk) {
+    return (uri) => {
+      const { trunks } = this.config;
+      const hop = targetHop(uri);
+      if (!hop || !mayReach({ remoteTarget: uri }, trunks, trunk)) return false;
+      if (!trunks?.find(({ name }) => name === trunk)?.auth) return true;
+      return trunksAt(splitHostPort(hop.destination), trunks).includes(trunk);
+    };
   }
 
   /** Send a request to one side of the call. */
@@ -440,7 +455,7 @@ export class CallEngine {
       transport: candidate.transport,
       contactHost,
       trunk: candidate.trunk,
-      mayUse: this.#mayUse(candidate.trunk),
+      mayFollow: this.#mayFollow(candidate.trunk),
     };
     const legOf = (response) => ({
       callId: invite.callId,
@@ -481,10 +496,12 @@ export class CallEngine {
     if (!response.ok) return attemptFailure(response.status, response.reason);
 
     const leg = legOf(response);
-    // Without a To tag there is no dialog. Nothing is sent for either.
+    // Without a To tag there is no dialog, so nothing can be sent. With one, the
+    // phone that answered is hung up.
     if (!leg.remoteTag || (!leg.trunk && !mayReach(leg.dialog, trunks))) {
       const flaw = leg.remoteTag ? "names a trunk address" : "has no To tag";
       console.warn(`sip: call=${call.callId} the answer ${flaw}`);
+      if (leg.remoteTag) this.#background(call, "hang up", this.#hangUp(call, leg));
       return { outcome: "rejected", status: 502, reason: "Bad Gateway" };
     }
     if (!this.alive(call)) {
@@ -500,6 +517,7 @@ export class CallEngine {
   // ACK and then BYE an answer that nobody waits for. `leg` is that attempt's
   // own, which is not one of the call's.
   async #hangUp(call, leg) {
+    if (!leg.trunk) leg.dialog = withinReach(leg.dialog, leg.uri, this.config.trunks);
     const acked = this.#sendOnLeg(call, leg, "ACK");
     await acked;
     await this.#sendOnLeg(call, leg, "BYE");

@@ -65,7 +65,15 @@ describe("a request of a leg that is not a trunk's", () => {
         const { engine } = engineOf(config, forward({ user: "alice" }), { bindings });
         const { callId, response } = await connect(engine);
         assert.equal(response.status, 502, `${header} ${carrier}`);
-        assert.deepEqual(inCall(callId), [], `${header} ${carrier}`);
+        await tick();
+        // Hung up, by way of where the INVITE went and nothing that it named.
+        const sent = inCall(callId);
+        assert.deepEqual(sent.map((r) => r.method), ["ACK", "BYE"], `${header} ${carrier}`);
+        for (const request of sent) {
+          assert.equal(request.destination, DEVICE);
+          assert.equal(request.uri, bindings[0].uri);
+          assert.equal(request.get("route"), null);
+        }
       }
     }
   });
@@ -128,6 +136,59 @@ describe("a request of a leg that is not a trunk's", () => {
   });
 });
 
+// A range of private addresses is a carrier's, and phones behind a NAT have
+// such addresses of their own.
+describe("a private Contact behind a NAT", () => {
+  const ranged = {
+    ...config,
+    trunks: [{ name: "vpn", sources: ["10.0.0.0/8"], gateways: [{ host: "10.9.9.9" }] }],
+  };
+  const PRIVATE = "<sip:alice@10.1.2.3:5060>";
+
+  test("does not refuse the caller, who is still sent to its packet source", async () => {
+    const { engine } = engineOf(ranged, forward({ uri: "sip:ivr@192.0.2.77" }));
+    const { callId, response } = await connect(engine, { headers: [["Contact", PRIVATE]] });
+    assert.equal(response.status, 200);
+    engine.end(engine.call, { reason: "test" });
+    await tick();
+    const [bye] = wire.filter((r) => r.method === "BYE" && r.get("call-id") === callId);
+    assert.deepEqual([bye.destination, bye.uri], [DEVICE, "sip:alice@10.1.2.3:5060"]);
+  });
+
+  test("does not fail the answer of a callee, registered or not", async () => {
+    const stored = [{ uri: "sip:alice@10.1.2.3", destination: DEVICE, transport: "udp" }];
+    for (const target of [{ user: "alice" }, { uri: `sip:alice@${DEVICE}` }]) {
+      wire.length = 0;
+      network.answer = (request) => ok(request, "<sip:alice@x>;tag=b", [["Contact", PRIVATE]]);
+      const { engine } = engineOf(ranged, forward(target), { bindings: stored });
+      const { callId, response } = await connect(engine);
+      assert.equal(response.status, 200);
+      engine.end(engine.call, { reason: "test" });
+      await tick();
+      const sent = inCall(callId).filter((r) => r.get("call-id") !== callId);
+      assert.deepEqual(sent.map((r) => r.method), ["ACK", "BYE"]);
+      for (const request of sent) {
+        assert.deepEqual(
+          [request.destination, request.uri],
+          [DEVICE, "sip:alice@10.1.2.3:5060"],
+        );
+      }
+    }
+  });
+
+  test("still refuses a gateway, and a packet source of a trunk", async () => {
+    const { engine } = engineOf(ranged, forward({ uri: "sip:ivr@192.0.2.77" }));
+    const gateway = await connect(engine, { headers: [["Contact", "<sip:x@10.9.9.9>"]] });
+    assert.equal(gateway.response.status, 403);
+    for (const target of [{ uri: "sip:x@10.1.2.3" }, { user: "alice" }]) {
+      const stored = [{ uri: "sip:a@10.1.2.3", destination: "10.1.2.3:5060", transport: "udp" }];
+      const made = engineOf(ranged, forward(target), { bindings: stored });
+      assert.ok(!(await connect(made.engine)).response.ok, JSON.stringify(target));
+    }
+    assert.deepEqual(wire.filter((r) => r.method === "INVITE"), []);
+  });
+});
+
 describe("a trunk leg", () => {
   const trunkTarget = { trunk: "carrier", number: "100" };
   const answeredWith = (headers) => (request) => ok(request, "<sip:100@x>;tag=b", headers);
@@ -139,21 +200,47 @@ describe("a trunk leg", () => {
     return inCall(callId).filter((r) => r.get("call-id") !== callId);
   }
 
+  // A trunk without credentials, which can follow any Contact.
+  const open = { ...config, trunks: [{ ...config.trunks[0], auth: undefined }] };
+
   test("without Record-Route follows the Contact of the 2xx", async () => {
-    for (const [contact, destination] of [
-      ["<sip:100@sbc2.carrier.test:5080>", "sbc2.carrier.test:5080"],
-      ["<sip:100@192.0.2.20>", "192.0.2.20:5060"],
-      ["*", "gw.carrier.test:5060"],
+    for (const [trunks, contact, destination] of [
+      [open, "<sip:100@sbc2.carrier.test:5080>", "sbc2.carrier.test:5080"],
+      [open, "<sip:100@192.0.2.20>", "192.0.2.20:5060"],
+      [open, "*", "gw.carrier.test:5060"],
+      // With credentials, only to an address of the trunk's.
+      [config, "<sip:100@203.0.113.20>", "203.0.113.20:5060"],
+      [config, "<sip:100@192.0.2.20>", "gw.carrier.test:5060"],
     ]) {
       wire.length = 0;
       network.answer = answeredWith([["Contact", contact]]);
-      const { engine } = engineOf(config, forward(trunkTarget));
+      const { engine } = engineOf(trunks, forward(trunkTarget));
       const sent = await hungUp(engine, await connect(engine));
       assert.deepEqual(
         sent.map((r) => [r.method, r.destination, r.transport]),
         [["ACK", destination, "udp"], ["BYE", destination, "udp"]],
         contact,
       );
+    }
+  });
+
+  test("answers a challenge to a BYE whose Contact it did not follow", async () => {
+    network.answer = (request) => {
+      if (request.method === "INVITE") {
+        return answeredWith([["Contact", "<sip:100@192.0.2.20>"]])(request);
+      }
+      if (request.method === "BYE" && !request.get("authorization")) {
+        return { status: 401, headers: [["WWW-Authenticate", 'Digest realm="c", nonce="n"']] };
+      }
+    };
+    const { engine } = engineOf(config, forward(trunkTarget));
+    const sent = await hungUp(engine, await connect(engine));
+    const byes = sent.filter((r) => r.method === "BYE");
+    assert.equal(byes.length, 2);
+    assert.ok(byes[1].get("authorization"));
+    for (const request of sent) {
+      assert.equal(request.destination, "gw.carrier.test:5060");
+      assert.equal(request.uri, "sip:100@192.0.2.20");
     }
   });
 

@@ -325,9 +325,11 @@ For a leg that is not a trunk's:
 - A `{ uri }` or `{ user }` target at a carrier is not called. Use `{ trunk, number }`.
 - A `REGISTER` from a carrier, or with a `Contact` at one, gets 403.
 
-A 2xx without a `To` tag also counts as 502, and nothing is sent in a dialog that lacks a tag.
+A phone behind a NAT gives a private address (RFC 1918, 100.64.0.0/10, link-local or IPv6 `fc00::/7`) as its `Contact`. When that is not the address its packets come from, a trunk's `sources` do not count for it, so a range such as `10.0.0.0/8` does not refuse the phone. Gateway hosts still do.
 
-For a trunk's leg, `Record-Route` chooses the destination. Without it, `ACK` and `BYE` to the callee go to the `Contact` of the 2xx, unless that is another trunk's address. To the caller of a trunk's call, and to a destination taken from such a `Contact`, the trunk's credentials are given only if the address is one of the trunk's own. List a carrier's other SBCs in `sources`.
+A 2xx without a `To` tag also counts as 502, and nothing is sent in a dialog that lacks a tag. An answer that is refused for what it names gets an `ACK` and a `BYE` where the `INVITE` went, without the routes and Contact that name a carrier.
+
+For a trunk's leg, `Record-Route` chooses the destination. Without it, `ACK` and `BYE` to the callee go to the `Contact` of the 2xx, unless that is another trunk's address. A trunk with `auth` follows the `Contact` only to one of its own addresses, and otherwise keeps sending to the gateway, with the `Contact` as the Request-URI. To the caller of a trunk's call, its credentials are given only at one of its own addresses. List a carrier's other SBCs in `sources`.
 
 ### Hooks and actions
 
