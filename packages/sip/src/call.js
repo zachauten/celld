@@ -83,7 +83,10 @@ const passthrough = {
       ));
       return attemptFailure(error);
     }
-    if (!response.ok) return failureResponse(response.status, response.reason);
+    if (!response.ok) {
+      engine.checkDialog(call, to, response.status);
+      return failureResponse(response.status, response.reason);
+    }
     engine.dialog(call, to).refresh(response.headers.get("contact"));
     await engine.sendOn(call, to, "ACK");
     return {
@@ -157,6 +160,27 @@ export class CallEngine {
       ? this.config.trunks?.find(({ name }) => name === leg.trunk)?.auth
       : undefined;
     return new Dialog(leg.dialog).send(method, { ...init, auth, save: () => this.save(call) });
+  }
+
+  /**
+   * Hang up a leg that the call no longer uses, such as after a transfer: BYE
+   * it unless it said BYE itself, and release its trunk lease.
+   */
+  dropLeg(call, leg) {
+    if (!leg.gone) {
+      leg.gone = true;
+      this.#background(call, "BYE", this.#sendOnLeg(call, leg, "BYE"));
+    }
+    const lease = call.leases.find(({ id }) => id === leg.leaseId);
+    if (lease) this.#release(call, lease);
+    this.save(call);
+  }
+
+  /** After a relayed request: a 481 means that `side` has lost its dialog. */
+  checkDialog(call, side, status) {
+    if (status !== 481 || !this.alive(call)) return;
+    call.legs[side].gone = true;
+    this.end(call, { reason: "dialog lost" });
   }
 
   // Run `promise` to completion after the response, and log a failure.
@@ -587,6 +611,8 @@ export class CallEngine {
       case "INFO":
         return call.state === "ended" ? gone() : this.#info(call, side, request);
       case "OPTIONS":
+        // Peers ask this to find out whether a call is still up.
+        if (call.state === "ended") return gone();
         return reply(request, { status: 200, reason: "OK" }, { Allow: ALLOW });
       default:
         return reply(request, { status: 405, reason: "Method Not Allowed" }, { Allow: ALLOW });
@@ -645,6 +671,7 @@ export class CallEngine {
     // Before the caller has our answer, only leg B has a dialog.
     if (call.state === "inviting") return reply(request, PENDING);
     const type = request.headers.get("content-type");
+    const ok = () => reply(request, { status: 200, reason: "OK" });
     try {
       const response = await within(
         this.sendOn(call, otherSide(side), "INFO", {
@@ -653,10 +680,9 @@ export class CallEngine {
         }),
         this.config.setupTimeoutMs,
       );
-      return reply(
-        request,
-        response.ok ? { status: 200, reason: "OK" } : failureResponse(response.status, response.reason),
-      );
+      if (response.ok) return ok();
+      this.checkDialog(call, otherSide(side), response.status);
+      return reply(request, failureResponse(response.status, response.reason));
     } catch (error) {
       return reply(request, attemptFailure(error));
     }
@@ -682,6 +708,8 @@ export class CallEngine {
       else if (name === "ack") this.end(call, { reason: "no ACK" });
       else if (name === "duration") this.end(call, { reason: "maximum duration" });
       else if (name === "lease") this.#renew(call, now);
+      // An overdue deadline that nothing moves would fire the alarm for ever.
+      else delete call.deadlines[name];
     }
     if (this.alive(call)) await this.schedule(call);
   }
@@ -718,6 +746,11 @@ export function createCall(configFn) {
      * `{ uri, auth? }`, `{ user }` or `{ trunk, number }`. An anonymous caller
      * cannot use a trunk. The `auth` of a `{ uri }` target is not stored, so it
      * answers the challenge of the INVITE but none later in the dialog.
+     *
+     * A call moves to the next gateway after a 503 only. A gateway that does
+     * not answer, or whose TCP port is closed, uses up the time of the call,
+     * which gets 408; later calls try it last, as the health probes also
+     * arrange.
      */
     async onInvite(invite) {
       return { action: "reject", status: 403, reason: "Forbidden" };

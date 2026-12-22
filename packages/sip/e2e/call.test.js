@@ -50,7 +50,9 @@ async function fakePeer(name) {
   peer.name = name;
   peer.contact = `<sip:${name}@127.0.0.1:${peer.port}>`;
   peer.onRequest((request) => {
-    if (["BYE", "INFO", "OPTIONS"].includes(request.method)) peer.reply(request, 200, "OK");
+    if (!["BYE", "INFO", "OPTIONS"].includes(request.method)) return;
+    if (peer.lost && request.method === "INFO") peer.reply(request, 481, "Gone");
+    else peer.reply(request, 200, "OK");
   });
   return peer;
 }
@@ -322,6 +324,35 @@ describe("call", () => {
     assert.equal((await alice.waitResponse(again)).status, 200);
     const info = fromCaller(alice, call, response, "INFO", 5);
     assert.equal((await alice.waitResponse(info)).status, 481);
+    const options = fromCaller(alice, call, response, "OPTIONS", 6);
+    assert.equal((await alice.waitResponse(options)).status, 481);
+  });
+
+  test("a 481 from the other leg ends the call", async () => {
+    for (const method of ["INFO", "INVITE"]) {
+      const { call, response } = await connect({}, { to: bob });
+      const { callId } = call.sent;
+      // A re-INVITE that overtakes the ACK would be 491.
+      await sleep(200);
+      // A callee that has forgotten the call.
+      const lost = fromCaller(alice, call, response, method, 3, {
+        headers: method === "INVITE" ? [SDP_TYPE] : [["X-Lost", "1"]],
+        body: method === "INVITE" ? sdp(1) : "",
+      });
+      if (method === "INVITE") {
+        bob.reply(await received(bob, "INVITE", callId), 481, "Gone");
+      } else {
+        bob.lost = true;
+        await received(bob, "INFO", callId);
+      }
+      const answered = await alice.waitResponse(lost);
+      bob.lost = false;
+      assert.equal(answered.status, 481);
+      if (method === "INVITE") alice.ack(lost, answered);
+      await received(alice, "BYE", callId);
+      assert.equal((await record(callId)).reason, "dialog lost");
+      assert.ok(!bob.messages.some(isFor("BYE", callId)));
+    }
   });
 
   test("the callee hangs up", async () => {

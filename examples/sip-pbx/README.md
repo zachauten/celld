@@ -5,6 +5,10 @@ register as `alice` or `bob` and call each other. A user is challenged for each
 call, a caller that matches a trunk's `sources` is let through, and anyone else
 is refused. Media passes directly between the two ends (passthrough).
 
+A call to a trunk moves to the next gateway after a 503 only. A gateway that
+does not answer, or whose TCP port is closed, costs that call a 408, and later
+calls try it last.
+
 A Cron Trigger starts each trunk in `config.js` once a minute. The trunk then
 sends OPTIONS to its gateways every 30 seconds, and registers if it has a
 `register` setting.
