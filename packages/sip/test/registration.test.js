@@ -14,8 +14,25 @@ describe("grantedExpiry", () => {
     assert.equal(granted(["<sip:other@h>;expires=10", "<sip:acct@pbx.test>;expires=60"], null), 60);
   });
 
+  test("takes a missing port as the default one", () => {
+    const others = "<sip:other@h>;expires=10";
+    assert.equal(granted([others, "<sip:acct@pbx.test:5060>;expires=60"], "600"), 60);
+    assert.equal(grantedExpiry({
+      contacts: [others, "<sip:acct@PBX.test>;expires=60"],
+      expires: "600",
+      contact: "sip:acct@pbx.test:5060",
+      requested: 300,
+    }), 60);
+    assert.equal(granted([others, "<sip:acct@pbx.test:5070>;expires=60"], "600"), 600);
+  });
+
+  test("takes the only contact, which a registrar may have rewritten", () => {
+    assert.equal(granted(["<sip:acct@198.51.100.7:40000>;expires=60"], "600"), 60);
+    assert.equal(granted(["<sip:acct@198.51.100.7:40000>"], "600"), 600);
+  });
+
   test("then the Expires header, then what was asked for", () => {
-    assert.equal(granted(["<sip:other@h>;expires=10"], "600"), 600);
+    assert.equal(granted(["<sip:other@h>;expires=10, <sip:other@i>;expires=20"], "600"), 600);
     assert.equal(granted(["<sip:acct@pbx.test>"], "600"), 600);
     assert.equal(granted([], null), 300);
     assert.equal(granted(["<sip:acct@pbx.test>;expires=soon"], "later"), 300);

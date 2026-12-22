@@ -3,8 +3,10 @@ import { parseNameAddr, splitList } from "./headers.js";
 
 const seconds = (text) => /^\s*\d+\s*$/.test(text ?? "") ? Number(text) : undefined;
 
+const portOf = ({ scheme, port }) => port ?? (scheme === "sips" ? 5061 : 5060);
+
 const sameAddress = (a, b) =>
-  a.user === b.user && a.host.toLowerCase() === b.host.toLowerCase() && a.port === b.port;
+  a.user === b.user && a.host.toLowerCase() === b.host.toLowerCase() && portOf(a) === portOf(b);
 
 /**
  * The lifetime in seconds that a 200 to REGISTER grants. `contacts` holds its
@@ -13,13 +15,11 @@ const sameAddress = (a, b) =>
  */
 export function grantedExpiry({ contacts, expires, contact, requested }) {
   const ours = parseNameAddr(contact);
-  for (const value of contacts.flatMap(splitList)) {
-    const listed = parseNameAddr(value);
-    if (!listed || !sameAddress(listed, ours)) continue;
-    const granted = seconds(listed.params.expires);
-    if (granted !== undefined) return granted;
-  }
-  return seconds(expires) ?? requested;
+  const listed = contacts.flatMap(splitList).map(parseNameAddr).filter(Boolean);
+  // A registrar may rewrite our Contact, for NAT, so a sole one is ours too.
+  const match = listed.find((other) => sameAddress(other, ours)) ??
+    (listed.length === 1 ? listed[0] : undefined);
+  return seconds(match?.params.expires) ?? seconds(expires) ?? requested;
 }
 
 /** Milliseconds until the refresh: half the lifetime, but not in a tight loop. */
