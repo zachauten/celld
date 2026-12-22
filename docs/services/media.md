@@ -25,7 +25,9 @@ export class VoiceSession extends DurableObject {
         sampleRate: 16000,
         srtp: "optional",
       });
-      const answerSdp = await media.acceptOffer(await request.text());
+      const answerSdp = await media.acceptOffer(await request.text(), {
+        signalingAddress: request.peer.remoteAddress, // hear callers behind a NAT
+      });
       this.media = media;
 
       media.addEventListener("dtmf", (ev) => {
@@ -85,7 +87,8 @@ Options:
 - `readFrameMs`: PCM read batching interval in ms (must be a multiple of `ptimeMs` between `ptimeMs` and `1000`; default `ptimeMs`). Accumulates decoded PCM in Rust before resampling and waking `session.readable` (and flushes trailing samples on silence gaps or `close()`). Only supported for PCM formats (`pcm_s16le`, `pcm_f32le`).
 - `direction`: `"sendrecv"` (default), `"sendonly"`, `"recvonly"`, or `"inactive"`.
 - `srtp`: `"disabled"` (default), `"optional"`, `"required"`, or `{ mode, suite, localKey, remoteKey }`. Supports `AES_CM_128_HMAC_SHA1_80` (RFC 3711 / RFC 4568 SDES).
-- `symmetricRtp`: boolean (default `true`). Learns the peer's source `ip:port` from the first valid RTP packet.
+- `symmetricRtp`: boolean (default `true`). Sends audio to the address the peer's RTP comes from. When `false`, audio always goes to the SDP address, and the peer may send from any port on that host. See [Who is heard](#who-is-heard).
+- `allowAnySource`: boolean (default `false`). Lets the first RTP packet from any address claim the call. See the warning in [Who is heard](#who-is-heard).
 - `rtcpMux`: boolean (default `true`). Multiplexes RTCP on the RTP port (RFC 5761); `false` binds an even/odd port pair when using `CELLD_MEDIA_PORT_RANGE`.
 - `dtmfPayloadType`: RFC 4733 payload type (default `101`, or `null` to disable).
 - `jitterBuffer`: `{ mode?: "adaptive" | "fixed" | "none", minMs?: number, maxMs?: number }`.
@@ -107,8 +110,8 @@ Properties:
 
 Methods:
 - `createOffer(options?)`: builds an SDP offer string.
-- `acceptOffer(offerSdp)`: negotiates codec/SRTP/direction/RTCP-mux, configures remote, and returns `Promise<string>` answer SDP.
-- `applyAnswer(answerSdp)`: negotiates and applies a peer's SDP answer.
+- `acceptOffer(offerSdp, { signalingAddress? })`: negotiates codec/SRTP/direction/RTCP-mux, configures remote, and returns `Promise<string>` answer SDP. `signalingAddress` is where the SIP message came from, as `"ip:port"`, `"[v6]:port"`, or a bare IP; pass `request.peer.remoteAddress`. Without it, the address from the previous negotiation still applies. A malformed address rejects and changes nothing.
+- `applyAnswer(answerSdp, { signalingAddress? })`: negotiates and applies a peer's SDP answer.
 - `update(patch)`: mid-call updates (`{ remote, codec, direction, srtp }`).
 - `setMuted(muted)`, `setDirection(direction)`
 - `clearOutput()`: immediately discards queued outbound audio in Rust (for conversational AI barge-in).
@@ -124,6 +127,32 @@ Events (`EventTarget`):
 - `"rtcp"`: `{ packetsLost, jitterMs }`
 - `"error"`: `{ message }`
 - `"close"`: `{ reason }`
+
+### Who is heard
+
+A session plays RTP from one source at a time, and with `symmetricRtp` sends its own audio there. The first permitted packet locks that source. Until then, only these are permitted:
+
+- the exact address in the peer's SDP (or `remote`);
+- any port on the IP of `signalingAddress`, because a NAT chooses the port;
+- any packet that passes SRTP authentication.
+
+A session that knows none of these hears nothing. In particular, media that arrives before `applyAnswer()` is dropped.
+
+Once locked, the source moves only when:
+
+- a new offer, answer, or `update({ remote })` changes the peer's address. Repeating the same address keeps the lock, as does a hold, with or without `c=0.0.0.0`;
+- an SRTP-authenticated packet arrives from a new address;
+- the locked source has been silent for at least one second, and the same SSRC continues from elsewhere with a plausible sequence number.
+
+After a change of address, the old one is ignored for a second so that packets still in flight cannot claim the call.
+
+Pass `signalingAddress` whenever callers may be behind a NAT. If a proxy or SBC relays the signalling, its IP is the one permitted, which helps only if it relays the media too.
+
+**`allowAnySource` lets anyone who finds the port take the call**: whoever sends first after the call is set up, or after its address changes, is heard and receives the audio. Use it only for a carrier whose media comes from an address in neither its SDP nor its signalling, and prefer SRTP or a firewall rule.
+
+RTP whose payload type was not negotiated is dropped. Telephone events are heard on the negotiated number.
+
+An offer with `c=0.0.0.0` puts the call on hold: the session keeps listening, sends nothing, and answers `recvonly` or `inactive`.
 
 ### Fast-Path `bridge(sessionA, sessionB, options?)`
 

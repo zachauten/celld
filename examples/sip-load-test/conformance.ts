@@ -842,7 +842,6 @@ const cases: Case[] = [
   },
   {
     name: "media-spoofed-rtp",
-    expectFail: { task: "2.1", error: /echoed during the spoofed flood/ },
     run: withMediaCall(async (call) => {
       await answeredMediaCall(call);
       const attacker = await Udp.open();

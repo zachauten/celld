@@ -278,14 +278,26 @@
       return __media_create_offer(this._id, JSON.stringify(options || {}));
     }
 
-    async acceptOffer(offerSdp) {
-      const res = JSON.parse(await __media_accept_offer(this._id, String(offerSdp)));
+    async acceptOffer(offerSdp, options = {}) {
+      const res = JSON.parse(
+        await __media_accept_offer(
+          this._id,
+          String(offerSdp),
+          JSON.stringify(options || {}),
+        ),
+      );
       this._applyMeta(res.meta);
       return res.answerSdp;
     }
 
-    async applyAnswer(answerSdp) {
-      const meta = JSON.parse(await __media_apply_answer(this._id, String(answerSdp)));
+    async applyAnswer(answerSdp, options = {}) {
+      const meta = JSON.parse(
+        await __media_apply_answer(
+          this._id,
+          String(answerSdp),
+          JSON.stringify(options || {}),
+        ),
+      );
       this._applyMeta(meta);
     }
 

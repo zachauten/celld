@@ -1,8 +1,9 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
-//! Pure sans-IO SDP parsing/negotiation and RTP port-pool state machine.
+//! Pure sans-IO SDP parsing/negotiation, RTP source latch, and RTP port-pool state machine.
 
 use std::collections::BTreeSet;
+use std::net::{IpAddr, SocketAddr};
 
 pub const SRTP_SUITE_AES_CM_128_HMAC_SHA1_80: &str = "AES_CM_128_HMAC_SHA1_80";
 
@@ -440,6 +441,10 @@ fn select_srtp(
     }
 }
 
+fn is_unspecified_ip(ip: &str) -> bool {
+    ip.parse::<IpAddr>().is_ok_and(|ip| ip.is_unspecified())
+}
+
 fn negotiate_common(
     remote: &ParsedSdp,
     local_codecs: &[MediaCodec],
@@ -466,20 +471,26 @@ fn negotiate_common(
     let (srtp_active, remote_crypto) = select_srtp(remote, local_srtp)?;
     let rtcp_mux = local_rtcp_mux && remote.rtcp_mux;
 
-    let remote_addr = remote
+    // RFC 3264 section 8.4: an unspecified address puts the call on hold. Send nothing.
+    let connection = remote
         .connection
         .as_deref()
-        .map(|ip| format_host_port(ip, remote.audio_port));
+        .filter(|ip| !is_unspecified_ip(ip));
+    let held = remote.connection.is_some() && connection.is_none();
+    let direction = match remote.direction.peer_perspective() {
+        MediaDirection::SendRecv if held => MediaDirection::RecvOnly,
+        MediaDirection::SendOnly if held => MediaDirection::Inactive,
+        direction => direction,
+    };
+
+    let remote_addr = connection.map(|ip| format_host_port(ip, remote.audio_port));
     let remote_rtcp_addr = if rtcp_mux {
         remote_addr.clone()
     } else {
         let rtcp_p = remote
             .rtcp_port
             .unwrap_or_else(|| remote.audio_port.saturating_add(1));
-        remote
-            .connection
-            .as_deref()
-            .map(|ip| format_host_port(ip, rtcp_p))
+        connection.map(|ip| format_host_port(ip, rtcp_p))
     };
 
     Ok(NegotiatedSdp {
@@ -491,7 +502,7 @@ fn negotiate_common(
         srtp_active,
         remote_crypto,
         rtcp_mux,
-        direction: remote.direction.peer_perspective(),
+        direction,
         ptime_ms: remote.ptime_ms,
     })
 }
@@ -658,4 +669,212 @@ impl PortPoolState {
             self.in_use.remove(&rtcp);
         }
     }
+}
+
+/// How long the locked source must be quiet before its stream may continue from another
+/// address, and how long a replaced address stays barred after a renegotiation.
+pub const RTP_SILENCE_BEFORE_MOVE_MS: u64 = 1_000;
+
+/// The furthest a stream may have advanced while silent (RFC 3550 `MAX_DROPOUT`).
+const MAX_SEQUENCE_DROPOUT: u16 = 3_000;
+/// The furthest behind a packet may be and still count as late (RFC 3550 `MAX_MISORDER`).
+const MAX_SEQUENCE_MISORDER: u16 = 100;
+
+/// Which unauthenticated sources may lock a [`SourceLatch`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SourcePolicy {
+    /// The peer's RTP address from SDP. `None` when it gave none, as on a `c=0.0.0.0` hold.
+    pub sdp: Option<SocketAddr>,
+    /// The IP that SIP signalling came from. Any port will do, because a NAT picks it.
+    pub signaling_ip: Option<IpAddr>,
+    /// Accept any port on the SDP host, for a peer that sends and receives on different ports.
+    pub any_sdp_port: bool,
+    /// Accept the first source to arrive, whoever it is.
+    pub any_source: bool,
+}
+
+/// What the latch needs to know about one RTP packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RtpArrival {
+    pub src: SocketAddr,
+    pub ssrc: u32,
+    pub sequence: u16,
+    /// SRTP proved that the peer sent this packet.
+    pub authenticated: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LockedSource {
+    addr: SocketAddr,
+    ssrc: u32,
+    sequence: u16,
+    last_ms: u64,
+}
+
+/// An address the peer renegotiated away from.
+#[derive(Clone, Copy, Debug)]
+struct ReplacedSource {
+    addr: SocketAddr,
+    barred_until_ms: u64,
+}
+
+/// Decides which source a session listens to.
+///
+/// The first permitted packet locks the latch. After that it moves only on a new SDP
+/// address, an SRTP-authenticated packet, or the same stream continuing from elsewhere once
+/// the locked source has gone quiet.
+#[derive(Clone, Debug)]
+pub struct SourceLatch {
+    policy: SourcePolicy,
+    locked: Option<LockedSource>,
+    /// Kept until another address locks the latch.
+    replaced: Option<ReplacedSource>,
+}
+
+/// Compare hosts as the network does: a dual-stack socket reports IPv4 peers in mapped form.
+fn same_host(a: SocketAddr, b: SocketAddr) -> bool {
+    a.ip().to_canonical() == b.ip().to_canonical()
+}
+
+fn same_endpoint(a: SocketAddr, b: SocketAddr) -> bool {
+    a.port() == b.port() && same_host(a, b)
+}
+
+impl SourceLatch {
+    pub fn new(policy: SourcePolicy) -> Self {
+        Self {
+            policy,
+            locked: None,
+            replaced: None,
+        }
+    }
+
+    pub fn policy(&self) -> SourcePolicy {
+        self.policy
+    }
+
+    /// The address the peer sends from, once known.
+    pub fn locked_addr(&self) -> Option<SocketAddr> {
+        self.locked.map(|locked| locked.addr)
+    }
+
+    /// Is this the stream the latch is locked to?
+    pub fn is_locked_stream(&self, src: SocketAddr, ssrc: u32) -> bool {
+        self.locked
+            .is_some_and(|locked| locked.ssrc == ssrc && same_endpoint(locked.addr, src))
+    }
+
+    /// Apply a new SDP negotiation. Only a changed address reopens the latch, so a session
+    /// refresh or a hold never gives another source a chance to take over.
+    pub fn renegotiate(&mut self, policy: SourcePolicy, now_ms: u64) {
+        let previous_sdp = self.policy.sdp;
+        self.policy = SourcePolicy {
+            sdp: policy.sdp.or(previous_sdp),
+            ..policy
+        };
+        let (Some(sdp), Some(locked)) = (policy.sdp, self.locked) else {
+            return;
+        };
+        let unchanged = previous_sdp.is_some_and(|previous| same_endpoint(previous, sdp));
+        if unchanged || same_endpoint(locked.addr, sdp) {
+            return;
+        }
+        self.locked = None;
+        self.replaced = Some(ReplacedSource {
+            addr: locked.addr,
+            barred_until_ms: now_ms.saturating_add(RTP_SILENCE_BEFORE_MOVE_MS),
+        });
+    }
+
+    /// Whether to play this packet. An accepted packet may lock or move the latch.
+    pub fn accept_rtp(&mut self, packet: RtpArrival, now_ms: u64) -> bool {
+        let Some(locked) = self.locked else {
+            let permitted = packet.authenticated
+                || (self.permits(packet.src) && !self.is_barred(packet.src, now_ms));
+            if permitted {
+                self.lock(packet, now_ms);
+            }
+            return permitted;
+        };
+
+        if same_endpoint(locked.addr, packet.src) {
+            let late = packet.ssrc == locked.ssrc
+                && locked.sequence.wrapping_sub(packet.sequence) <= MAX_SEQUENCE_MISORDER;
+            let sequence = if late { locked.sequence } else { packet.sequence };
+            self.lock(RtpArrival { sequence, ..packet }, now_ms);
+            return true;
+        }
+
+        let ahead = packet.sequence.wrapping_sub(locked.sequence);
+        if packet.authenticated {
+            // A late packet from the old address must not pull the latch back.
+            if packet.ssrc != locked.ssrc || (1..0x8000).contains(&ahead) {
+                self.lock(packet, now_ms);
+            }
+            return true;
+        }
+
+        let silent = now_ms.saturating_sub(locked.last_ms) >= RTP_SILENCE_BEFORE_MOVE_MS;
+        let continues = packet.ssrc == locked.ssrc && (1..=MAX_SEQUENCE_DROPOUT).contains(&ahead);
+        // The peer announced a new address but kept using the old one. The negotiation still
+        // stands, so the address it named takes over as soon as it is used.
+        let holds_replaced = self
+            .replaced
+            .is_some_and(|replaced| same_endpoint(replaced.addr, locked.addr));
+        let completes_negotiation = holds_replaced
+            && (self.is_sdp_source(packet.src) || (silent && self.permits(packet.src)));
+        let moves = (silent && continues) || completes_negotiation;
+        if moves {
+            self.lock(packet, now_ms);
+        }
+        moves
+    }
+
+    fn lock(&mut self, packet: RtpArrival, now_ms: u64) {
+        self.locked = Some(LockedSource {
+            addr: packet.src,
+            ssrc: packet.ssrc,
+            sequence: packet.sequence,
+            last_ms: now_ms,
+        });
+        self.replaced = self
+            .replaced
+            .filter(|replaced| same_endpoint(replaced.addr, packet.src));
+    }
+
+    fn is_sdp_source(&self, src: SocketAddr) -> bool {
+        self.policy.sdp.is_some_and(|sdp| {
+            same_endpoint(sdp, src) || (self.policy.any_sdp_port && same_host(sdp, src))
+        })
+    }
+
+    fn permits(&self, src: SocketAddr) -> bool {
+        self.policy.any_source
+            || self.is_sdp_source(src)
+            || self
+                .policy
+                .signaling_ip
+                .is_some_and(|ip| ip.to_canonical() == src.ip().to_canonical())
+    }
+
+    /// Packets still in flight from the address the peer just left would otherwise win.
+    fn is_barred(&self, src: SocketAddr, now_ms: u64) -> bool {
+        self.replaced.is_some_and(|replaced| {
+            now_ms < replaced.barred_until_ms && same_endpoint(replaced.addr, src)
+        })
+    }
+}
+
+/// The IP from an `ip:port`, `[v6]:port`, or bare IP, as in a SIP request's peer address.
+pub fn parse_signaling_ip(address: &str) -> Result<IpAddr, String> {
+    let address = address.trim();
+    if let Ok(socket) = address.parse::<SocketAddr>() {
+        return Ok(socket.ip());
+    }
+    address
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(address)
+        .parse()
+        .map_err(|_| format!("signalingAddress must be an IP or ip:port, got {address:?}"))
 }
