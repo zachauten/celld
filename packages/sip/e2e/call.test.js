@@ -23,6 +23,7 @@ const TIMINGS = {
   ackTimeoutMs: 3_000,
   leaseRenewMs: 500,
   maxDurationMs: 8_000,
+  maxExpires: 600,
 };
 
 const sdp = (port) =>
@@ -37,7 +38,7 @@ async function fakePeer(name) {
   peer.name = name;
   peer.contact = `<sip:${name}@127.0.0.1:${peer.port}>`;
   peer.onRequest((request) => {
-    if (!["BYE", "INFO", "OPTIONS"].includes(request.method)) return;
+    if (peer.manual || !["BYE", "INFO", "OPTIONS"].includes(request.method)) return;
     if (peer.lost && request.method === "INFO") peer.reply(request, 481, "Gone");
     else peer.reply(request, 200, "OK");
   });
@@ -69,12 +70,14 @@ describe("call", () => {
   let carrier; // calls us from a trunk source
   let busyGateway;
   let gateway;
+  let other; // of no trunk
+  let sbc; // of a carrier, behind a gateway
   let sippPort;
   let closedPort;
 
   before(async () => {
-    [alice, bob, carrier, busyGateway, gateway] = await Promise.all(
-      ["alice", "bob", "carrier", "busy", "gateway"].map(fakePeer),
+    [alice, bob, carrier, busyGateway, gateway, other, sbc] = await Promise.all(
+      ["alice", "bob", "carrier", "busy", "gateway", "other", "sbc"].map(fakePeer),
     );
     sippPort = await freeUdpPort();
     closedPort = await closedTcpPort();
@@ -82,7 +85,12 @@ describe("call", () => {
     const at = (peer) => ({ host: "127.0.0.1", port: peer.port });
     const trunks = [
       { name: "sipp", sources: [`127.0.0.1:${sippPort}`] },
-      { name: "inbound", sources: [`127.0.0.1:${carrier.port}`], maxChannels: 1 },
+      {
+        name: "inbound",
+        sources: [`127.0.0.1:${carrier.port}`],
+        auth: { username: "acct", password: "test-carrier-password" },
+        maxChannels: 1,
+      },
       {
         name: "out",
         gateways: [at(busyGateway), at(gateway)],
@@ -102,13 +110,17 @@ describe("call", () => {
       `E2E_TRUNKS='${JSON.stringify(trunks)}'\nE2E_CALL='${JSON.stringify(TIMINGS)}'\n`,
     );
     celld = await startCelld(PROJECT);
-    for (const peer of [alice, bob, carrier, busyGateway, gateway]) peer.target = celld.sip;
+    for (const peer of [alice, bob, carrier, busyGateway, gateway, other, sbc]) {
+      peer.target = celld.sip;
+    }
     await register(bob, "bob");
   });
 
   after(async () => {
     await celld?.stop();
-    for (const peer of [alice, bob, carrier, busyGateway, gateway]) await peer?.close();
+    for (const peer of [alice, bob, carrier, busyGateway, gateway, other, sbc]) {
+      await peer?.close();
+    }
     await rm(DEV_VARS, { force: true });
   });
 
@@ -471,8 +483,8 @@ describe("call", () => {
     assert.equal(pending.status, 491);
     bob.ack(glare, pending);
     answer(bob, offered, { body: sdp(5002) });
-    const acked = await received(bob, "ACK", callId);
-    assert.equal(acked.get("cseq"), offered.get("cseq").replace("INVITE", "ACK"));
+    const cseq = offered.get("cseq").replace("INVITE", "ACK");
+    await bob.waitFor((m) => isFor("ACK", callId)(m) && m.get("cseq") === cseq);
     const held = await alice.waitResponse(hold);
     assert.equal(held.status, 200);
     assert.equal(held.body, sdp(5002));
@@ -664,10 +676,10 @@ describe("call", () => {
   test("goes on to the next target after 486, and reports the last status", async () => {
     const active = await invite(alice, {
       user: "alice",
-      action: forward({ uri: `sip:x@127.0.0.1:${gateway.port}` }, { user: "bob" }),
+      action: forward({ uri: `sip:x@127.0.0.1:${other.port}` }, { user: "bob" }),
     });
     const { callId } = active.sent;
-    gateway.reply(await received(gateway, "INVITE", callId), 486, "Busy Here");
+    other.reply(await received(other, "INVITE", callId), 486, "Busy Here");
     bob.reply(await received(bob, "INVITE", callId), 404, "Not Found");
     const final = await active.final();
     assert.equal(final.status, 404);
@@ -679,10 +691,10 @@ describe("call", () => {
     for (const [status, expected] of [[603, 603], [401, 502]]) {
       const call = await invite(alice, {
         user: "alice",
-        action: forward({ uri: `sip:x@127.0.0.1:${gateway.port}` }, { user: "bob" }),
+        action: forward({ uri: `sip:x@127.0.0.1:${other.port}` }, { user: "bob" }),
       });
       const { callId } = call.sent;
-      gateway.reply(await received(gateway, "INVITE", callId), status, "No", {
+      other.reply(await received(other, "INVITE", callId), status, "No", {
         headers: [["WWW-Authenticate", `Digest realm="x", nonce="n"`]],
       });
       const final = await call.final();
@@ -819,6 +831,184 @@ describe("call", () => {
 
     await hangUp(first, carrier, bob);
     await eventually(async () => await channels("inbound") === 0, "the channel");
+  });
+
+  /** Whatever a gateway or the SBC got for the call. */
+  const toCarrier = (callId) =>
+    [gateway, busyGateway, sbc].flatMap((peer) =>
+      peer.messages.filter((m) => m.get("call-id").endsWith(callId))
+    );
+  const at = (peer) => `<sip:+19005551234@127.0.0.1:${peer.port}>`;
+  const route = (peer) => `<sip:127.0.0.1:${peer.port};lr>`;
+
+  // Toll fraud: the callee is the caller's own device, and steers what celld
+  // sends it at a carrier that trusts celld's address.
+  test("an answer that names a carrier, or has no To tag, is a failed leg", async () => {
+    for (const toTag of [null, "x"]) {
+      for (const headers of [
+        [["Contact", at(gateway)], ["Record-Route", route(gateway)]],
+        [["Contact", at(gateway)]],
+        ...(toTag ? [] : [[["Contact", bob.contact]]]),
+      ]) {
+        const call = await invite(alice, { user: "alice" });
+        const { callId } = call.sent;
+        const leg = await received(bob, "INVITE", callId);
+        bob.reply(leg, 200, "OK", { toTag, headers: [SDP_TYPE, ...headers], body: sdp(5000) });
+        const final = await call.final();
+        assert.equal(final.status, 502, `${toTag} ${headers}`);
+        alice.ack(call.sent, final);
+        await sleep(100);
+        assert.deepEqual(toCarrier(callId), []);
+        assert.ok(!bob.messages.some(isFor("ACK", callId)));
+      }
+    }
+  });
+
+  test("an INVITE without a From tag is 400, and one that names a carrier 403", async () => {
+    for (const [from, headers, status] of [
+      ["<sip:mallory@evil.test>", [], 400],
+      [undefined, [["Record-Route", route(gateway)]], 403],
+    ]) {
+      const sent = alice.request("INVITE", "sip:bob@pbx.test", {
+        ...(from && { from }),
+        contact: alice.contact,
+        headers: [SDP_TYPE, ["X-Test-Action", JSON.stringify(forward({ user: "bob" }))], ...headers],
+        body: sdp(4000),
+      });
+      const final = await alice.waitResponse(sent);
+      assert.equal(final.status, status);
+      alice.ack(sent, final);
+      assert.ok(!bob.messages.some(isFor("INVITE", sent.callId)));
+      assert.deepEqual(toCarrier(sent.callId), []);
+    }
+    const sent = alice.request("INVITE", "sip:bob@pbx.test", {
+      contact: at(gateway),
+      headers: [SDP_TYPE],
+      body: sdp(4000),
+    });
+    assert.equal((await alice.waitResponse(sent)).status, 403);
+  });
+
+  test("a Contact of a re-INVITE that names a carrier is not used", async () => {
+    const active = await connect();
+    const { call, leg, tag, response } = active;
+    const { callId } = call.sent;
+    await sleep(200);
+    const offer = fromCallee(bob, leg, tag, "INVITE", 2, {
+      headers: [SDP_TYPE],
+      body: sdp(5004),
+      contact: at(gateway),
+    });
+    answer(alice, await received(alice, "INVITE", callId), { body: sdp(4004) });
+    const accepted = await bob.waitResponse(offer);
+    assert.equal(accepted.status, 200);
+    bob.ack(offer, accepted);
+    const bye = fromCaller(alice, call, response, "BYE", 3);
+    await alice.waitResponse(bye);
+    assert.equal((await received(bob, "BYE", callId)).uri, `sip:bob@127.0.0.1:${bob.port}`);
+    assert.deepEqual(toCarrier(callId), []);
+  });
+
+  test("refuses to register a contact at a carrier, or from one", async () => {
+    for (const [peer, contact] of [
+      [bob, at(gateway)],
+      [bob, `<sip:bob@127.0.0.1:${bob.port}>, ${at(carrier)}`],
+      [carrier, carrier.contact],
+    ]) {
+      const uri = "sip:pbx.test";
+      const options = { contact, toHeader: "<sip:bob@pbx.test>", callId: `${token()}@h` };
+      const first = await peer.waitResponse(peer.request("REGISTER", uri, options));
+      const value = authorization(first.get("www-authenticate"), {
+        method: "REGISTER",
+        uri,
+        username: "bob",
+        password: "test-bob-password",
+      });
+      const second = peer.request("REGISTER", uri, {
+        ...options,
+        cseq: 2,
+        headers: [["Authorization", value]],
+      });
+      assert.equal((await peer.waitResponse(second)).status, 403, contact);
+    }
+  });
+
+  test("grants a registration no longer than maxExpires", async () => {
+    const uri = "sip:pbx.test";
+    const options = {
+      contact: other.contact,
+      toHeader: "<sip:alice@pbx.test>",
+      callId: `${token()}@h`,
+    };
+    const first = await other.waitResponse(other.request("REGISTER", uri, options));
+    const value = authorization(first.get("www-authenticate"), {
+      method: "REGISTER",
+      uri,
+      username: "alice",
+      password: "test-alice-password",
+    });
+    const second = other.request("REGISTER", uri, {
+      ...options,
+      cseq: 2,
+      headers: [["Authorization", value]],
+    });
+    const registered = await other.waitResponse(second);
+    assert.match(registered.get("contact"), /;expires=600$/);
+  });
+
+  test("sends the ACK again, in case it was lost", async () => {
+    const { call, ack, response } = await connect();
+    const { callId } = call.sent;
+    const times = [Date.now()];
+    for (let i = 0; i < 3; i++) {
+      const again = await received(bob, "ACK", callId, 3000);
+      assert.equal(again.get("cseq"), ack.get("cseq"));
+      assert.equal(again.uri, ack.uri);
+      times.push(Date.now());
+    }
+    assert.ok(times[3] - times[0] > 2500 && times[3] - times[0] < 4500, `${times}`);
+    await hangUp({ call, response });
+  });
+
+  test("answers a carrier's challenge to the BYE of its own call", async () => {
+    const options = { user: null, from: "sip:+15550000@203.0.113.9" };
+    const { call, leg, tag } = await connect(options, { from: carrier });
+    carrier.manual = true;
+    try {
+      const bye = fromCallee(bob, leg, tag, "BYE", 1);
+      await bob.waitResponse(bye);
+      const first = await received(carrier, "BYE", call.sent.callId);
+      carrier.reply(first, 407, "Proxy Authentication Required", {
+        headers: [["Proxy-Authenticate", `Digest realm="carrier", nonce="n2", qop="auth"`]],
+      });
+      const second = await carrier.waitFor(
+        (m) => isFor("BYE", call.sent.callId)(m) && m.get("proxy-authorization") !== null,
+      );
+      assert.match(second.get("proxy-authorization"), /username="acct"/);
+      carrier.reply(second, 200, "OK");
+    } finally {
+      carrier.manual = false;
+    }
+    await eventually(async () => await channels("inbound") === 0, "the channel");
+  });
+
+  test("sends a trunk's ACK and BYE to the Contact of its 2xx", async () => {
+    const call = await invite(alice, {
+      user: "alice",
+      action: forward({ trunk: "out", number: "100" }),
+    });
+    const { callId } = call.sent;
+    const first = await received(busyGateway, "INVITE", callId);
+    busyGateway.reply(first, 200, "OK", {
+      headers: [["Contact", sbc.contact], SDP_TYPE],
+      body: sdp(5000),
+    });
+    assert.equal((await received(sbc, "ACK", callId)).uri, `sip:sbc@127.0.0.1:${sbc.port}`);
+    const response = await call.final();
+    alice.ack(call.sent, response);
+    await alice.waitResponse(fromCaller(alice, call, response, "BYE", 3));
+    await received(sbc, "BYE", callId);
+    await eventually(async () => await channels("out") === 0, "the channel");
   });
 
   test("uac_b2bua.xml from sipp", { skip: SIPP ? false : "sipp is not installed" }, async () => {

@@ -8,7 +8,8 @@ import { classify } from "./outcome.js";
 // RFC 3261 §25.1 `user`, without ":" so that it cannot carry a password.
 const USER = /^(?:[A-Za-z0-9\-_.!~*'()&=+$,;?/]|%[0-9A-Fa-f]{2})+$/;
 // What a trunk may be asked to dial: nothing that ends the user part of a URI.
-const NUMBER = /^(?:[A-Za-z0-9+*#._()-]|%[0-9A-Fa-f]{2}){1,64}$/;
+// No "%": an escape could spell a number other than the one that the app checked.
+const NUMBER = /^[A-Za-z0-9+*#._()-]{1,64}$/;
 
 const response = (status, reason) => ({ status, reason });
 
@@ -37,8 +38,9 @@ export function inviteProblem({ header, headerValues, bodyLength }) {
     ...["call-id", "from", "to", "contact", "content-type"].map(header),
     ...headerValues("record-route"),
   ];
+  // Without a From tag there is no dialog to send a request in.
   if (!header("from") || !header("to") || !values.every(isHeaderSafe) ||
-    /\s/.test(header("call-id") ?? "")) {
+    /\s/.test(header("call-id") ?? "") || !tagOf(header("from"))) {
     return response(400, "Bad Request");
   }
   if (maxForwards(header("max-forwards")) < 0) return response(483, "Too Many Hops");
@@ -68,8 +70,9 @@ export function admitInvite(call, cseq) {
  * Registrar must still authenticate, `{ kind: "anonymous", name: null }`, or
  * `{ status, reason }` to refuse it with.
  */
-export function identifyCaller({ source, from }, config) {
-  const trunk = config.trunks?.find(({ sources }) => matchSource(source, sources));
+export function identifyCaller({ source, transport, from }, config) {
+  const anyPort = transport === "tcp";
+  const trunk = config.trunks?.find(({ sources }) => matchSource(source, sources, { anyPort }));
   if (trunk) return { kind: "trunk", name: trunk.name };
   const user = parseNameAddr(from)?.user;
   if (user) {

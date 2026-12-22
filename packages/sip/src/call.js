@@ -36,9 +36,10 @@ import {
   uriCandidate,
   userAor,
 } from "./core/call.js";
-import { contactValue } from "./core/dialog.js";
+import { contactValue, mayReach } from "./core/dialog.js";
 import { hostPort, uriHost } from "./core/gateways.js";
 import { parseUri, tagOf } from "./core/headers.js";
+import { splitHostPort, trunksAt } from "./core/net.js";
 import { dueNames, nextDue, within } from "./core/timers.js";
 import { Dialog } from "./dialog.js";
 
@@ -54,6 +55,9 @@ const DEFAULTS = {
 // A request waits 32 seconds for its answer, so a setup must end sooner.
 const MAX_SETUP_MS = 30_000;
 const ALLOW = "INVITE, ACK, CANCEL, BYE, INFO, OPTIONS";
+// The waits before an ACK is sent again: 0.5, 1.5 and 3.5 s after the first one,
+// which is when a peer over UDP sends its 2xx again.
+const ACK_WAITS_MS = [500, 1_000, 2_000];
 const CALL = "call";
 
 const random = (bytes = 8) =>
@@ -96,7 +100,7 @@ const passthrough = {
       engine.checkDialog(call, to, response.status);
       return failureResponse(response.status, response.reason);
     }
-    engine.dialog(call, to).refresh(response.headers.get("contact"));
+    engine.refresh(call, to, response.headers.get("contact"));
     await engine.sendOn(call, to, "ACK");
     return {
       status: 200,
@@ -156,8 +160,15 @@ export class CallEngine {
     if (this.#call === call) this.ctx.storage.kv.put(CALL, call);
   }
 
-  dialog(call, side) {
-    return new Dialog(call.legs[side].dialog);
+  /** A target refresh of one side. A Contact that it may not use is ignored. */
+  refresh(call, side, contact) {
+    const leg = call.legs[side];
+    new Dialog(leg.dialog).refresh(contact, this.#mayUse(leg.trunk));
+  }
+
+  // Whether a leg of `trunk`, or of no trunk, may send to a URI.
+  #mayUse(trunk) {
+    return (uri) => mayReach({ remoteTarget: uri }, this.config.trunks, trunk);
   }
 
   /** Send a request to one side of the call. */
@@ -165,12 +176,31 @@ export class CallEngine {
     return this.#sendOnLeg(call, call.legs[side], method, { body, headers });
   }
 
-  #sendOnLeg(call, leg, method, init = {}) {
+  async #sendOnLeg(call, leg, method, init = {}) {
+    const { trunks } = this.config;
+    if (!leg.trunk && !mayReach(leg.dialog, trunks)) {
+      throw new Error("will not send to a trunk address what no trunk asked for");
+    }
     // Credentials are never stored: a trunk's are read from config each time.
-    const auth = leg.trunk
-      ? this.config.trunks?.find(({ name }) => name === leg.trunk)?.auth
-      : undefined;
-    return new Dialog(leg.dialog).send(method, { ...init, auth, save: () => this.save(call) });
+    let auth = trunks?.find(({ name }) => name === leg.trunk)?.auth;
+    if (leg.dialog.ownOnly) {
+      const sentTo = splitHostPort(leg.dialog.destination);
+      if (!sentTo || !trunksAt(sentTo, trunks).includes(leg.trunk)) auth = undefined;
+    }
+    const dialog = new Dialog(leg.dialog);
+    const response = await dialog.send(method, { ...init, auth, save: () => this.save(call) });
+    if (method === "ACK") this.#background(call, "ACK", this.#sendAgain(leg, dialog));
+    return response;
+  }
+
+  // The runtime absorbs a 2xx that is sent again, so nothing says that our ACK
+  // was lost.
+  async #sendAgain(leg, dialog) {
+    for (const wait of ACK_WAITS_MS) {
+      await new Promise((resolve) => setTimeout(resolve, wait));
+      if (leg.gone) return;
+      await dialog.again();
+    }
   }
 
   /**
@@ -191,7 +221,19 @@ export class CallEngine {
   checkDialog(call, side, status) {
     if (status !== 481 || !this.alive(call)) return;
     call.legs[side].gone = true;
+    if (this.#replacing(call, side)) return this.save(call);
     this.end(call, { reason: "dialog lost" });
+  }
+
+  // Whether a transfer is replacing this side, so that losing it does not end the
+  // call unless the transfer fails.
+  #replacing(call, side) {
+    return side === "b" && this.#transferring === call;
+  }
+
+  /** Release the trunk leases that are not among `kept`. */
+  releaseAllBut(call, kept) {
+    for (const lease of call.leases.filter((held) => !kept.has(held))) this.#release(call, lease);
   }
 
   // Run `promise` to completion after the response, and log a failure.
@@ -304,6 +346,10 @@ export class CallEngine {
       const bindings = await this.env.REGISTRAR.getByName(aor).lookup();
       const candidates = bindings
         .filter(({ uri }) => uriCandidate(uri))
+        // The Registrar refuses these, but the config can have changed since.
+        .filter(({ uri, destination }) =>
+          mayReach({ destination, remoteTarget: uri }, config.trunks)
+        )
         // To where the REGISTER came from, which a NAT needs.
         .map(({ uri, destination, transport }) => ({ uri, destination, transport }));
       return candidates.length ? { candidates } : { refusal: UNAVAILABLE };
@@ -311,6 +357,12 @@ export class CallEngine {
     const candidate = uriCandidate(target?.uri);
     if (!candidate) {
       console.warn(`sip: call=${call.callId} unusable target`);
+      return { refusal: NOT_FOUND };
+    }
+    const { uri: remoteTarget, destination } = candidate;
+    // Only a { trunk } target is authorized, counted and reported.
+    if (!mayReach({ destination, remoteTarget }, config.trunks)) {
+      console.warn(`sip: call=${call.callId} a uri target at a trunk address: use { trunk }`);
       return { refusal: NOT_FOUND };
     }
     return { candidates: [{ ...candidate, auth: target.auth }] };
@@ -364,7 +416,7 @@ export class CallEngine {
 
   // One INVITE to one place.
   async #attempt(call, candidate, { offer, from, hops, timeLeft, onAnswer }) {
-    const { contactHost } = this.config;
+    const { contactHost, trunks } = this.config;
     call.attempt += 1;
     const tag = `bleg-${random()}`;
     const invite = new SipRequest("INVITE", candidate.uri, {
@@ -385,6 +437,8 @@ export class CallEngine {
       destination: candidate.destination,
       transport: candidate.transport,
       contactHost,
+      trunk: candidate.trunk,
+      mayUse: this.#mayUse(candidate.trunk),
     };
     const legOf = (response) => ({
       callId: invite.callId,
@@ -425,6 +479,12 @@ export class CallEngine {
     if (!response.ok) return attemptFailure(response.status, response.reason);
 
     const leg = legOf(response);
+    // Without a To tag there is no dialog. Nothing is sent for either.
+    if (!leg.remoteTag || (!leg.trunk && !mayReach(leg.dialog, trunks))) {
+      const flaw = leg.remoteTag ? "names a trunk address" : "has no To tag";
+      console.warn(`sip: call=${call.callId} the answer ${flaw}`);
+      return { outcome: "rejected", status: 502, reason: "Bad Gateway" };
+    }
     if (!this.alive(call)) {
       this.#background(call, "hang up", this.#hangUp(call, leg));
       return { outcome: "rejected", status: 487, reason: "Request Terminated" };
@@ -467,8 +527,15 @@ export class CallEngine {
     if (refusal) return refuse(refusal);
 
     const config = this.config;
-    const caller = identifyCaller({ source: request.remoteAddress, from: header("from") }, config);
+    const { remoteAddress: source, transport } = request;
+    const caller = identifyCaller({ source, transport, from: header("from") }, config);
     if (caller.status) return refuse(caller);
+    // What we would send the caller later, such as a re-INVITE of the callee,
+    // must not name a carrier.
+    if (caller.kind !== "trunk" &&
+      !mayReach(Dialog.incoming(request, to, config).state, config.trunks)) {
+      return refuse({ status: 403, reason: "Forbidden" });
+    }
     if (caller.kind === "user") {
       const result = await this.env.REGISTRAR.getByName(caller.aor).authenticate({
         method: request.method,
@@ -586,12 +653,13 @@ export class CallEngine {
     if (answer.status) return fail(answer);
     call.hops ??= maxForwards(request.headers.get("max-forwards"));
 
+    const trunk = caller.kind === "trunk" ? caller.name : null;
     call.legs.a = {
       callId: call.callId,
       localTag: tag,
       remoteTag: tagOf(request.headers.get("from")),
-      trunk: null,
-      dialog: Dialog.incoming(request, to, config).state,
+      trunk,
+      dialog: Dialog.incoming(request, to, { contactHost: config.contactHost, trunk }).state,
     };
     call.state = "unacked";
     call.answeredAt = Date.now();
@@ -665,7 +733,7 @@ export class CallEngine {
     call.legs[side].gone = true;
     this.save(call);
     // The transfer sees this.
-    if (side === "c") return;
+    if (side === "c" || this.#replacing(call, side)) return;
     // While the call is set up the setup sees this. Before the ACK the caller
     // cannot be sent a BYE (RFC 3261 §15), so that waits for the ACK.
     if (call.state === "inviting" || (call.state === "unacked" && side === "b")) return;
@@ -691,7 +759,7 @@ export class CallEngine {
       return refuse({ status: 481, reason: "Call/Transaction Does Not Exist" });
     }
     if (result.status !== 200) return refuse(result);
-    this.dialog(call, side).refresh(request.headers.get("contact"));
+    this.refresh(call, side, request.headers.get("contact"));
     this.save(call);
     return reply(request, result, [
       ...request.headers.getAll("record-route").map((value) => ["Record-Route", value]),
@@ -705,8 +773,10 @@ export class CallEngine {
     if (call.state === "inviting") return reply(request, PENDING);
     const type = request.headers.get("content-type");
     const ok = () => reply(request, { status: 200, reason: "OK" });
-    // A call that we answered has nowhere to send it.
-    if (!call.legs[otherSide(side)]) return ok();
+    // A call that we answered has nowhere to send it, nor has one whose other
+    // side has hung up while a transfer replaces it.
+    const other = call.legs[otherSide(side)];
+    if (!other || other.gone) return ok();
     try {
       const response = await within(
         this.sendOn(call, otherSide(side), "INFO", {
@@ -818,7 +888,8 @@ export function createCall(configFn) {
      * `{ action: "forward", targets, media }` or
      * `{ action: "answer", media, onMedia }`, where a target is
      * `{ uri, auth? }`, `{ user }` or `{ trunk, number }`. An anonymous caller
-     * cannot use a trunk. The `auth` of a `{ uri }` target is not stored, so it
+     * cannot use a trunk. A `{ uri }` or `{ user }` target at an address of a
+     * trunk is not called: only `{ trunk }` reaches a carrier. The `auth` of a `{ uri }` target is not stored, so it
      * answers the challenge of the INVITE but none later in the dialog.
      *
      * A forward's `media` is "passthrough", the default, where RTP goes directly
@@ -826,8 +897,8 @@ export function createCall(configFn) {
      * `media` is the options of createMediaSession(), and `onMedia(session,
      * call)` runs once the caller has acknowledged, with this object as `call`.
      *
-     * A call moves to the next gateway after a 503 only. A gateway that does
-     * not answer, or whose TCP port is closed, uses up the time of the call,
+     * A call moves to the next gateway after a 503 or a send error only. A
+     * gateway that does not answer, or whose TCP port is closed, uses up the time of the call,
      * which gets 408; later calls try it last, as the health probes also
      * arrange.
      */

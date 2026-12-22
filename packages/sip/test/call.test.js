@@ -51,6 +51,12 @@ describe("an initial INVITE", () => {
     assert.equal(inviteProblem(headers({})), null);
   });
 
+  test("needs a From tag", () => {
+    for (const from of ["<sip:a@h>", "<sip:a@h>;tag=", "<sip:a@h;tag=1>"]) {
+      assert.equal(inviteProblem(headers({ from })).status, 400, from);
+    }
+  });
+
   test("needs From, To and an SDP offer", () => {
     assert.equal(inviteProblem(headers({ from: null })).status, 400);
     assert.equal(inviteProblem(headers({ to: null })).status, 400);
@@ -210,6 +216,10 @@ describe("targets", () => {
   test("a trunk number cannot redirect or add to a URI", () => {
     assert.equal(numberUser("+1 (555)"), null);
     assert.equal(numberUser("+1(555)*#"), "+1(555)*%23");
+    // Percent escapes could spell a number that the app did not see.
+    for (const bad of ["1%39005551234", "%2B19005551234", "1%40evil"]) {
+      assert.equal(numberUser(bad), null, bad);
+    }
     for (const bad of ["1@evil.test", "1;x=y", "1>", "1\r\n", "", "1".repeat(65), 15550000]) {
       assert.equal(numberUser(bad), null, String(bad));
     }

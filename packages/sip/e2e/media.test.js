@@ -537,6 +537,36 @@ describe("media", () => {
     assert.equal(records(callId).length, 1);
   });
 
+  test("goes on when the old party hangs up while a transfer rings", async () => {
+    const active = await connect();
+    const { callId } = active.call.sent;
+    const result = transfer(active, { uri: carol.uri });
+    const leg = await received(carol, "INVITE", callId);
+    const bye = fromCallee(bob, active, "BYE", 1);
+    assert.equal((await bob.waitResponse(bye)).status, 200);
+    bob.rtp.bye(active.toB);
+    await sleep(1500); // past a media check
+    noBye(alice, active);
+    answer(carol, leg);
+    assert.deepEqual(await result, { ok: true });
+    await talk({ toA: active.toA, toB: mediaOf(leg.body) }, carol);
+    noBye(alice, active);
+    await hangUp(active, carol);
+  });
+
+  test("ends the call when a transfer fails after the old party has hung up", async () => {
+    const active = await connect();
+    const { callId } = active.call.sent;
+    const result = transfer(active, { uri: carol.uri });
+    const leg = await received(carol, "INVITE", callId);
+    const bye = fromCallee(bob, active, "BYE", 1);
+    assert.equal((await bob.waitResponse(bye)).status, 200);
+    carol.reply(leg, 486, "Busy Here");
+    assert.equal((await result).status, 486);
+    await received(alice, "BYE", callId);
+    assert.equal((await record(callId)).reason, "callee hung up");
+  });
+
   test("counts a transfer to a trunk, and releases it on the next one", async () => {
     const active = await connect();
     const { callId } = active.call.sent;

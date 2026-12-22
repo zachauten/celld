@@ -3,7 +3,10 @@
 // Worker does with what sip() returns.
 import { DurableObject } from "cloudflare:workers";
 import { activeBindings, applyRegister, contactValues } from "./core/bindings.js";
+import { mayReach } from "./core/dialog.js";
 import { createAuthenticator } from "./core/digest.js";
+import { parseNameAddr, splitList } from "./core/headers.js";
+import { matchSource } from "./core/net.js";
 import { nextDue } from "./core/timers.js";
 
 const BINDINGS = "bindings";
@@ -26,6 +29,20 @@ async function hmac(secret, text) {
 }
 
 const random = () => hex(crypto.getRandomValues(new Uint8Array(16)));
+
+// Whether a REGISTER would bind its user to an address of a trunk.
+function atTrunk(request, trunks = []) {
+  const contacts = request.headers.getAll("contact")
+    .flatMap(splitList)
+    // "*" removes, and what cannot be read is 400.
+    .map((value) => parseNameAddr(value)?.uri)
+    .filter(Boolean);
+  if (!contacts.length) return false;
+  const { remoteAddress: destination, transport } = request;
+  const anyPort = transport === "tcp";
+  return trunks.some(({ sources }) => matchSource(destination, sources, { anyPort })) ||
+    !contacts.every((remoteTarget) => mayReach({ destination, remoteTarget }, trunks));
+}
 
 export function createRegistrar(configFn) {
   return class SipRegistrar extends DurableObject {
@@ -95,6 +112,13 @@ export function createRegistrar(configFn) {
       }
       if (!auth.ok) return request.createResponse(auth.status, auth.reason);
 
+      const { trunks, minExpires, maxExpires } = configFn(this.env);
+      // A binding at a carrier would make a call to this user a call to it.
+      if (atTrunk(request, trunks)) {
+        console.warn(`sip: refused a binding at a trunk aor=${this.ctx.id.name}`);
+        return request.createResponse(403, "Forbidden");
+      }
+
       const now = Date.now();
       // No await from this read to the write, so that no update is lost.
       const result = applyRegister(this.#bindings(), {
@@ -105,7 +129,8 @@ export function createRegistrar(configFn) {
         destination: request.remoteAddress,
         transport: request.transport,
         now,
-        minExpires: configFn(this.env).minExpires,
+        minExpires,
+        maxExpires,
       });
       if (result.status) {
         return request.createResponse(result.status, result.reason, result.headers);

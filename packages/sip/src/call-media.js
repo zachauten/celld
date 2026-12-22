@@ -56,6 +56,8 @@ async function open(engine, call, options) {
     if (!live.sessions.delete(session) || reason === "cell_evicted") return;
     // One that a transfer has not put in place yet is for that transfer to miss.
     if (session !== live.a && session !== live.b) return;
+    // Nor the media of a party that a transfer is replacing, unless it fails.
+    if (session === live.replacing) return;
     if (engine.alive(call)) engine.end(call, { reason: `media closed: ${reason}` });
   }));
   return session;
@@ -110,7 +112,9 @@ async function rebridge(live) {
 function intact(call) {
   const live = LIVE.get(call);
   if (!live || live.closed || !live.sessions.has(live.a)) return false;
-  return call.media === "answer" || live.sessions.has(live.b);
+  if (call.media === "answer" || live.sessions.has(live.b)) return true;
+  // A transfer can do without the party that it replaces.
+  return Boolean(live.replacing) && live.b === live.replacing;
 }
 
 // Offer the callee the codec of the caller first, so that the bridge can pass
@@ -268,8 +272,10 @@ export async function transfer(engine, call, target) {
 
   const live = liveOf(call);
   const config = engine.config;
+  const leases = new Set(call.leases);
   let session;
   let done = false;
+  live.replacing = live.b;
   try {
     session = await open(engine, call, offerOptions(live.a));
     const dialed = await engine.dial(call, [target], {
@@ -318,11 +324,14 @@ export async function transfer(engine, call, target) {
     if (dialed.leg.gone) failure ??= hungUp;
     if (failure) {
       live.b = before;
-      try {
-        await rebridge(live);
-      } catch (error) {
-        log(call, "bridge", error);
-        engine.end(call, { reason: "media failed" });
+      // With nothing left to bridge to, the call ends below.
+      if (!call.legs.b?.gone && (!before || live.sessions.has(before))) {
+        try {
+          await rebridge(live);
+        } catch (error) {
+          log(call, "bridge", error);
+          engine.end(call, { reason: "media failed" });
+        }
       }
       return no(failure);
     }
@@ -340,6 +349,7 @@ export async function transfer(engine, call, target) {
     log(call, "transfer", error);
     return no(engine.alive(call) ? { status: 500, reason: "Server Internal Error" } : OVER);
   } finally {
+    live.replacing = null;
     // Ending the call hangs up and closes everything itself.
     if (!done && engine.alive(call)) {
       drop(engine, call, session);
@@ -347,6 +357,13 @@ export async function transfer(engine, call, target) {
         engine.dropLeg(call, call.legs.c);
         delete call.legs.c;
         engine.save(call);
+      }
+      // Also the lease of a dial that threw.
+      engine.releaseAllBut(call, leases);
+      // The party that was to be replaced has left meanwhile.
+      const old = call.legs.b;
+      if (old && (old.gone || !live.sessions.has(live.b))) {
+        engine.end(call, { reason: old.gone ? "callee hung up" : "media_lost" });
       }
     }
   }

@@ -224,10 +224,13 @@ export class Peer {
     return this.waitFor((m) => isResponseTo(m, sent) && predicate(m), options);
   }
 
-  /** Answer an inbound request, as the callee or the carrier. */
+  /**
+   * Answer an inbound request, as the callee or the carrier. A null `toTag`
+   * adds none.
+   */
   reply(request, status, reason, { headers = [], body = "", toTag = token() } = {}) {
     let to = request.get("to");
-    if (status > 100 && !/;tag=/i.test(to)) to += `;tag=${toTag}`;
+    if (status > 100 && toTag !== null && !/;tag=/i.test(to)) to += `;tag=${toTag}`;
     const all = [
       ...request.getAll("via").map((via) => ["Via", via]),
       ["From", request.get("from")],

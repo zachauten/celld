@@ -53,23 +53,89 @@ export function parseAddress(text) {
 
 const toInt = (ipv4) => ipv4.split(".").reduce((n, octet) => n * 256 + Number(octet), 0);
 
-function matches(source, entry) {
+/** A host name or address written one way, to compare. */
+export function canonicalHost(host) {
+  const text = String(host).replace(/^\[(.*)\]$/, "$1").toLowerCase().replace(/\.$/, "");
+  const ip = normalizeIp(text);
+  if (ip) return ip;
+  // A resolver takes 3405803781 and 127.1 for addresses, and so does this.
+  try {
+    return new URL(`http://${text}`).hostname.replace(/\.$/, "");
+  } catch {
+    return text;
+  }
+}
+
+const isLoopback = (host) =>
+  (IPV4.test(host) && host.startsWith("127.")) || host === "::1" ||
+  host === "localhost" || host.endsWith(".localhost");
+
+const CIDR = /^([\d.]+)\/(\d{1,2})$/;
+
+/** The address and prefix length of an IPv4 CIDR, or null. */
+function parseCidr(entry) {
+  const [, base, bits] = CIDR.exec(entry) ?? [];
+  return base && IPV4.test(base) && Number(bits) <= 32 ? { base, bits: Number(bits) } : null;
+}
+
+function matches(source, entry, anyPort) {
   if (!entry.includes("/")) {
     const want = parseAddress(entry);
     return want !== null && want.ip === source.ip &&
-      (want.port === null || want.port === source.port);
+      (anyPort || want.port === null || want.port === source.port);
   }
-  const cidr = /^([\d.]+)\/(\d{1,2})$/.exec(entry);
-  if (!cidr || !IPV4.test(cidr[1]) || !IPV4.test(source.ip)) return false;
-  const bits = Number(cidr[2]);
-  if (bits > 32) return false;
+  const cidr = parseCidr(entry);
+  if (!cidr || !IPV4.test(source.ip)) return false;
   // A shift by 32 does nothing in JavaScript.
-  const mask = bits === 0 ? 0 : 0xffffffff << (32 - bits);
-  return ((toInt(source.ip) ^ toInt(cidr[1])) & mask) === 0;
+  const mask = cidr.bits === 0 ? 0 : 0xffffffff << (32 - cidr.bits);
+  return ((toInt(source.ip) ^ toInt(cidr.base)) & mask) === 0;
 }
 
-/** Whether a source address matches any entry: `ip`, `ip:port` or IPv4 CIDR. */
-export function matchSource(source, entries = []) {
+/**
+ * Whether a source address matches any entry: `ip`, `ip:port` or IPv4 CIDR.
+ * With `anyPort` the port of an entry does not count, which is for TCP, where
+ * the port of the peer is ephemeral.
+ */
+export function matchSource(source, entries = [], { anyPort = false } = {}) {
   const from = parseAddress(source);
-  return from !== null && entries.some((entry) => matches(from, entry));
+  return from !== null && entries.some((entry) => matches(from, entry, anyPort));
+}
+
+/**
+ * The names of the trunks that `host` and `port` are an address of, as a gateway
+ * or a source. The port counts only on loopback, where several services share
+ * one address. A host name is compared as written, not resolved.
+ */
+export function trunksAt({ host, port }, trunks = []) {
+  const want = canonicalHost(host);
+  const local = isLoopback(want);
+  const at = port ?? 5060;
+  const source = `${want.includes(":") ? `[${want}]` : want}:${at}`;
+  const isGateway = (gateway) =>
+    canonicalHost(gateway.host) === want && (!local || (gateway.port ?? 5060) === at);
+  return trunks
+    .filter(({ gateways = [], sources = [] }) =>
+      gateways.some(isGateway) || matchSource(source, sources, { anyPort: !local })
+    )
+    .map(({ name }) => name);
+}
+
+/** `config`, or an error for a trunk source that could never match. */
+export function checkTrunks(config) {
+  for (const { name, sources = [] } of config.trunks ?? []) {
+    if (!Array.isArray(sources)) {
+      throw new Error(`sip: trunk "${name}": sources must be a list`);
+    }
+    for (const entry of sources) {
+      const usable = typeof entry === "string" &&
+        (entry.includes("/") ? parseCidr(entry) : parseAddress(entry)) !== null;
+      if (!usable) {
+        throw new Error(
+          `sip: trunk "${name}": unsupported source ${JSON.stringify(entry)}: ` +
+            "use an IP address, ip:port or IPv4 CIDR",
+        );
+      }
+    }
+  }
+  return config;
 }

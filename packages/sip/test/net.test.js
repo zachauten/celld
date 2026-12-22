@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { matchSource, normalizeIp, parseAddress, splitHostPort } from "../src/core/net.js";
+import {
+  canonicalHost,
+  checkTrunks,
+  matchSource,
+  normalizeIp,
+  parseAddress,
+  splitHostPort,
+  trunksAt,
+} from "../src/core/net.js";
 
 describe("parseAddress", () => {
   test("reads the forms that the runtime formats", () => {
@@ -86,4 +94,51 @@ describe("matchSource", () => {
     assert.ok(!matchSource("", ["0.0.0.0/0"]));
     assert.ok(!matchSource(undefined, ["0.0.0.0/0"]));
   });
+});
+
+test("matches ip:port over TCP on any port, as a peer's is ephemeral", () => {
+  const entries = ["203.0.113.9:5060"];
+  assert.ok(matchSource("203.0.113.9:49152", entries, { anyPort: true }));
+  assert.ok(!matchSource("203.0.113.10:49152", entries, { anyPort: true }));
+});
+
+test("writes a host one way", () => {
+  for (const host of ["203.0.113.5", "3405803781", "203.0.28933", "[::ffff:203.0.113.5]"]) {
+    assert.equal(canonicalHost(host), "203.0.113.5", host);
+  }
+  assert.equal(canonicalHost("GW.Example.NET."), "gw.example.net");
+  assert.equal(canonicalHost("[2001:DB8:0::1]"), "2001:db8::1");
+});
+
+describe("trunksAt", () => {
+  const trunks = [
+    { name: "named", gateways: [{ host: "GW.example.net", port: 5080 }] },
+    { name: "ranged", sources: ["203.0.113.0/24", "198.51.100.7:5070"] },
+    { name: "local", gateways: [{ host: "127.0.0.1", port: 6000 }], sources: ["127.0.0.1:6001"] },
+  ];
+  const at = (host, port) => trunksAt({ host, port }, trunks);
+
+  test("knows a gateway and a source on any port", () => {
+    assert.deepEqual(at("gw.example.net.", 9999), ["named"]);
+    assert.deepEqual(at("203.0.113.200", 1), ["ranged"]);
+    assert.deepEqual(at("198.51.100.7", 5060), ["ranged"]);
+    assert.deepEqual(at("gw2.example.net", 5080), []);
+  });
+
+  test("tells ports apart on loopback, where services share an address", () => {
+    assert.deepEqual(at("127.0.0.1", 6000), ["local"]);
+    assert.deepEqual(at("127.0.0.1", 6001), ["local"]);
+    assert.deepEqual(at("127.0.0.1", 6002), []);
+  });
+});
+
+test("refuses a source that it could never match", () => {
+  const config = (source) => ({ trunks: [{ name: "t", sources: ["10.0.0.1", source] }] });
+  for (const good of ["1.2.3.4:5060", "10.0.0.0/8", "2001:db8::1", "[2001:db8::1]:5060"]) {
+    assert.doesNotThrow(() => checkTrunks(config(good)), good);
+  }
+  for (const bad of ["2001:db8::/32", "gw.example.net", "10.0.0.0/33", "", 5]) {
+    assert.throws(() => checkTrunks(config(bad)), /sip: trunk "t": unsupported source/, `${bad}`);
+  }
+  assert.throws(() => checkTrunks({ trunks: [{ name: "t", sources: "10.0.0.1" }] }), /sources/);
 });
