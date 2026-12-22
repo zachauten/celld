@@ -13,7 +13,7 @@
 //!
 //! Zero dependencies, zero I/O, no async, no clocks (timestamps passed as `now_ms`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 
 /// Supported SIP transports.
@@ -21,12 +21,28 @@ use std::net::{IpAddr, SocketAddr};
 pub enum SipTransport {
     Udp,
     Tcp,
+    Tls,
 }
 
 impl SipTransport {
     #[inline]
     pub fn is_reliable(self) -> bool {
-        matches!(self, Self::Tcp)
+        matches!(self, Self::Tcp | Self::Tls)
+    }
+
+    /// The port of a URI that names none (RFC 3261 §19.1.2).
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Udp | Self::Tcp => 5060,
+            Self::Tls => 5061,
+        }
+    }
+
+    /// Parse a `transport` parameter or option.
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Udp, Self::Tcp, Self::Tls]
+            .into_iter()
+            .find(|transport| name.eq_ignore_ascii_case(transport.as_str()))
     }
 
     #[inline]
@@ -34,6 +50,7 @@ impl SipTransport {
         match self {
             Self::Udp => "udp",
             Self::Tcp => "tcp",
+            Self::Tls => "tls",
         }
     }
 }
@@ -270,7 +287,7 @@ pub fn response_target(
     source: SocketAddr,
 ) -> ResponseTarget {
     match transport {
-        SipTransport::Tcp => {
+        SipTransport::Tcp | SipTransport::Tls => {
             if let Some(id) = conn_id {
                 ResponseTarget::SameConnection(id)
             } else {
@@ -293,108 +310,172 @@ pub fn response_target(
     }
 }
 
-/// Target resolution for outbound requests (RFC 3261 §18.1.1, RFC 3263 simplified).
+/// Where an outbound request should go, before any DNS lookup (RFC 3263).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestTarget {
+    /// A domain or an IP address, without brackets.
     pub host: String,
-    pub port: u16,
-    pub transport: SipTransport,
+    /// The port, if the URI names one.
+    pub port: Option<u16>,
+    /// The transport, if the URI or the application names one.
+    pub transport: Option<SipTransport>,
+    /// Too long for UDP, so TCP is better (RFC 3261 §18.1.1).
+    pub large: bool,
 }
 
-/// Resolve destination address and transport for an outbound request.
+/// One address to send a request to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hop {
+    pub addr: SocketAddr,
+    pub transport: SipTransport,
+    /// The host the application asked for. A TLS certificate must be valid for
+    /// this name, and not for one that an SRV record substituted.
+    pub domain: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TargetError {
+    InvalidUri(String),
+    UnknownTransport(String),
+    /// A `sips:` request must not leave without encryption.
+    PlaintextSips(SipTransport),
+}
+
+impl std::fmt::Display for TargetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidUri(uri) => write!(f, "cannot send to {uri:?}: not a SIP URI or HOST[:PORT]"),
+            Self::UnknownTransport(name) => {
+                write!(f, "SIP transport {name:?} is not supported: use udp, tcp or tls")
+            }
+            Self::PlaintextSips(transport) => write!(
+                f,
+                "a sips: request requires tls and cannot be sent over {}",
+                transport.as_str()
+            ),
+        }
+    }
+}
+
+/// Requests longer than this leave over TCP (RFC 3261 §18.1.1).
+pub const MAX_UDP_REQUEST_BYTES: usize = 1300;
+
+/// Decide the host, port and transport of an outbound request.
+///
+/// `explicit_dest` is the application's choice, as a URI or `HOST[:PORT]`. A
+/// `sips:` request URI requires TLS whatever the destination says.
 pub fn request_target(
     explicit_dest: Option<&str>,
     top_route_uri: Option<&str>,
     request_uri: &str,
     forced_transport: Option<SipTransport>,
     message_len: usize,
-) -> RequestTarget {
-    let target_uri = explicit_dest
-        .or(top_route_uri)
-        .unwrap_or(request_uri);
-
-    let (host, port, transport_param) = parse_sip_uri_target(target_uri);
-
-    let transport = if let Some(t) = forced_transport {
-        t
-    } else if let Some(p) = transport_param {
-        if p.eq_ignore_ascii_case("tcp") {
-            SipTransport::Tcp
-        } else {
-            SipTransport::Udp
+) -> Result<RequestTarget, TargetError> {
+    let uri = explicit_dest.or(top_route_uri).unwrap_or(request_uri);
+    let target = parse_sip_uri_target(uri)?;
+    let secure = target.secure || header_uri(request_uri).is_some_and(|(secure, _)| secure);
+    let transport = match (forced_transport, target.transport) {
+        (Some(SipTransport::Tls), _) => Some(SipTransport::Tls),
+        (Some(forced), _) if secure => return Err(TargetError::PlaintextSips(forced)),
+        // `sips:` with `transport=tcp` means TLS over TCP (RFC 3261 §26.2.2).
+        (None, Some(SipTransport::Udp)) if secure => {
+            return Err(TargetError::PlaintextSips(SipTransport::Udp));
         }
-    } else if message_len > 1300 {
-        // RFC 3261 §18.1.1: switch to TCP if message is larger than MTU - 200
-        SipTransport::Tcp
-    } else {
-        SipTransport::Udp
+        (None, _) if secure => Some(SipTransport::Tls),
+        (forced, named) => forced.or(named),
     };
-
-    RequestTarget {
-        host,
-        port: port.unwrap_or(5060),
+    Ok(RequestTarget {
+        host: target.host,
+        port: target.port,
         transport,
+        large: message_len > MAX_UDP_REQUEST_BYTES,
+    })
+}
+
+struct UriTarget {
+    secure: bool,
+    host: String,
+    port: Option<u16>,
+    transport: Option<SipTransport>,
+}
+
+/// Strip a name-addr down to its URI, and the scheme from that. The flag is
+/// true for `sips:`. `None` when there is no SIP scheme.
+fn header_uri(value: &str) -> Option<(bool, &str)> {
+    let uri = strip_name_addr(value);
+    let (scheme, rest) = uri.split_once(':')?;
+    if scheme.eq_ignore_ascii_case("sips") {
+        Some((true, rest))
+    } else if scheme.eq_ignore_ascii_case("sip") {
+        Some((false, rest))
+    } else {
+        None
     }
 }
 
-fn parse_sip_uri_target(uri: &str) -> (String, Option<u16>, Option<String>) {
-    let mut trimmed = uri.trim();
-    if let Some(start) = trimmed.find('<') {
-        if let Some(end) = trimmed[start + 1..].find('>') {
-            trimmed = &trimmed[start + 1..start + 1 + end];
-        }
+fn strip_name_addr(value: &str) -> &str {
+    let value = value.trim();
+    match value.split_once('<') {
+        Some((_, tail)) => tail.split('>').next().unwrap_or(tail).trim(),
+        None => value,
     }
-    let without_scheme = trimmed
-        .strip_prefix("sip:")
-        .or_else(|| trimmed.strip_prefix("SIP:"))
-        .or_else(|| trimmed.strip_prefix("sips:"))
-        .or_else(|| trimmed.strip_prefix("SIPS:"))
-        .unwrap_or(trimmed);
+}
 
-    let (user_host_port, params) = match without_scheme.split_once(';') {
-        Some((uhp, p)) => (uhp, Some(p)),
-        None => (without_scheme, None),
-    };
+fn parse_sip_uri_target(value: &str) -> Result<UriTarget, TargetError> {
+    let invalid = || TargetError::InvalidUri(value.to_string());
+    let (secure, uri) = header_uri(value).unwrap_or((false, strip_name_addr(value)));
+    let uri = uri.split('?').next().unwrap_or(uri);
+    // A user part may contain `;`, but never an unescaped `@`.
+    let host_and_params = uri.rsplit_once('@').map_or(uri, |(_, tail)| tail);
+    let (host_port, params) = host_and_params
+        .split_once(';')
+        .unwrap_or((host_and_params, ""));
 
-    let host_port = match user_host_port.split_once('@') {
-        Some((_, hp)) => hp,
-        None => user_host_port,
-    };
-
-    let (host, port) = if host_port.starts_with('[') {
-        if let Some(close) = host_port.find(']') {
-            let h = &host_port[1..close];
-            let rest = &host_port[close + 1..];
-            let p = rest.strip_prefix(':').and_then(|p_str| p_str.parse::<u16>().ok());
-            (h.to_string(), p)
-        } else {
-            (host_port.to_string(), None)
+    let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+        let (host, port) = rest.split_once(']').ok_or_else(invalid)?;
+        host.parse::<std::net::Ipv6Addr>().map_err(|_| invalid())?;
+        match port {
+            "" => (host, None),
+            _ => (host, Some(port.strip_prefix(':').ok_or_else(invalid)?)),
         }
-    } else if let Some(colon) = host_port.rfind(':') {
-        let (h, p_str) = host_port.split_at(colon);
-        if h.contains(':') {
-            // Unbracketed IPv6 address without port
-            (host_port.to_string(), None)
-        } else {
-            let p = p_str[1..].parse::<u16>().ok();
-            (h.to_string(), p)
-        }
+    } else if host_port.parse::<std::net::Ipv6Addr>().is_ok() {
+        (host_port, None)
     } else {
-        (host_port.to_string(), None)
+        match host_port.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (host_port, None),
+        }
     };
-
+    if host.is_empty() || host.contains(['/', ' ']) {
+        return Err(invalid());
+    }
+    let port = match port {
+        // `parse` alone would accept a leading `+`.
+        Some(port) if port.bytes().all(|b| b.is_ascii_digit()) => {
+            Some(port.parse().ok().filter(|p| *p != 0).ok_or_else(invalid)?)
+        }
+        Some(_) => return Err(invalid()),
+        None => None,
+    };
     let mut transport = None;
-    if let Some(param_str) = params {
-        for param in param_str.split(';') {
-            if let Some((k, v)) = param.split_once('=') {
-                if k.trim().eq_ignore_ascii_case("transport") {
-                    transport = Some(v.trim().to_string());
-                }
-            }
+    for param in params.split(';') {
+        let Some((name, value)) = param.split_once('=') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("transport") {
+            let value = value.trim();
+            transport = Some(
+                SipTransport::from_name(value)
+                    .ok_or_else(|| TargetError::UnknownTransport(value.to_string()))?,
+            );
         }
     }
-
-    (host, port, transport)
+    Ok(UriTarget {
+        secure,
+        host: host.to_string(),
+        port,
+        transport,
+    })
 }
 
 /// Split a comma-joined header value into its entries (RFC 3261 §7.3.1).
@@ -538,6 +619,38 @@ pub fn format_tag(entropy: [u8; 8]) -> String {
     out
 }
 
+/// When each transaction next has something to do, so that a tick costs only as
+/// much as the transactions that are due.
+#[derive(Default)]
+struct Wakeups(BTreeSet<(u64, u64)>);
+
+impl Wakeups {
+    /// Move `tx_id` from its last wake-up, kept in `scheduled`, to `at_ms`.
+    fn set(&mut self, tx_id: u64, scheduled: &mut u64, at_ms: u64) {
+        if *scheduled != at_ms {
+            self.0.remove(&(*scheduled, tx_id));
+            *scheduled = at_ms;
+        }
+        self.0.insert((at_ms, tx_id));
+    }
+
+    fn remove(&mut self, tx_id: u64, scheduled: u64) {
+        self.0.remove(&(scheduled, tx_id));
+    }
+
+    /// Transactions that are due, in the order of their timers.
+    fn due(&self, now_ms: u64) -> Vec<u64> {
+        self.0
+            .range(..=(now_ms, u64::MAX))
+            .map(|(_, tx_id)| *tx_id)
+            .collect()
+    }
+}
+
+fn earliest(timers: impl IntoIterator<Item = Option<u64>>) -> u64 {
+    timers.into_iter().flatten().min().unwrap_or(u64::MAX)
+}
+
 // ---------------------------------------------------------------------------
 // Server Transactions (RFC 3261 §17.2, RFC 6026)
 // ---------------------------------------------------------------------------
@@ -634,12 +747,26 @@ struct ServerTx {
     timed_out: bool,
     /// The ACK for a 2xx arrived.
     acked: bool,
+    wake_at_ms: u64,
+}
+
+impl ServerTx {
+    fn schedule(&mut self, wakeups: &mut Wakeups) {
+        let at_ms = earliest([
+            self.auto_100_deadline_ms,
+            self.next_refresh_ms,
+            self.next_timer_g_ms,
+            Some(self.timer_deadline_ms),
+        ]);
+        wakeups.set(self.id, &mut self.wake_at_ms, at_ms);
+    }
 }
 
 pub struct ServerTransactions {
     next_id: u64,
     table: BTreeMap<ServerTxKey, ServerTx>,
     by_id: BTreeMap<u64, ServerTxKey>,
+    wakeups: Wakeups,
     max_entries: usize,
     timeout_ms: u64,
     max_ring_ms: u64,
@@ -651,6 +778,7 @@ impl ServerTransactions {
             next_id: 1,
             table: BTreeMap::new(),
             by_id: BTreeMap::new(),
+            wakeups: Wakeups::default(),
             max_entries: if max_entries == 0 {
                 DEFAULT_MAX_SERVER_TRANSACTIONS
             } else {
@@ -707,11 +835,13 @@ impl ServerTransactions {
                     ServerTxState::Completed => {
                         // Absorbed ACK for non-2xx final response
                         tx.state = ServerTxState::Terminated;
+                        tx.next_timer_g_ms = None;
                         tx.timer_deadline_ms = if transport.is_reliable() {
                             now_ms
                         } else {
                             now_ms + DEFAULT_T4_MS
                         };
+                        tx.schedule(&mut self.wakeups);
                         return ServerTxRequestOutcome::AckAbsorbed;
                     }
                     ServerTxState::Accepted => {
@@ -784,7 +914,7 @@ impl ServerTransactions {
             (ServerTxState::Trying, None)
         };
 
-        let tx = ServerTx {
+        let mut tx = ServerTx {
             id: tx_id,
             key: key.clone(),
             kind,
@@ -800,7 +930,9 @@ impl ServerTransactions {
             next_refresh_ms: None,
             timed_out: false,
             acked: false,
+            wake_at_ms: 0,
         };
+        tx.schedule(&mut self.wakeups);
 
         self.table.insert(key.clone(), tx);
         self.by_id.insert(tx_id, key);
@@ -867,7 +999,9 @@ impl ServerTransactions {
                     // 3xx - 6xx final response
                     tx.state = ServerTxState::Completed;
                     tx.auto_100_deadline_ms = None;
-                    if tx.transport.is_reliable() {
+                    // A challenge goes out once per INVITE received. Its source may
+                    // be invented, and would get every repeat.
+                    if tx.transport.is_reliable() || matches!(status_code, 401 | 407) {
                         tx.next_timer_g_ms = None;
                     } else {
                         tx.timer_g_interval_ms = DEFAULT_T1_MS;
@@ -891,6 +1025,7 @@ impl ServerTransactions {
             }
         }
 
+        tx.schedule(&mut self.wakeups);
         ServerTxResponseOutcome::Send {
             target,
             response: response_bytes,
@@ -916,7 +1051,10 @@ impl ServerTransactions {
         let mut effects = Vec::new();
         let mut terminated_ids = Vec::new();
 
-        for tx in self.table.values_mut() {
+        for tx_id in self.wakeups.due(now_ms) {
+            let Some(tx) = self.by_id.get(&tx_id).and_then(|key| self.table.get_mut(key)) else {
+                continue;
+            };
             // Auto 100 Trying for INVITE
             if let Some(deadline) = tx.auto_100_deadline_ms {
                 if now_ms >= deadline {
@@ -975,6 +1113,7 @@ impl ServerTransactions {
                     tx.next_refresh_ms = None;
                     tx.timer_deadline_ms = now_ms + DEFAULT_TIMER_H_MS;
                     effects.push(ServerTxEffect::TimedOut { tx_id: tx.id });
+                    tx.schedule(&mut self.wakeups);
                     continue;
                 }
                 if tx.state == ServerTxState::Accepted && !tx.acked {
@@ -982,7 +1121,10 @@ impl ServerTransactions {
                 }
                 effects.push(ServerTxEffect::Terminated { tx_id: tx.id });
                 terminated_ids.push((tx.id, tx.key.clone()));
+                self.wakeups.remove(tx.id, tx.wake_at_ms);
+                continue;
             }
+            tx.schedule(&mut self.wakeups);
         }
 
         for (id, key) in terminated_ids {
@@ -1028,13 +1170,16 @@ pub struct ClientRequest {
     pub method: String,
     pub call_id: String,
     pub cseq: u32,
-    pub target: RequestTarget,
+    pub target: Hop,
     pub bytes: Vec<u8>,
     /// How long an INVITE may ring, counted from the start.
     pub ring_timeout_ms: Option<u64>,
     /// The request belongs to an existing call. Giving up a re-INVITE must not
     /// end that call.
     pub in_dialog: bool,
+    /// Report [`ClientTxEffect::Unanswered`] when there is no response at all by
+    /// then, because there is another server to try.
+    pub failover_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1048,29 +1193,34 @@ pub enum ClientTxResponseOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClientTxEffect {
     SendRequest {
-        target: RequestTarget,
+        target: Hop,
         request: Vec<u8>,
     },
     SendAck {
-        target: RequestTarget,
+        target: Hop,
         request: Vec<u8>,
         response: Vec<u8>,
     },
     /// Send a CANCEL for this INVITE, as a transaction of its own.
     SendCancel {
-        target: RequestTarget,
+        target: Hop,
         invite: Vec<u8>,
     },
     /// A 2xx that nobody wants: ACK it and, if `bye`, hang up, so that the far
     /// end is not left in a call with no one.
     DiscardAnswer {
         tx_id: u64,
-        target: RequestTarget,
+        target: Hop,
         invite: Vec<u8>,
         response: Vec<u8>,
         bye: bool,
     },
     Timeout {
+        tx_id: u64,
+    },
+    /// The server has not reacted within `failover_ms`. The transaction goes on
+    /// until the executor gives it up with [`ClientTransactions::abandon`].
+    Unanswered {
         tx_id: u64,
     },
     Terminated {
@@ -1091,7 +1241,7 @@ enum Cancel {
 struct Answer {
     to_tag: String,
     response: Vec<u8>,
-    ack: Option<(RequestTarget, Vec<u8>)>,
+    ack: Option<(Hop, Vec<u8>)>,
     discarded: bool,
 }
 
@@ -1102,7 +1252,7 @@ struct ClientTx {
     id: u64,
     kind: ClientTxKind,
     state: ClientTxState,
-    target: RequestTarget,
+    target: Hop,
     request_bytes: Vec<u8>,
     dialog: (String, u32),
     in_dialog: bool,
@@ -1112,10 +1262,21 @@ struct ClientTx {
     answers: Vec<Answer>,
     retransmit_interval_ms: u64,
     next_retransmit_ms: Option<u64>,
+    failover_at_ms: Option<u64>,
     deadline_ms: u64,
+    wake_at_ms: u64,
 }
 
 impl ClientTx {
+    fn schedule(&mut self, wakeups: &mut Wakeups) {
+        let at_ms = earliest([
+            self.next_retransmit_ms,
+            self.failover_at_ms,
+            Some(self.deadline_ms),
+        ]);
+        wakeups.set(self.id, &mut self.wake_at_ms, at_ms);
+    }
+
     fn send_cancel(&mut self, now_ms: u64) -> ClientTxEffect {
         self.cancel = Cancel::Sent;
         // Time for the 487 to arrive.
@@ -1225,11 +1386,63 @@ impl ClientTx {
             )
         }
     }
+
+    fn on_response(
+        &mut self,
+        status_code: u16,
+        to_tag: &str,
+        response_bytes: Vec<u8>,
+        now_ms: u64,
+    ) -> (ClientTxResponseOutcome, Option<ClientTxEffect>) {
+        if status_code < 200 {
+            return self.on_provisional(status_code, response_bytes, now_ms);
+        }
+        if self.kind == ClientTxKind::Invite && status_code < 300 {
+            return self.on_answer(to_tag, response_bytes, now_ms);
+        }
+        if self.state == ClientTxState::Accepted {
+            return (ClientTxResponseOutcome::Absorbed, None);
+        }
+
+        let first = self.state != ClientTxState::Completed;
+        self.state = ClientTxState::Completed;
+        self.next_retransmit_ms = None;
+        let mut effect = None;
+        let linger_ms = match self.kind {
+            ClientTxKind::Invite => {
+                // RFC 3261 §17.1.1.3: the transaction acknowledges a non-2xx itself.
+                effect = Some(ClientTxEffect::SendAck {
+                    target: self.target.clone(),
+                    request: self.request_bytes.clone(),
+                    response: response_bytes.clone(),
+                });
+                DEFAULT_TIMER_H_MS // Timer D
+            }
+            ClientTxKind::NonInvite => DEFAULT_T4_MS, // Timer K
+        };
+        if first {
+            self.deadline_ms = if self.target.transport.is_reliable() {
+                now_ms
+            } else {
+                now_ms + linger_ms
+            };
+        }
+        let outcome = if first && self.cancel == Cancel::No {
+            ClientTxResponseOutcome::Final {
+                tx_id: self.id,
+                response: response_bytes,
+            }
+        } else {
+            ClientTxResponseOutcome::Absorbed
+        };
+        (outcome, effect)
+    }
 }
 
 pub struct ClientTransactions {
     table: BTreeMap<ClientTxKey, ClientTx>,
     by_id: BTreeMap<u64, ClientTxKey>,
+    wakeups: Wakeups,
     invite_by_dialog: BTreeMap<(String, u32), u64>,
     max_entries: usize,
 }
@@ -1239,6 +1452,7 @@ impl ClientTransactions {
         Self {
             table: BTreeMap::new(),
             by_id: BTreeMap::new(),
+            wakeups: Wakeups::default(),
             invite_by_dialog: BTreeMap::new(),
             max_entries: if max_entries == 0 {
                 DEFAULT_MAX_SERVER_TRANSACTIONS
@@ -1298,7 +1512,7 @@ impl ClientTransactions {
             self.invite_by_dialog.insert(dialog.clone(), tx_id);
         }
 
-        let tx = ClientTx {
+        let mut tx = ClientTx {
             id: tx_id,
             kind,
             state,
@@ -1312,9 +1526,12 @@ impl ClientTransactions {
             answers: Vec::new(),
             retransmit_interval_ms,
             next_retransmit_ms,
+            failover_at_ms: request.failover_ms.map(|after| now_ms + after),
             deadline_ms: now_ms
                 + ring_timeout_ms.unwrap_or(u64::MAX).min(DEFAULT_TIMER_H_MS),
+            wake_at_ms: 0,
         };
+        tx.schedule(&mut self.wakeups);
         self.table.insert(key.clone(), tx);
         self.by_id.insert(tx_id, key);
         Ok(())
@@ -1324,11 +1541,11 @@ impl ClientTransactions {
     /// provisional response if there has been none. Other methods cannot be
     /// cancelled (RFC 3261 §9.1).
     pub fn cancel(&mut self, tx_id: u64, now_ms: u64) -> Option<ClientTxEffect> {
-        let tx = self.get_mut(tx_id)?;
+        let tx = self.table.get_mut(self.by_id.get(&tx_id)?)?;
         if tx.kind != ClientTxKind::Invite {
             return None;
         }
-        match tx.state {
+        let effect = match tx.state {
             ClientTxState::Calling if tx.cancel == Cancel::No => {
                 tx.cancel = Cancel::Wanted;
                 // However short the ring limit was, a phone that reacts late must
@@ -1349,7 +1566,33 @@ impl ClientTransactions {
                 Some(tx.discard(response, true))
             }
             _ => None,
+        };
+        tx.schedule(&mut self.wakeups);
+        effect
+    }
+
+    /// Stop waiting for this server, because another one is tried or the
+    /// connection failed. A late answer from it is hung up.
+    pub fn abandon(&mut self, tx_id: u64, now_ms: u64) -> Option<ClientTxEffect> {
+        let tx = self.table.get_mut(self.by_id.get(&tx_id)?)?;
+        if tx.kind == ClientTxKind::Invite {
+            return self.cancel(tx_id, now_ms);
         }
+        if tx.state == ClientTxState::Trying || tx.state == ClientTxState::Proceeding {
+            tx.state = ClientTxState::Completed;
+            tx.next_retransmit_ms = None;
+            tx.deadline_ms = now_ms;
+            tx.schedule(&mut self.wakeups);
+        }
+        None
+    }
+
+    /// Whether the server has sent nothing at all yet.
+    pub fn is_unanswered(&self, tx_id: u64) -> bool {
+        self.by_id
+            .get(&tx_id)
+            .and_then(|key| self.table.get(key))
+            .is_some_and(|tx| matches!(tx.state, ClientTxState::Calling | ClientTxState::Trying))
     }
 
     /// Remember the application's ACK for a 2xx, to resend if the 2xx repeats.
@@ -1359,7 +1602,7 @@ impl ClientTransactions {
         call_id: &str,
         cseq: u32,
         to_tag: &str,
-        target: RequestTarget,
+        target: Hop,
         bytes: Vec<u8>,
     ) {
         let dialog = (call_id.to_string(), cseq);
@@ -1391,47 +1634,9 @@ impl ClientTransactions {
         let Some(tx) = self.table.get_mut(&key) else {
             return (ClientTxResponseOutcome::Absorbed, None);
         };
-        if status_code < 200 {
-            return tx.on_provisional(status_code, response_bytes, now_ms);
-        }
-        if tx.kind == ClientTxKind::Invite && status_code < 300 {
-            return tx.on_answer(to_tag, response_bytes, now_ms);
-        }
-        if tx.state == ClientTxState::Accepted {
-            return (ClientTxResponseOutcome::Absorbed, None);
-        }
-
-        let first = tx.state != ClientTxState::Completed;
-        tx.state = ClientTxState::Completed;
-        let mut effect = None;
-        let linger_ms = match tx.kind {
-            ClientTxKind::Invite => {
-                // RFC 3261 §17.1.1.3: the transaction acknowledges a non-2xx itself.
-                effect = Some(ClientTxEffect::SendAck {
-                    target: tx.target.clone(),
-                    request: tx.request_bytes.clone(),
-                    response: response_bytes.clone(),
-                });
-                DEFAULT_TIMER_H_MS // Timer D
-            }
-            ClientTxKind::NonInvite => DEFAULT_T4_MS, // Timer K
-        };
-        if first {
-            tx.deadline_ms = if tx.target.transport.is_reliable() {
-                now_ms
-            } else {
-                now_ms + linger_ms
-            };
-        }
-        let outcome = if first && tx.cancel == Cancel::No {
-            ClientTxResponseOutcome::Final {
-                tx_id: tx.id,
-                response: response_bytes,
-            }
-        } else {
-            ClientTxResponseOutcome::Absorbed
-        };
-        (outcome, effect)
+        let reaction = tx.on_response(status_code, to_tag, response_bytes, now_ms);
+        tx.schedule(&mut self.wakeups);
+        reaction
     }
 
     /// Advance time, running request retransmissions and timeout checks.
@@ -1439,7 +1644,10 @@ impl ClientTransactions {
         let mut effects = Vec::new();
         let mut terminated = Vec::new();
 
-        for tx in self.table.values_mut() {
+        for tx_id in self.wakeups.due(now_ms) {
+            let Some(tx) = self.by_id.get(&tx_id).and_then(|key| self.table.get_mut(key)) else {
+                continue;
+            };
             let waiting = matches!(
                 tx.state,
                 ClientTxState::Calling | ClientTxState::Trying | ClientTxState::Proceeding
@@ -1457,7 +1665,17 @@ impl ClientTransactions {
                 }
             }
 
+            if tx.failover_at_ms.is_some_and(|at| now_ms >= at) {
+                tx.failover_at_ms = None;
+                let unanswered =
+                    matches!(tx.state, ClientTxState::Calling | ClientTxState::Trying);
+                if unanswered && tx.cancel == Cancel::No {
+                    effects.push(ClientTxEffect::Unanswered { tx_id: tx.id });
+                }
+            }
+
             if now_ms < tx.deadline_ms {
+                tx.schedule(&mut self.wakeups);
                 continue;
             }
             if waiting && tx.cancel == Cancel::No {
@@ -1472,9 +1690,11 @@ impl ClientTransactions {
                         tx.cancel = Cancel::Wanted;
                         tx.deadline_ms = now_ms + DEFAULT_TIMER_H_MS;
                     }
+                    tx.schedule(&mut self.wakeups);
                     continue;
                 }
             }
+            self.wakeups.remove(tx.id, tx.wake_at_ms);
             effects.push(ClientTxEffect::Terminated { tx_id: tx.id });
             terminated.push(tx.id);
         }

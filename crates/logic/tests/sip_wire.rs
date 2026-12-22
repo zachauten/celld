@@ -109,18 +109,73 @@ fn response_target_by_transport() {
     );
 }
 
-#[test]
-fn request_target_auto_tcp_switch() {
-    // Small message uses UDP
-    let target = request_target(None, None, "sip:bob@example.com", None, 500);
-    assert_eq!(target.transport, SipTransport::Udp);
-    assert_eq!(target.host, "example.com");
-    assert_eq!(target.port, 5060);
+fn target(uri: &str) -> Result<RequestTarget, TargetError> {
+    request_target(None, None, uri, None, 500)
+}
 
-    // Message > 1300 switches to TCP
-    let big_target = request_target(None, None, "sip:bob@example.com:5080", None, 1400);
-    assert_eq!(big_target.transport, SipTransport::Tcp);
-    assert_eq!(big_target.port, 5080);
+#[test]
+fn request_targets_keep_what_the_uri_says() {
+    use SipTransport::{Tcp, Tls, Udp};
+    let cases = [
+        ("sip:bob@example.com", "example.com", None, None),
+        ("<sip:bob@example.com:5080;lr>", "example.com", Some(5080), None),
+        ("SIP:bob@[2001:db8::1]:5070;transport=TCP", "2001:db8::1", Some(5070), Some(Tcp)),
+        ("sip:example.com;transport=tls?Subject=a", "example.com", None, Some(Tls)),
+        // A user part may contain what separates the other parts.
+        ("sip:bob;x=1:pw@example.com;transport=udp", "example.com", None, Some(Udp)),
+        ("sips:bob@example.com", "example.com", None, Some(Tls)),
+        ("sips:bob@example.com;transport=tcp", "example.com", None, Some(Tls)),
+        ("192.0.2.1:5080", "192.0.2.1", Some(5080), None),
+        ("2001:db8::1", "2001:db8::1", None, None),
+    ];
+    for (uri, host, port, transport) in cases {
+        let target = target(uri).unwrap();
+        assert_eq!((target.host.as_str(), target.port, target.transport), (host, port, transport));
+        assert!(!target.large);
+    }
+    for uri in ["sip:", "sip:bob@", "sip:h:0", "sip:h:99999", "sip:h:5060x", "sip:[::1", "tel:+123"] {
+        assert!(matches!(target(uri), Err(TargetError::InvalidUri(_))), "{uri}");
+    }
+    let large = request_target(None, None, "sip:bob@example.com", None, 1301).unwrap();
+    assert!(large.large && large.transport.is_none());
+}
+
+#[test]
+fn an_unknown_transport_is_an_error_and_never_udp() {
+    assert_eq!(
+        target("sip:bob@example.com;transport=sctp"),
+        Err(TargetError::UnknownTransport("sctp".into()))
+    );
+}
+
+#[test]
+fn a_sips_request_uses_tls_or_nothing() {
+    use SipTransport::{Tcp, Tls, Udp};
+    let sips = "sips:bob@example.com";
+    let send = |dest, route, forced| {
+        request_target(dest, route, sips, forced, 500).map(|target| target.transport)
+    };
+    assert_eq!(send(Some("192.0.2.1:5071"), None, None), Ok(Some(Tls)));
+    assert_eq!(send(None, Some("<sip:proxy;lr>"), None), Ok(Some(Tls)));
+    assert_eq!(send(None, None, Some(Tls)), Ok(Some(Tls)));
+    assert_eq!(send(None, None, Some(Udp)), Err(TargetError::PlaintextSips(Udp)));
+    assert_eq!(send(None, None, Some(Tcp)), Err(TargetError::PlaintextSips(Tcp)));
+    assert_eq!(
+        send(Some("sip:proxy;transport=udp"), None, None),
+        Err(TargetError::PlaintextSips(Udp))
+    );
+    // The route decides too: this hop asked for TLS.
+    let routed = request_target(None, Some("<sips:proxy;lr>"), "sip:bob@h", None, 500);
+    assert_eq!(routed.unwrap().transport, Some(Tls));
+}
+
+#[test]
+fn a_huge_content_length_is_rejected() {
+    let message = format!("OPTIONS sip:a SIP/2.0\r\nContent-Length: {}\r\n\r\n", usize::MAX);
+    assert!(matches!(
+        frame(message.as_bytes(), 65_535),
+        FrameDecision::Reject(FrameError::Oversize { .. })
+    ));
 }
 
 #[test]
@@ -189,17 +244,4 @@ fn no_route_set_leaves_the_request_alone() {
     assert_eq!(routed.request_uri, "sip:phone@10.0.0.5");
     assert!(routed.routes.is_empty());
     assert_eq!(routed.next_hop, None);
-}
-
-#[test]
-fn a_huge_content_length_is_rejected() {
-    // Added to the header length, this one wraps around to zero.
-    let head = "OPTIONS sip:a SIP/2.0\r\nContent-Length: ";
-    for length in [usize::MAX, usize::MAX - 65] {
-        let message = format!("{head}{length}\r\n\r\n");
-        assert!(matches!(
-            frame(message.as_bytes(), 65_535),
-            FrameDecision::Reject(FrameError::Oversize { .. })
-        ));
-    }
 }

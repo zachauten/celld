@@ -401,3 +401,22 @@ fn an_answer_without_an_ack_is_reported_on_every_transport() {
         assert_eq!(stx.on_tick(33_000), [ServerTxEffect::Terminated { tx_id }]);
     }
 }
+
+#[test]
+fn a_challenge_over_udp_is_sent_once_per_invite() {
+    for (status, repeats) in [(401, 0), (407, 0), (403, 1)] {
+        let mut stx = ServerTransactions::new(10, 0);
+        let source = "192.0.2.1:5060".parse().unwrap();
+        let invite = |stx: &mut ServerTransactions, now_ms| {
+            let target = ResponseTarget::Datagram(source);
+            stx.on_request("z9hG4bK1", "h", "INVITE", SipTransport::Udp, target, now_ms)
+        };
+        let ServerTxRequestOutcome::New { tx_id, .. } = invite(&mut stx, 0) else {
+            panic!("expected a new transaction");
+        };
+        stx.on_response(tx_id, status, b"no".to_vec(), 0);
+        assert_eq!(stx.on_tick(600).len(), repeats, "{status}");
+        // A lost one is still replaced when the INVITE is repeated.
+        assert_eq!(invite(&mut stx, 700), ServerTxRequestOutcome::Replay(b"no".to_vec()));
+    }
+}

@@ -2,11 +2,11 @@ use celld_logic::sip::*;
 
 const INVITE: &[u8] = b"INVITE";
 
-fn client_target() -> RequestTarget {
-    RequestTarget {
-        host: "10.0.0.1".into(),
-        port: 5060,
+fn client_target() -> Hop {
+    Hop {
+        addr: "10.0.0.1:5060".parse().unwrap(),
         transport: SipTransport::Udp,
+        domain: "sip.example.com".into(),
     }
 }
 
@@ -22,6 +22,7 @@ fn started(method: &str, ring_timeout_ms: Option<u64>) -> ClientTransactions {
         bytes: method.as_bytes().to_vec(),
         ring_timeout_ms,
         in_dialog: false,
+        failover_ms: None,
     };
     ctx.start(7, request, 0).unwrap();
     ctx
@@ -92,6 +93,7 @@ fn a_branch_in_use_is_refused() {
         bytes: Vec::new(),
         ring_timeout_ms: None,
         in_dialog: false,
+        failover_ms: None,
     };
     assert!(ctx.start(8, request, 0).is_err());
     assert_eq!(ctx.len(), 1);
@@ -291,6 +293,7 @@ fn giving_up_a_reinvite_does_not_end_its_call() {
         bytes: INVITE.to_vec(),
         ring_timeout_ms: None,
         in_dialog: true,
+        failover_ms: None,
     };
     ctx.start(7, request, 0).unwrap();
     receive(&mut ctx, "INVITE", 100, "", 100);
@@ -324,4 +327,57 @@ fn a_peer_cannot_make_us_answer_endless_forks() {
         .filter(|n| receive(&mut ctx, "INVITE", 200, &format!("fork-{n}"), 1_000).1.is_some())
         .count();
     assert_eq!(sent, 15);
+}
+
+#[test]
+fn a_silent_server_is_reported_once_and_can_be_given_up() {
+    for method in ["INVITE", "OPTIONS"] {
+        let mut ctx = ClientTransactions::new(100);
+        let request = ClientRequest {
+            branch: "z9hG4bK-c".into(),
+            method: method.into(),
+            call_id: "call".into(),
+            cseq: 1,
+            target: client_target(),
+            bytes: method.as_bytes().to_vec(),
+            ring_timeout_ms: None,
+            in_dialog: false,
+            failover_ms: Some(8_000),
+        };
+        ctx.start(7, request, 0).unwrap();
+        assert_eq!(without_retransmits(ctx.on_tick(7_999)), []);
+        assert_eq!(
+            without_retransmits(ctx.on_tick(8_000)),
+            [ClientTxEffect::Unanswered { tx_id: 7 }]
+        );
+        assert!(ctx.is_unanswered(7));
+        assert_eq!(ctx.abandon(7, 8_000), None);
+        assert_eq!(ctx.on_tick(8_050).contains(&TERMINATED), method == "OPTIONS");
+        if method == "INVITE" {
+            // The slow server wakes up after all. Its call must not stay open.
+            let (outcome, effect) = receive(&mut ctx, "INVITE", 200, "late", 9_000);
+            assert_eq!(outcome, ClientTxResponseOutcome::Absorbed);
+            assert_eq!(effect, Some(discard("200/late", true)));
+        }
+    }
+}
+
+#[test]
+fn any_response_stops_the_failover_timer() {
+    let mut ctx = ClientTransactions::new(100);
+    let request = ClientRequest {
+        branch: "z9hG4bK-c".into(),
+        method: "INVITE".into(),
+        call_id: "call".into(),
+        cseq: 1,
+        target: client_target(),
+        bytes: INVITE.to_vec(),
+        ring_timeout_ms: None,
+        in_dialog: false,
+        failover_ms: Some(8_000),
+    };
+    ctx.start(7, request, 0).unwrap();
+    receive(&mut ctx, "INVITE", 100, "", 7_000);
+    assert!(!ctx.is_unanswered(7));
+    assert_eq!(ctx.on_tick(8_000), []);
 }
