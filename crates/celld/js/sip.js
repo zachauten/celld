@@ -985,6 +985,28 @@
     }
   }
 
+  /** The request with every header that RFC 3261 Section 8.1.1 asks for. */
+  function withMandatoryHeaders(request) {
+    const defaults = {
+      From: () => `<sip:anonymous@anonymous.invalid>;tag=${SipDialog.generateTag()}`,
+      To: () => `<${request.uri}>`,
+      "Call-ID": () => crypto.randomUUID(),
+      CSeq: () => `1 ${request.method}`,
+      "Max-Forwards": () => "70",
+    };
+    const missing = Object.keys(defaults).filter((name) => !request.headers.has(name));
+    if (missing.length === 0) return request;
+    // A copy, because sending the same object again starts another call.
+    const headers = new SipHeaders(request.headers);
+    for (const name of missing) headers.set(name, defaults[name]());
+    return new SipRequest(request.method, request.uri, {
+      headers,
+      body: request._bodyBytes,
+      transport: request.transport,
+      remoteAddress: request.remoteAddress,
+    });
+  }
+
   async function send(request, options = {}) {
     if (!(request instanceof SipRequest)) {
       throw new TypeError("send() expects a SipRequest instance");
@@ -1002,6 +1024,7 @@
         throw new TypeError("flow cannot be combined with destination or transport");
       }
     }
+    request = withMandatoryHeaders(request);
     const started = Date.now();
     const res = await _sendOnce(request, options, ringTimeoutMs);
     const auth = options.auth;
@@ -1123,7 +1146,7 @@
           inviteRequest.headers.get("Call-ID") ||
           response.headers.get("Call-ID") ||
           "",
-        localParty: inviteRequest.headers.get("From") || "",
+        localParty: inviteRequest.headers.get("From") || response.headers.get("From") || "",
         remoteParty: response.headers.get("To") || inviteRequest.headers.get("To") || "",
         remoteTarget,
         destination,
