@@ -674,6 +674,33 @@ fn metrics_tell_how_calls_end_without_naming_anyone() {
 }
 
 #[test]
+fn a_malformed_request_never_reaches_the_worker() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    with_worker("return request.createResponse(200);", |peer, server| async move {
+        let mut phone = tokio::net::TcpStream::connect(server).await.unwrap();
+        let good = peer.request("OPTIONS", server, "").replace("SIP/2.0/UDP", "SIP/2.0/TCP");
+        let twice = good.replace("CSeq:", "Call-ID: other\r\nCSeq:");
+        phone.write_all(twice.as_bytes()).await.unwrap();
+        phone.write_all(good.as_bytes()).await.unwrap();
+        let mut answers = String::new();
+        let both = async {
+            while !answers.contains("SIP/2.0 200") {
+                let mut buf = [0u8; 4096];
+                let n = phone.read(&mut buf).await.unwrap();
+                answers.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+            }
+        };
+        crate::asyncrt::timeout(Duration::from_secs(5), both).await.expect("no 200");
+        assert!(answers.starts_with("SIP/2.0 400 Bad Request"), "{answers}");
+        assert_eq!(stats().unwrap().admission.transactions, 1);
+        // A stranger's address may be invented, so there is no answer over UDP.
+        peer.send(&peer.request("OPTIONS", server, "X: \r\nTo: <sip:b@b>\r\n"), server).await;
+        peer.send(&peer.request("OPTIONS", server, ""), server).await;
+        assert!(peer.expect("SIP/2.0").await.0.starts_with("SIP/2.0 200"));
+    });
+}
+
+#[test]
 fn an_unconfirmed_reinvite_is_hung_up_with_the_tag_it_came_with() {
     let raw = b"INVITE sip:a@b SIP/2.0\r\nVia: SIP/2.0/UDP a;branch=z1\r\nFrom: <sip:p@h>;tag=peer\r\n\
         To: <sip:w@h>;tag=ours\r\nCall-ID: c\r\nCSeq: 2 INVITE\r\nContact: <sip:p@phone>\r\n\r\n";

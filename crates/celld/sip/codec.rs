@@ -312,6 +312,8 @@ pub(super) fn parse_wire_message(bytes: &[u8]) -> Result<ParsedSipMessage> {
         .ok_or_else(|| anyhow!("SIP message missing CRLFCRLF header terminator"))?;
     let hdr_str = std::str::from_utf8(&bytes[..hdr_end])
         .context("SIP headers are not valid UTF-8")?;
+    // Half a line end is a whole one to some systems that a header may be sent on to.
+    anyhow::ensure!(!hdr_str.split("\r\n").any(contains_crlf), "half a line end in the SIP headers");
     let mut lines = hdr_str.split("\r\n");
     let start_line = lines
         .next()
@@ -321,18 +323,12 @@ pub(super) fn parse_wire_message(bytes: &[u8]) -> Result<ParsedSipMessage> {
     let headers = parse_wire_headers(lines)?;
 
     let raw_body = &bytes[hdr_end + 4..];
-    let cl = headers.iter().find_map(|(name, val)| {
-        let trimmed = name.trim();
-        if trimmed.eq_ignore_ascii_case("content-length") || trimmed.eq_ignore_ascii_case("l") {
-            val.trim().parse::<usize>().ok()
-        } else {
-            None
-        }
-    });
-    let body = match cl {
-        Some(len) if raw_body.len() >= len => raw_body[..len].to_vec(),
-        _ => raw_body.to_vec(),
-    };
+    let body = match sip::parse_content_length(&bytes[..hdr_end]).map_err(|err| anyhow!("{err}"))? {
+        // What follows in the same datagram is not part of the message.
+        Some(len) => raw_body.get(..len).context("SIP message shorter than its Content-Length")?,
+        None => raw_body,
+    }
+    .to_vec();
 
     if start_line
         .get(..8)
@@ -402,21 +398,18 @@ pub(super) fn serialize_wire_request(wire: &SipRequestWire) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(estimate_wire_request_len(wire));
     use std::io::Write as _;
     let _ = write!(out, "{method} {uri} SIP/2.0\r\n");
-    let mut has_cl = false;
     for (name, val) in &wire.headers {
         let name_clean = name.trim();
         if name_clean.is_empty() || contains_crlf(name_clean) || contains_crlf(val) {
             anyhow::bail!("invalid SIP header {name:?}");
         }
-        if name_clean.eq_ignore_ascii_case("content-length") || name_clean.eq_ignore_ascii_case("l")
-        {
-            has_cl = true;
+        // Ours is below. The one of a forwarded message is for its old body.
+        if is_header(name_clean, "content-length") {
+            continue;
         }
         let _ = write!(out, "{name_clean}: {val}\r\n");
     }
-    if !has_cl {
-        let _ = write!(out, "Content-Length: {}\r\n", wire.body.len());
-    }
+    let _ = write!(out, "Content-Length: {}\r\n", wire.body.len());
     out.extend_from_slice(b"\r\n");
     out.extend_from_slice(&wire.body);
     Ok(out)
@@ -443,7 +436,6 @@ pub(super) fn serialize_wire_response(wire: &SipResponseWire) -> Result<Vec<u8>>
     let mut out = Vec::with_capacity(256 + wire.body.len());
     use std::io::Write as _;
     let _ = write!(out, "SIP/2.0 {} {reason}\r\n", wire.status);
-    let mut has_cl = false;
     for (name, val) in &wire.headers {
         let name_clean = name.trim();
         if name_clean.is_empty() || contains_crlf(name_clean) || contains_crlf(val) {
@@ -454,15 +446,13 @@ pub(super) fn serialize_wire_response(wire: &SipResponseWire) -> Result<Vec<u8>>
         } else {
             val.as_str()
         };
-        if name_clean.eq_ignore_ascii_case("content-length") || name_clean.eq_ignore_ascii_case("l")
-        {
-            has_cl = true;
+        // Ours is below. The one of a forwarded message is for its old body.
+        if is_header(name_clean, "content-length") {
+            continue;
         }
         let _ = write!(out, "{name_clean}: {val_clean}\r\n");
     }
-    if !has_cl {
-        let _ = write!(out, "Content-Length: {}\r\n", wire.body.len());
-    }
+    let _ = write!(out, "Content-Length: {}\r\n", wire.body.len());
     out.extend_from_slice(b"\r\n");
     out.extend_from_slice(&wire.body);
     Ok(out)
@@ -844,20 +834,16 @@ pub(super) fn decimal_digits(mut n: usize) -> usize {
 }
 
 pub(super) fn estimate_wire_request_len(wire: &SipRequestWire) -> usize {
-    let mut len = wire.method.len() + 1 + wire.uri.len() + 1 + 7 + 2;
-    let mut has_cl = false;
-    for (name, val) in &wire.headers {
-        let trimmed = name.trim();
-        if trimmed.eq_ignore_ascii_case("content-length") || trimmed.eq_ignore_ascii_case("l") {
-            has_cl = true;
-        }
-        len += name.len() + 2 + val.len() + 2;
-    }
-    if !has_cl {
-        // "Content-Length: " (16) + digits + "\r\n" (2)
-        len += 18 + decimal_digits(wire.body.len());
-    }
-    len + 2 + wire.body.len()
+    let start_line = wire.method.len() + 1 + wire.uri.len() + 1 + 7 + 2;
+    let headers: usize = wire
+        .headers
+        .iter()
+        .filter(|(name, _)| !is_header(name, "content-length"))
+        .map(|(name, val)| name.len() + 2 + val.len() + 2)
+        .sum();
+    // "Content-Length: " (16) + digits + "\r\n" (2)
+    let content_length = 18 + decimal_digits(wire.body.len());
+    start_line + headers + content_length + 2 + wire.body.len()
 }
 
 /// The branch and CSeq method that match a response to its transaction.
@@ -875,4 +861,23 @@ pub(super) fn extract_wire_call_id_and_cseq_num(
     let call_id = header(headers, "call-id")?.to_string();
     let cseq = header(headers, "cseq")?.split_whitespace().next()?.parse().ok()?;
     Some((call_id, cseq))
+}
+
+/// Whether a request has what its transaction and every answer to it need, once
+/// each. If there were two, another system could go by the other one.
+pub(super) fn check_wire_request(request: &SipRequestWire) -> Result<()> {
+    for name in ["from", "to", "call-id", "cseq"] {
+        let mut values = header_values(&request.headers, name);
+        anyhow::ensure!(values.next().is_some_and(|value| !value.is_empty()), "no {name}");
+        anyhow::ensure!(values.next().is_none(), "more than one {name}");
+    }
+    anyhow::ensure!(!top_via(&request.headers).host.is_empty(), "no Via");
+    let (_, method) = extract_wire_response_keys(&request.headers);
+    anyhow::ensure!(
+        extract_wire_call_id_and_cseq_num(&request.headers).is_some()
+            && method.eq_ignore_ascii_case(&request.method),
+        "a CSeq that does not fit the request"
+    );
+    anyhow::ensure!(!request.uri.contains(['<', '>', '"']), "a request URI in brackets");
+    Ok(())
 }

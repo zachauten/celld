@@ -699,6 +699,15 @@ impl SipActor {
             via.port,
             from.source,
         );
+        if let Err(err) = check_wire_request(&req) {
+            self.admission().count(DropReason::Malformed);
+            tracing::debug!(%err, source = %from.source, "refusing a malformed SIP request");
+            // An ACK gets no answer, whatever is wrong with it.
+            if req.method != "ACK" && !via.host.is_empty() {
+                self.refuse(&req, 400, target, &from);
+            }
+            return;
+        }
         let (call_id, cseq) =
             extract_wire_call_id_and_cseq_num(&req.headers).unwrap_or_default();
         let from_tag = header(&req.headers, "from").and_then(tag_param);
@@ -724,10 +733,7 @@ impl SipActor {
             let refused = self.admission().check_request(from.class, slots);
             if let Err(reason) = refused {
                 self.admission().count(reason);
-                // A flood over UDP invents its sources. Answers would hit bystanders.
-                if transport.is_reliable() || from.class != SourceClass::Unknown {
-                    self.refuse_busy(&req, target, &from);
-                }
+                self.refuse(&req, 503, target, &from);
                 return;
             }
         }
@@ -742,10 +748,15 @@ impl SipActor {
         self.on_request_outcome(outcome, req, from, target, now_ms);
     }
 
-    /// Answer `503` without keeping anything about the request.
-    fn refuse_busy(&self, req: &SipRequestWire, target: ResponseTarget, from: &InboundMessage) {
-        let busy = build_wire_synthetic_response(req, 503, &[("Retry-After", "5")]);
-        self.net.send_response(target, busy, sock_idx(from));
+    /// Answer without keeping anything about the request.
+    fn refuse(&self, req: &SipRequestWire, status: u16, target: ResponseTarget, from: &InboundMessage) {
+        // A flood over UDP invents its sources. Answers would hit bystanders.
+        if matches!(from.arrival, Arrival::Udp { .. }) && from.class == SourceClass::Unknown {
+            return;
+        }
+        let retry: &[_] = if status == 503 { &[("Retry-After", "5")] } else { &[] };
+        let refusal = build_wire_synthetic_response(req, status, retry);
+        self.net.send_response(target, refusal, sock_idx(from));
     }
 
     fn on_request_outcome(
@@ -817,7 +828,7 @@ impl SipActor {
                     self.notify_worker(req, self.peer(&from), from.class);
                 }
             }
-            ServerTxRequestOutcome::TableFull => self.refuse_busy(&req, target, &from),
+            ServerTxRequestOutcome::TableFull => self.refuse(&req, 503, target, &from),
         }
     }
 
@@ -1560,6 +1571,8 @@ mod call_tests;
 mod fleet_tests;
 #[cfg(test)]
 mod network_tests;
+#[cfg(test)]
+mod hostile_tests;
 #[cfg(test)]
 mod test_certs;
 #[cfg(test)]
