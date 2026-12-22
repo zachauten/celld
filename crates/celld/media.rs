@@ -2615,12 +2615,12 @@ mod tests {
                 let session = plain_session().await;
                 let start = Arc::new(tokio::sync::Barrier::new(3));
                 let (events, events_start) = (session.clone(), start.clone());
-                let first_event = tokio::spawn(async move {
+                let first_event = crate::asyncrt::spawn(async move {
                     events_start.wait().await;
                     events.next_event().await
                 });
                 let (frames, frames_start) = (session.clone(), start.clone());
-                let first_frame = tokio::spawn(async move {
+                let first_frame = crate::asyncrt::spawn(async move {
                     frames_start.wait().await;
                     frames.read_frame().await
                 });
