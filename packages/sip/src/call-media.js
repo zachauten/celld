@@ -34,7 +34,7 @@ const log = (call, what, error) => console.warn(`sip: call=${call.callId} ${what
 
 /**
  * A new session of the call. Throws if the call is over by the time it is
- * there. A session that closes by itself ends the call.
+ * there. A session of leg a or b that closes by itself ends the call.
  */
 async function open(engine, call, options) {
   const live = liveOf(call);
@@ -44,7 +44,7 @@ async function open(engine, call, options) {
     throw new Error("the call has ended");
   }
   live.sessions.add(session);
-  let reason;
+  let reason = "closed";
   session.addEventListener("close", (event) => (reason = event.reason));
   // Without waitUntil, nothing that the session reports later is delivered once
   // the request that opened it is over.
@@ -52,6 +52,8 @@ async function open(engine, call, options) {
     // Not ours to act on if we closed it, or if the runtime is taking the
     // object away, where the media check finds it.
     if (!live.sessions.delete(session) || reason === "cell_evicted") return;
+    // One that a transfer has not put in place yet is for that transfer to miss.
+    if (session !== live.a && session !== live.b) return;
     if (engine.alive(call)) engine.end(call, { reason: `media closed: ${reason}` });
   }));
   return session;
@@ -260,6 +262,7 @@ export async function transfer(engine, call, target) {
       return no(BAD_GATEWAY);
     }
     if (!engine.alive(call) || !intact(call)) return no(OVER);
+    if (!live.sessions.has(session)) return no(BAD_GATEWAY);
     const hungUp = { status: 480, reason: "Temporarily Unavailable" };
     if (dialed.leg.gone) return no(hungUp);
 

@@ -492,6 +492,21 @@ describe("media", () => {
     await hangUp(active, carol);
   });
 
+  test("a target whose media closes before it is bridged does not end the call", async () => {
+    const active = await connect();
+    const { callId } = active.call.sent;
+    const result = transfer(active, { uri: carol.uri });
+    const leg = await received(carol, "INVITE", callId);
+    carol.rtp.bye(mediaOf(leg.body));
+    await sleep(300);
+    answer(carol, leg);
+    assert.equal((await result).status, 502);
+    await received(carol, "BYE", callId);
+    await talk(active);
+    noBye(alice, active);
+    await hangUp(active);
+  });
+
   test("the caller hangs up while a transfer rings", async () => {
     const active = await connect();
     const { callId } = active.call.sent;
