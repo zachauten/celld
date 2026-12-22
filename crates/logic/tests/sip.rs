@@ -432,3 +432,14 @@ fn only_a_request_that_opens_a_transaction_counts_as_new() {
     assert!(!is_new("z9hG4bK-ring", "CANCEL"));
     assert!(!is_new("z9hG4bK-other", "ACK"));
 }
+
+#[test]
+fn only_an_invite_without_a_final_response_rings() {
+    let (mut stx, invite) = ringing_server(SipTransport::Udp);
+    on_method(&mut stx, "OPTIONS", SipTransport::Udp, 0);
+    assert_eq!(stx.ringing(), [invite]);
+    stx.on_response(invite, 180, b"180".to_vec(), 10);
+    assert_eq!(stx.ringing(), [invite]);
+    stx.on_response(invite, 486, b"486".to_vec(), 20);
+    assert_eq!(stx.ringing(), []);
+}

@@ -131,6 +131,7 @@ impl SipResolver {
                     // DNS answers can be forged, so TLS checks the name that the
                     // application asked for (RFC 5922 §4).
                     domain: target.host.clone(),
+                    flow: None,
                 })),
                 Err(err) => last_error = Some(err),
             }

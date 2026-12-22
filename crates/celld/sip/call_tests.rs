@@ -198,6 +198,7 @@ fn a_wildcard_socket_is_never_advertised_as_such() {
             addr: addr.parse().unwrap(),
             transport,
             domain: String::new(),
+            flow: None,
         };
         let udp = hop("127.0.0.1:5060", SipTransport::Udp);
         let tls = hop("127.0.0.1:5061", SipTransport::Tls);

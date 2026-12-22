@@ -1149,6 +1149,7 @@ impl SipActor {
                             addr,
                             transport,
                             domain: addr.ip().to_string(),
+                            flow: None,
                         });
                     let route = match (next_hop, back) {
                         (None, Some(back)) => OwnRoute::Hop(back),

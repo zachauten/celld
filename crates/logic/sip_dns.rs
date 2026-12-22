@@ -151,6 +151,7 @@ pub fn direct_hops(target: &RequestTarget, addresses: &[IpAddr]) -> Vec<Hop> {
                 addr: SocketAddr::new(ip, port),
                 transport,
                 domain: target.host.clone(),
+                flow: None,
             })
         })
         .take(MAX_HOPS)

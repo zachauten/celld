@@ -13,6 +13,7 @@
 //!
 //! Zero dependencies, zero I/O, no async, no clocks (timestamps passed as `now_ms`).
 
+use crate::sip_flow::Flow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 
@@ -331,6 +332,9 @@ pub struct Hop {
     /// The host the application asked for. A TLS certificate must be valid for
     /// this name, and not for one that an SRV record substituted.
     pub domain: String,
+    /// Only this path leads there, because the peer is behind NAT. Without it any
+    /// socket or connection to `addr` does.
+    pub flow: Option<Flow>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -807,6 +811,15 @@ impl ServerTransactions {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.table.is_empty()
+    }
+
+    /// The INVITEs that have no final response.
+    pub fn ringing(&self) -> Vec<u64> {
+        self.table
+            .values()
+            .filter(|tx| tx.kind == ServerTxKind::Invite && tx.state == ServerTxState::Proceeding)
+            .map(|tx| tx.id)
+            .collect()
     }
 
     /// Whether [`Self::on_request`] would open a transaction, so that a limit can
@@ -1600,6 +1613,19 @@ impl ClientTransactions {
             tx.schedule(&mut self.wakeups);
         }
         None
+    }
+
+    /// How many INVITEs still wait for a final response that somebody wants, or
+    /// that a CANCEL asked for.
+    pub fn ringing(&self) -> usize {
+        self.table
+            .values()
+            .filter(|tx| {
+                matches!(tx.state, ClientTxState::Calling | ClientTxState::Proceeding)
+                    && tx.kind == ClientTxKind::Invite
+                    && tx.cancel != Cancel::Wanted
+            })
+            .count()
     }
 
     /// Whether the server has sent nothing at all yet.
