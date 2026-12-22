@@ -57,7 +57,6 @@ describe("media", () => {
 
   after(async () => {
     await celld?.stop();
-    if (process.env.E2E_LOG) await writeFile(process.env.E2E_LOG, celld.output, { flag: "a" });
     for (const peer of phones ?? []) {
       await peer.close();
       await peer.rtp.close();
@@ -252,6 +251,16 @@ describe("media", () => {
     await received(other, "BYE", active.call.sent.callId);
   }
 
+  /** What `peer` got never went back in time, as far as each sender goes. */
+  function forwardOnly(peer) {
+    const last = new Map();
+    for (const { ssrc, timestamp } of peer.rtp.packets) {
+      const step = last.has(ssrc) ? (timestamp - last.get(ssrc)) | 0 : 0;
+      assert.ok(step >= 0, `${peer.name} got a timestamp ${-step} samples in the past`);
+      last.set(ssrc, timestamp);
+    }
+  }
+
   const noBye = (peer, { call }) => assert.ok(!peer.messages.some(isFor("BYE", call.sent.callId)));
 
   test("anchors the audio of a call, with an SDP of its own for each leg", async () => {
@@ -302,8 +311,12 @@ describe("media", () => {
         );
       }, `transcoded audio at ${listener.name}`);
     }
+    await alice.rtp.speakFor(toA, bob.rtp, 500);
+    await bob.rtp.speakFor(toB, alice.rtp, 500);
     await reinvite(active, 6);
     await talk(active);
+    forwardOnly(alice);
+    forwardOnly(bob);
     assert.equal(invites(), 1);
 
     // The callee moves to another port.
@@ -441,6 +454,8 @@ describe("media", () => {
     assert.equal(busy.status, 491);
     alice.ack(pending, busy);
 
+    // Enough audio that going back over it would show.
+    await bob.rtp.speakFor(active.toB, alice.rtp, 1_000);
     const tag = answer(carol, leg);
     await received(carol, "ACK", callId);
     assert.deepEqual(await result, { ok: true });
@@ -448,6 +463,8 @@ describe("media", () => {
     noBye(alice, active);
     const toC = { toA: active.toA, toB: mediaOf(leg.body) };
     await talk(toC, carol);
+    // Alice hears carol from the same source, later than she heard bob.
+    forwardOnly(alice);
     assert.equal(await alice.rtp.speakFor(active.toA, bob.rtp, 200), 0);
 
     const bye = fromCallee(carol, { leg, tag }, "BYE", 1);

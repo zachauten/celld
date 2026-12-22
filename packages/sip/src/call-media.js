@@ -11,6 +11,8 @@ import { within } from "./core/timers.js";
 const SDP = "application/sdp";
 const CODECS = ["pcmu", "pcma"];
 const DETACH_TIMEOUT_MS = 1_000;
+// Time for a frame to be sent, of up to 40 ms.
+const PRIME_MS = 50;
 
 const NOT_ACCEPTABLE = { status: 488, reason: "Not Acceptable Here" };
 const UNAVAILABLE = { status: 503, reason: "Service Unavailable" };
@@ -64,12 +66,41 @@ function drop(engine, call, session) {
   engine.ctx.waitUntil(session.close().catch((error) => log(call, "media close", error)));
 }
 
+// A passthrough bridge numbers what it sends from where the session's own
+// sending stopped, and does not move that on. Sending a frame of silence brings
+// it up to the clock, so that the next bridge does not take the timestamps back,
+// which a phone would drop as late audio. The first frame, before the first
+// bridge, starts that clock.
+async function prime(session) {
+  // An app that plays through this session has the only writer.
+  if (session.writable.locked) return;
+  const writer = session.writable.getWriter();
+  try {
+    await writer.write(silence(session));
+  } finally {
+    writer.releaseLock();
+  }
+}
+
+/** One packet of silence, in the format that the session takes. */
+function silence({ format, codec, ptimeMs, writeSampleRate }) {
+  if (format === "encoded") {
+    return new Uint8Array(ptimeMs * 8).fill(codec === "pcma" ? 0xd5 : 0xff);
+  }
+  const bytesPerSample = format === "pcm_f32le" ? 4 : 2;
+  return new Uint8Array(writeSampleRate * ptimeMs / 1000 * bytesPerSample);
+}
+
 // Bridge legs a and b as they are now, without the bridge that there was.
 async function rebridge(live) {
   const old = live.bridge;
   live.bridge = null;
   await old?.close();
   if (!live.b || live.closed) return;
+  await Promise.all([live.a, live.b].map(prime));
+  // A bridge stops the session's own sending, so let the frames leave first.
+  await new Promise((resolve) => setTimeout(resolve, PRIME_MS));
+  if (live.closed) return;
   const made = await bridge(live.a, live.b);
   if (live.closed) await made.close();
   else live.bridge = made;
