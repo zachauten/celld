@@ -4,9 +4,10 @@ import { createRouter, createScheduled } from "../src/router.js";
 
 const route = createRouter((env) => env.config);
 
-const response = (status, reason) => ({
+const response = (status, reason, headers) => ({
   status,
   reason,
+  headers,
   ok: status >= 200 && status < 300,
 });
 
@@ -132,15 +133,48 @@ describe("OPTIONS", () => {
   });
 });
 
+// Anyone can send these, and an object that is addressed once is kept for good.
+describe("requests that no object is needed for", () => {
+  const inDialog = "<sip:bob@pbx.test>;tag=x";
+
+  test("an unsupported method is 405, in a dialog or not", async () => {
+    for (const method of ["MESSAGE", "SUBSCRIBE", "REFER", "UPDATE", "FOO", "invite"]) {
+      for (const to of [undefined, inDialog]) {
+        const env = fakeEnv();
+        const { sent } = await run(fakeRequest(method, { to }), env);
+        assert.equal(sent.status, 405, method);
+        assert.equal(sent.headers.Allow, "INVITE, ACK, CANCEL, BYE, INFO, OPTIONS, REGISTER");
+        assert.deepEqual(env.log, [], method);
+      }
+    }
+  });
+
+  test("BYE, INFO and CANCEL outside a dialog are 481", async () => {
+    for (const method of ["BYE", "INFO", "CANCEL"]) {
+      const env = fakeEnv();
+      const { sent } = await run(fakeRequest(method), env);
+      assert.equal(sent.status, 481, method);
+      assert.deepEqual(env.log, []);
+    }
+  });
+
+  test("an ACK outside a dialog is dropped", async () => {
+    const env = fakeEnv();
+    const { sent } = await run(fakeRequest("ACK"), env);
+    assert.equal(sent, undefined);
+    assert.deepEqual(env.log, []);
+  });
+});
+
 describe("Call", () => {
   test("uses the A leg's Call-ID for our B leg only", async () => {
-    for (const [to, key] of [
-      ["<sip:a@h>;tag=bleg-7", "abc"],
-      ["<sip:a@h>;tag=celld-7", "b2b-1-abc"],
-      ["<sip:a@h>", "b2b-1-abc"],
+    for (const [method, to, key] of [
+      ["BYE", "<sip:a@h>;tag=bleg-7", "abc"],
+      ["BYE", "<sip:a@h>;tag=celld-7", "b2b-1-abc"],
+      ["INVITE", "<sip:a@h>", "b2b-1-abc"],
     ]) {
       const env = fakeEnv();
-      await run(fakeRequest("BYE", { callId: "b2b-1-abc", to }), env);
+      await run(fakeRequest(method, { callId: "b2b-1-abc", to }), env);
       assert.deepEqual(env.log, [["CALLS", key, "sip"]], to);
     }
   });
@@ -156,13 +190,14 @@ describe("Call", () => {
 
   test("gives the object an ACK and sends nothing", async () => {
     const env = fakeEnv();
-    const { sent } = await run(fakeRequest("ACK"), env);
+    const { sent } = await run(fakeRequest("ACK", { to: "<sip:bob@pbx.test>;tag=x" }), env);
     assert.equal(sent, undefined);
     assert.deepEqual(env.log, [["CALLS", "call-1", "sip"]]);
   });
 
   test("sends nothing when the object has no response", async () => {
-    const { sent } = await run(fakeRequest("BYE"), fakeEnv({ reply: () => undefined }));
+    const request = fakeRequest("BYE", { to: "<sip:bob@pbx.test>;tag=x" });
+    const { sent } = await run(request, fakeEnv({ reply: () => undefined }));
     assert.equal(sent, undefined);
   });
 });

@@ -5,7 +5,8 @@
 import { callKey, MAX_KEY_BYTES, utf8Length } from "./core/callid.js";
 import { aorOf, tagOf } from "./core/headers.js";
 
-const ALLOW = "INVITE, ACK, CANCEL, BYE, INFO, OPTIONS, REGISTER";
+const METHODS = ["INVITE", "ACK", "CANCEL", "BYE", "INFO", "OPTIONS", "REGISTER"];
+const ALLOW = METHODS.join(", ");
 
 export function createRouter(configFn) {
   return async function router(request, env) {
@@ -22,12 +23,20 @@ export function createRouter(configFn) {
     const key = callId && callKey(callId, toTag);
     if (!key || utf8Length(key) > MAX_KEY_BYTES) return answer(400, "Bad Request");
 
+    // An object that is addressed once is kept for good, so whatever needs none
+    // is answered here.
+    if (!METHODS.includes(method)) return answer(405, "Method Not Allowed", { Allow: ALLOW });
+
     if (method === "REGISTER") {
       const { aor, status, reason } = aorOf(headers.get("to"), configFn(env));
       if (!aor) return answer(status, reason);
       return env.REGISTRAR.getByName(aor).sip(request);
     }
-    if (method === "OPTIONS" && !toTag) return answer(200, "OK", { Allow: ALLOW });
+    if (!toTag && method !== "INVITE") {
+      if (method === "OPTIONS") return answer(200, "OK", { Allow: ALLOW });
+      // Only an INVITE starts a call. An ACK gets nothing.
+      return answer(481, "Call/Transaction Does Not Exist");
+    }
 
     const call = env.CALLS.getByName(key);
     const response = await call.sip(request);
