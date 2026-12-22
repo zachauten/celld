@@ -1,7 +1,7 @@
 // examples/sip-pbx, plus a user from outside the config, trunks and timings
 // that a test can supply, an onInvite that a test can script, and an HTTP
 // handler that lets a test call the Registrar and a Trunk as the Call object
-// does.
+// does, and see what a Call object has stored.
 import { buildDigestAuthHeader } from "celld:sip";
 import { config } from "../../../../examples/sip-pbx/config.js";
 import { Call as ExampleCall } from "../../../../examples/sip-pbx/index.js";
@@ -35,6 +35,10 @@ export class Call extends sip.Call {
   async onCallEnd(cdr) {
     console.log(`e2e cdr ${JSON.stringify(cdr)} e2e-end`);
   }
+
+  storedKeys() {
+    return Array.from(this.ctx.storage.kv.list(), ([key]) => key);
+  }
 }
 
 export class Registrar extends sip.Registrar {
@@ -49,7 +53,8 @@ export default {
   sip: sip.router,
   scheduled: sip.scheduled,
   async fetch(request, env) {
-    const { aor, trunk, method, args = [], ...rest } = await request.json();
+    const { aor, trunk, call, method, args = [], ...rest } = await request.json();
+    if (call) return Response.json(await env.CALLS.getByName(call)[method]());
     if (trunk) {
       return Response.json(await env.TRUNKS.getByName(trunk)[method](...args) ?? null);
     }

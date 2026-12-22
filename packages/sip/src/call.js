@@ -5,7 +5,8 @@
 // A request for the call can arrive while another one waits for the network, so
 // every state change is made without an await in it, and everything that awaits
 // checks `alive(call)` afterwards. The states are inviting, unacked, active and
-// ended; without a stored call the object is idle.
+// ended; without a stored call the object is idle. An ended call is kept for a
+// while, for what its peers send again, and then deleted.
 import { send, SipHeaders, SipRequest } from "celld:sip";
 import { DurableObject } from "cloudflare:workers";
 import {
@@ -43,6 +44,7 @@ const DEFAULTS = {
   ackTimeoutMs: 32_000,
   leaseRenewMs: 30_000,
   maxDurationMs: 3_600_000,
+  endedRetentionMs: 600_000,
 };
 // A request waits 32 seconds for its answer, so a setup must end sooner.
 const MAX_SETUP_MS = 30_000;
@@ -203,10 +205,10 @@ export class CallEngine {
     call.endedAt = Date.now();
     call.status ??= status;
     call.reason = reason;
-    call.deadlines = {};
+    call.deadlines = { purge: call.endedAt + this.config.endedRetentionMs };
     const leases = call.leases.splice(0);
     this.save(call);
-    if (this.#call === call) this.#background(call, "alarm", this.ctx.storage.deleteAlarm());
+    this.#background(call, "alarm", this.schedule(call));
     for (const side of bye) {
       if (call.legs[side] && !call.legs[side].gone) {
         this.#background(call, `BYE ${side}`, this.sendOn(call, side, "BYE"));
@@ -701,7 +703,8 @@ export class CallEngine {
 
   async alarm() {
     const call = this.call;
-    if (!call || call.state === "ended") return;
+    if (!call) return;
+    if (call.state === "ended") return this.#purge(call);
     const now = Date.now();
     for (const name of dueNames(call.deadlines, now)) {
       if (!this.alive(call)) return;
@@ -713,6 +716,16 @@ export class CallEngine {
       else delete call.deadlines[name];
     }
     if (this.alive(call)) await this.schedule(call);
+  }
+
+  // Delete an ended call once it has been kept long enough.
+  async #purge(call) {
+    // Not nextDue: a lease deadline that was added after the end never moves.
+    const due = call.deadlines.purge;
+    if (Date.now() < due) return this.ctx.storage.setAlarm(due);
+    // In one turn, so that an INVITE finds either this call or none.
+    this.#call = null;
+    await this.ctx.storage.deleteAll();
   }
 
   #renew(call, now) {
