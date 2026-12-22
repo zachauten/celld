@@ -6,7 +6,21 @@
 use super::*;
 use crate::media::{
     BridgeOptions, CreateOfferOptions, DtmfSendOptions, MediaSessionOptions, MediaUpdatePatch,
+    NegotiateError, NegotiateOptions,
 };
+
+/// The JSON for a finished negotiation. JavaScript throws `unsupported` as a typed error.
+fn negotiated(
+    result: Result<serde_json::Value, NegotiateError>,
+) -> Result<String, String> {
+    match result {
+        Ok(value) => Ok(value.to_string()),
+        Err(NegotiateError::Unsupported(reason)) => {
+            Ok(serde_json::json!({ "unsupported": reason }).to_string())
+        }
+        Err(NegotiateError::Failed(reason)) => Err(reason),
+    }
+}
 
 fn check_egress(scope: &mut v8::PinScope) -> bool {
     match &actor_runtime_state(scope).egress {
@@ -120,18 +134,22 @@ pub(super) fn op_media_accept_offer(
     }
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
     let offer_sdp = args.get(1).to_rust_string_lossy(scope);
+    let raw = args.get(2).to_rust_string_lossy(scope);
+    let opts: NegotiateOptions = match serde_json::from_str(&raw) {
+        Ok(opts) => opts,
+        Err(err) => return loader_throw(scope, &format!("acceptOffer(): {err}")),
+    };
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Media);
     let async_id = asyncrt::enqueue(async move {
         await_egress_gate(gate).await?;
         let session = crate::media::get_session(id).ok_or("MediaSession is closed")?;
-        let (answer_sdp, meta) = session.accept_offer(&offer_sdp).await?;
-        Ok::<String, String>(
+        let result = session.accept_offer(&offer_sdp, opts).await;
+        negotiated(result.map(|(answer_sdp, meta)| {
             serde_json::json!({
                 "answerSdp": answer_sdp,
                 "meta": meta,
             })
-            .to_string(),
-        )
+        }))
     });
     rv.set(promise_for(scope, async_id));
 }
@@ -146,12 +164,17 @@ pub(super) fn op_media_apply_answer(
     }
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
     let answer_sdp = args.get(1).to_rust_string_lossy(scope);
+    let raw = args.get(2).to_rust_string_lossy(scope);
+    let opts: NegotiateOptions = match serde_json::from_str(&raw) {
+        Ok(opts) => opts,
+        Err(err) => return loader_throw(scope, &format!("applyAnswer(): {err}")),
+    };
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Media);
     let async_id = asyncrt::enqueue(async move {
         await_egress_gate(gate).await?;
         let session = crate::media::get_session(id).ok_or("MediaSession is closed")?;
-        let meta = session.apply_answer(&answer_sdp).await?;
-        serde_json::to_string(&meta).map_err(|e| e.to_string())
+        let result = session.apply_answer(&answer_sdp, opts).await;
+        negotiated(result.map(|meta| serde_json::json!({ "meta": meta })))
     });
     rv.set(promise_for(scope, async_id));
 }
@@ -926,7 +949,10 @@ mod tests {
                 .expect("200 OK");
             assert_eq!(sip_resp.status, 200);
             let answer_sdp = String::from_utf8(sip_resp.body).unwrap();
-            caller_handle.apply_answer(&answer_sdp).await.unwrap();
+            caller_handle
+                .apply_answer(&answer_sdp, NegotiateOptions::default())
+                .await
+                .unwrap();
 
             let mut pcm = Vec::with_capacity(320);
             for _ in 0..160 {
@@ -945,6 +971,137 @@ mod tests {
             let sample0 = i16::from_le_bytes([echoed[0], echoed[1]]);
             assert!(sample0 > 4000, "expected echoed sample > 4000, got {sample0}");
             crate::media::close_session(caller.id, "test");
+        });
+    }
+
+    #[test]
+    fn unsupported_media_is_a_typed_error() {
+        test_runtime().block_on(async {
+            let src = r#"
+                import { createMediaSession, UnsupportedMediaError } from "celld:media";
+                const sdp = (...media) => [
+                    "v=0", "o=- 1 1 IN IP4 127.0.0.1", "s=-", "c=IN IP4 127.0.0.1", "t=0 0",
+                    ...media, "",
+                ].join("\r\n");
+                const caught = (promise) => promise.then(
+                    () => null,
+                    (error) => ({
+                        name: error.name,
+                        message: error.message,
+                        typed: error instanceof UnsupportedMediaError,
+                    }),
+                );
+                export default {
+                    async fetch() {
+                        const s = await createMediaSession();
+                        s.createOffer();
+                        const g729 = sdp("m=audio 4000 RTP/AVP 18");
+                        const result = {
+                            offer: await caught(s.acceptOffer(g729)),
+                            answer: await caught(s.applyAnswer(g729)),
+                            broken: await caught(s.acceptOffer(sdp("m=audio x RTP/AVP 0"))),
+                            fallback: await s.acceptOffer(
+                                sdp("m=video 5000 RTP/AVP 96", "m=audio 4000 RTP/AVP 0")),
+                        };
+                        await s.close();
+                        return Response.json(result);
+                    }
+                };
+            "#;
+            let runtime = start_stateless(src);
+            let resp = runtime
+                .fetch(
+                    "http://localhost/".to_string(),
+                    "GET".to_string(),
+                    RequestBody::Bytes(bytes::Bytes::new()),
+                    Vec::new(),
+                    None,
+                )
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+            for key in ["offer", "answer"] {
+                assert_eq!(json[key]["name"], "UnsupportedMediaError", "{json}");
+                assert_eq!(json[key]["typed"], true, "{json}");
+                let message = json[key]["message"].as_str().unwrap();
+                assert!(message.contains("PCMU"), "{json}");
+            }
+            assert_eq!(json["broken"]["typed"], false, "{json}");
+            let answer = json["fallback"].as_str().unwrap();
+            assert!(answer.contains("m=video 0 RTP/AVP 96"), "{json}");
+        });
+    }
+
+    #[test]
+    fn media_source_options_from_js() {
+        test_runtime().block_on(async {
+            let src = r#"
+                import { createMediaSession } from "celld:media";
+                import { connect } from "cloudflare:sockets";
+                const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+                const hidden = [
+                    "v=0", "o=- 1 1 IN IP4 192.0.2.1", "s=-", "c=IN IP4 192.0.2.1", "t=0 0",
+                    "m=audio 4000 RTP/AVP 0", "",
+                ].join("\r\n");
+                // Does a session hear a peer whose SDP names an address it does not use?
+                async function hears(create, negotiate) {
+                    const s = await createMediaSession({ codec: "pcmu", ...create });
+                    try {
+                        await negotiate(s);
+                        const udp = connect(`127.0.0.1:${s.localPort}`, { protocol: "udp" });
+                        const packet = new Uint8Array(172);
+                        packet[0] = 0x80;
+                        await udp.writable.getWriter().write(packet);
+                        let received = 0;
+                        for (let i = 0; i < 20 && !received; i++) {
+                            await sleep(10);
+                            received = (await s.getStats()).packetsReceived;
+                        }
+                        await udp.close();
+                        return received;
+                    } finally {
+                        await s.close();
+                    }
+                }
+                export default {
+                    async fetch() {
+                        const signalingAddress = "127.0.0.1:5060";
+                        return Response.json({
+                            plain: await hears({}, (s) => s.acceptOffer(hidden)),
+                            offer: await hears({}, (s) =>
+                                s.acceptOffer(hidden, { signalingAddress })),
+                            answer: await hears({}, (s) => {
+                                s.createOffer();
+                                return s.applyAnswer(hidden, { signalingAddress });
+                            }),
+                            anySource: await hears({ allowAnySource: true }, (s) =>
+                                s.acceptOffer(hidden)),
+                            malformed: await hears({}, (s) =>
+                                s.acceptOffer(hidden, { signalingAddress: "nowhere" }),
+                            ).catch((err) => String(err)),
+                        });
+                    }
+                };
+            "#;
+            let runtime = start_stateless(src);
+            let resp = runtime
+                .fetch(
+                    "http://localhost/".to_string(),
+                    "GET".to_string(),
+                    RequestBody::Bytes(bytes::Bytes::new()),
+                    Vec::new(),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status, 200, "body: {}", String::from_utf8_lossy(&resp.body));
+            let json: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+            assert_eq!(json["plain"], 0, "{json}");
+            assert_eq!(json["offer"], 1, "{json}");
+            assert_eq!(json["answer"], 1, "{json}");
+            assert_eq!(json["anySource"], 1, "{json}");
+            let malformed = json["malformed"].as_str().unwrap_or_default();
+            assert!(malformed.contains("signalingAddress"), "{json}");
         });
     }
 

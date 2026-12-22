@@ -63,6 +63,9 @@ pub struct SipResponseWire {
     pub headers: Vec<(String, String)>,
     #[serde(default)]
     pub body: Vec<u8>,
+    /// Who sent it, when it came from the network.
+    #[serde(default)]
+    pub peer: Option<SipPeerWire>,
 }
 
 /// Peer connection metadata for a SIP interaction.
@@ -420,7 +423,10 @@ impl SipActor {
     fn on_message(&mut self, bytes: Vec<u8>, from: Inbound, now_ms: u64) {
         match parse_wire_message(&bytes) {
             Ok(ParsedSipMessage::Request(req)) => self.on_request(req, from, now_ms),
-            Ok(ParsedSipMessage::Response(res)) => self.on_response(res, bytes, now_ms),
+            Ok(ParsedSipMessage::Response(mut res)) => {
+                res.peer = Some(self.peer(&from));
+                self.on_response(res, bytes, now_ms);
+            }
             Err(err) => {
                 tracing::debug!(
                     %err,
@@ -803,6 +809,7 @@ impl SipActor {
                 reason: "OK".to_string(),
                 headers: Vec::new(),
                 body: Vec::new(),
+                peer: None,
             };
             outbound::deliver(id, Ok(sent));
             return Ok(());

@@ -140,7 +140,9 @@ export class ConformanceCall extends DurableObject {
     });
     let sdp;
     try {
-      sdp = await this.media.acceptOffer(await request.text());
+      sdp = await this.media.acceptOffer(await request.text(), {
+        signalingAddress: request.peer?.remoteAddress,
+      });
     } catch (error) {
       this.log.push({ event: "offer-error", name: error?.name });
       if (isNew) {

@@ -227,6 +227,7 @@ fn test_sip_outbound_send() {
                     return Response.json({{
                         status: resp.status,
                         text: await resp.text(),
+                        peer: resp.peer,
                     }});
                 }}
             }};
@@ -259,6 +260,9 @@ fn test_sip_outbound_send() {
         let json: serde_json::Value = serde_json::from_slice(&http_res.body).unwrap();
         assert_eq!(json["status"], 200);
         assert_eq!(json["text"], "acknowledged");
+        assert_eq!(json["peer"]["remoteAddress"], peer_addr.to_string());
+        assert_eq!(json["peer"]["localAddress"], listen_addr.to_string());
+        assert_eq!(json["peer"]["transport"], "udp");
     });
 }
 
@@ -628,6 +632,7 @@ fn test_sip_binary_body_framing_roundtrip() {
                         ("CSeq".to_string(), cseq),
                     ],
                     body: resp_body,
+                    peer: None,
                 };
                 let resp_bytes = serialize_response(&wire_to_response(&resp_wire).unwrap());
                 peer.send_to(&resp_bytes, source).await.unwrap();

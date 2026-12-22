@@ -819,7 +819,6 @@ const cases: Case[] = [
   },
   {
     name: "media-g729-only-488",
-    expectFail: { task: "2.4", error: /got 500/ },
     run: withMediaCall(async (call) => {
       const { status } = await call.invite([
         `m=audio ${call.rtp.port} RTP/AVP 18`,
@@ -830,7 +829,6 @@ const cases: Case[] = [
   },
   {
     name: "media-t38-reinvite-488",
-    expectFail: { task: "2.4", error: /got 500/ },
     run: withMediaCall(async (call) => {
       await answeredMediaCall(call);
       const { status } = await call.invite([
@@ -842,7 +840,6 @@ const cases: Case[] = [
   },
   {
     name: "media-spoofed-rtp",
-    expectFail: { task: "2.1", error: /echoed during the spoofed flood/ },
     run: withMediaCall(async (call) => {
       await answeredMediaCall(call);
       const attacker = await Udp.open();
@@ -865,7 +862,6 @@ const cases: Case[] = [
   },
   {
     name: "media-forged-rtcp-bye",
-    expectFail: { task: "2.2", error: /only 0 of 50/ },
     run: withMediaCall(async (call) => {
       await answeredMediaCall(call);
       const attacker = await Udp.open();
@@ -883,7 +879,6 @@ const cases: Case[] = [
   },
   {
     name: "media-hold-outlives-idle-limit",
-    expectFail: { task: "2.4", error: /resume got 500/ },
     run: withMediaCall(async (call) => {
       call.idleMs = 2_000;
       await answeredMediaCall(call);

@@ -7411,6 +7411,7 @@ fn op_sip_send_next(
             status: u16,
             reason: &'a str,
             headers: &'a [(String, String)],
+            peer: &'a Option<crate::sip::SipPeerWire>,
         }
         let resp = crate::sip::next_outbound_response(id)
             .await
@@ -7419,6 +7420,7 @@ fn op_sip_send_next(
             status: resp.status,
             reason: &resp.reason,
             headers: &resp.headers,
+            peer: &resp.peer,
         })
         .map_err(|e| e.to_string())?;
         let meta_len = u32::try_from(meta_bytes.len())
@@ -13265,6 +13267,7 @@ fn read_sip_response(
         reason,
         headers,
         body,
+        peer: None,
     }))
 }
 

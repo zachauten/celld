@@ -41,14 +41,20 @@ export class MediaCall extends DurableObject {
 
         let answerSdp;
         try {
-          answerSdp = await this.media.acceptOffer(offerSdp);
+          answerSdp = await this.media.acceptOffer(offerSdp, {
+            // A caller behind a NAT sends audio from this IP, not the one in its SDP.
+            signalingAddress: request.peer?.remoteAddress,
+          });
         } catch (err) {
           console.error("[MediaCall.sip] acceptOffer failed:", err, { offerSdp });
           if (isNew && this.media) {
             await this.media.close().catch(() => {});
             this.media = null;
           }
-          return request.createResponse(488, "Not Acceptable Here");
+          // A refused re-INVITE leaves the call and its audio as they were.
+          return err.name === "UnsupportedMediaError"
+            ? request.createResponse(488, "Not Acceptable Here")
+            : request.createResponse(500, "Server Internal Error");
         }
 
         if (isNew) {

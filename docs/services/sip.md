@@ -82,6 +82,7 @@ Represents a SIP response.
 - `response.reason`: string reason phrase.
 - `response.headers`: `SipHeaders` instance.
 - `response.body`: string or `null`.
+- `response.peer`: who sent a response that `send()` received, in the shape of `request.peer`. Pass `response.peer.remoteAddress` to [`applyAnswer()`](./media.md#who-is-heard).
 
 #### `SipHeaders`
 

@@ -110,6 +110,19 @@
     );
   }
 
+  /** The peer offered no audio that this session can use. Answer it with `488`. */
+  class UnsupportedMediaError extends Error {
+    get name() { return "UnsupportedMediaError"; }
+  }
+
+  function negotiated(json) {
+    const result = JSON.parse(json);
+    if (result.unsupported !== undefined) {
+      throw new UnsupportedMediaError(result.unsupported);
+    }
+    return result;
+  }
+
   class MediaSession extends EventTarget {
     constructor(meta) {
       super();
@@ -278,15 +291,27 @@
       return __media_create_offer(this._id, JSON.stringify(options || {}));
     }
 
-    async acceptOffer(offerSdp) {
-      const res = JSON.parse(await __media_accept_offer(this._id, String(offerSdp)));
+    async acceptOffer(offerSdp, options = {}) {
+      const res = negotiated(
+        await __media_accept_offer(
+          this._id,
+          String(offerSdp),
+          JSON.stringify(options || {}),
+        ),
+      );
       this._applyMeta(res.meta);
       return res.answerSdp;
     }
 
-    async applyAnswer(answerSdp) {
-      const meta = JSON.parse(await __media_apply_answer(this._id, String(answerSdp)));
-      this._applyMeta(meta);
+    async applyAnswer(answerSdp, options = {}) {
+      const res = negotiated(
+        await __media_apply_answer(
+          this._id,
+          String(answerSdp),
+          JSON.stringify(options || {}),
+        ),
+      );
+      this._applyMeta(res.meta);
     }
 
     async update(patch) {
@@ -542,6 +567,7 @@
     MediaSession,
     MediaBridge,
     MediaOutputQueue,
+    UnsupportedMediaError,
     createMediaSession,
     bridge,
     parseSdp,

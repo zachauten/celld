@@ -163,7 +163,10 @@ export class FrontDeskCall extends DurableObject {
 
       if (method === "INVITE") {
         if (isBLeg) {
-          return request.createResponse(481, "Call/Transaction Does Not Exist");
+          // The agent's phone may ask to change its media. Refusing keeps the call.
+          return this.bDialog
+            ? request.createResponse(488, "Not Acceptable Here")
+            : request.createResponse(481, "Call/Transaction Does Not Exist");
         }
 
         const did = normalizeDid(request.uri || request.headers.get("To"));
@@ -214,11 +217,17 @@ export class FrontDeskCall extends DurableObject {
 
         let answerSdp;
         try {
-          answerSdp = await this.aMedia.acceptOffer(offerSdp);
+          answerSdp = await this.aMedia.acceptOffer(offerSdp, {
+            // A caller behind a NAT sends audio from this IP, not the one in its SDP.
+            signalingAddress: request.peer?.remoteAddress,
+          });
         } catch (err) {
           console.error("[FrontDeskCall.sip] acceptOffer failed:", err);
           if (isNew) await this.#cleanup("accept_offer_failed");
-          return request.createResponse(488, "Not Acceptable Here");
+          // A refused re-INVITE leaves the call and its audio as they were.
+          return err.name === "UnsupportedMediaError"
+            ? request.createResponse(488, "Not Acceptable Here")
+            : request.createResponse(500, "Server Internal Error");
         }
 
         const contactHost = request.peer?.localAddress || "127.0.0.1:5060";
@@ -657,12 +666,19 @@ export class FrontDeskCall extends DurableObject {
       }
 
       const answerSdp = typeof bRes.text === "function" ? await bRes.text() : String(bRes.body || "");
-      await bMedia.applyAnswer(answerSdp);
-
       const bDialog = SipDialog.fromClientTransaction(bInvite, bRes, {
         destination: target.hostPort,
       });
       await bDialog.ack();
+      try {
+        await bMedia.applyAnswer(answerSdp, {
+          signalingAddress: bRes.peer?.remoteAddress,
+        });
+      } catch (err) {
+        // The agent has already picked up, so hang up.
+        await bDialog.bye().catch(() => {});
+        throw err;
+      }
 
       // Tear down Gemini Live WS and JS audio pumps before handing aMedia to Rust bridge()
       await this.#stopGeminiAndPumps();

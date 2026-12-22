@@ -55,6 +55,7 @@ pub fn response_to_wire(res: &rsip::Response) -> SipResponseWire {
         reason,
         headers,
         body: res.body.clone(),
+        peer: None,
     }
 }
 
@@ -352,6 +353,7 @@ pub(super) fn parse_wire_message(bytes: &[u8]) -> Result<ParsedSipMessage> {
             reason,
             headers,
             body,
+            peer: None,
         }));
     }
 
@@ -496,6 +498,7 @@ pub(super) fn build_wire_synthetic_response_wire(
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect(),
         body: Vec::new(),
+        peer: None,
     };
     complete_response(&mut response, req);
     response

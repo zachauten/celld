@@ -271,6 +271,8 @@
       this.reason = init.reason || defaultReason(status);
       this.headers = new SipHeaders(init.headers);
       this._bodyBytes = toUint8Array(init.body);
+      // Who sent it, when `send()` received it.
+      this.peer = init.peer;
 
       // Copy required headers from request if provided (RFC 3261 Section 8.2.6)
       if (init.request && init.request instanceof SipRequest) {
@@ -603,6 +605,7 @@
     return new SipResponse(meta.status, {
       reason: meta.reason,
       headers: meta.headers,
+      peer: __celld.__sipPeer(meta.peer),
       body: framed.subarray(4 + metaLen),
     });
   }
