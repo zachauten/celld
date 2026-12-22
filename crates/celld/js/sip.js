@@ -145,6 +145,15 @@
     return _encoder.encode(String(body));
   }
 
+  const TOKEN = /^[\w!%*+.`'~-]+$/;
+
+  // The tag in a From or To value. Only what follows the brackets belongs to
+  // the header.
+  function headerTag(value) {
+    const params = String(value ?? "").replace(/^[^]*>/, "");
+    return /;\s*tag\s*=\s*([^;\s]+)/i.exec(params)?.[1];
+  }
+
   class SipRequest {
     constructor(input, maybeUriOrInit, maybeInit) {
       let method;
@@ -183,6 +192,22 @@
 
     get callId() {
       return this.headers.get("call-id");
+    }
+
+    // Our tag in the call: the one the peer sent back in To or, before that,
+    // the one every response to this request gets.
+    get toTag() {
+      return headerTag(this.headers.get("to")) ?? this._toTag;
+    }
+
+    set toTag(tag) {
+      if (headerTag(this.headers.get("to"))) {
+        throw new TypeError("toTag is settled: the request is inside a call");
+      }
+      if (typeof tag !== "string" || !TOKEN.test(tag)) {
+        throw new TypeError("toTag must be a SIP token");
+      }
+      this._toTag = tag;
     }
 
     get cseq() {
@@ -290,9 +315,7 @@
         // 3. To (add tag for non-100 if none exists)
         if (!this.headers.has("to") && req.headers.has("to")) {
           let toVal = req.headers.get("to");
-          // Only what follows the brackets belongs to the header.
-          const params = toVal.slice(toVal.lastIndexOf(">") + 1);
-          if (this.status !== 100 && !/;\s*tag\s*=/i.test(params)) {
+          if (this.status !== 100 && !headerTag(toVal)) {
             req._toTag ??= generateHex(4);
             toVal += `;tag=${req._toTag}`;
           }
@@ -362,6 +385,7 @@
       case 403: return "Forbidden";
       case 404: return "Not Found";
       case 405: return "Method Not Allowed";
+      case 407: return "Proxy Authentication Required";
       case 408: return "Request Timeout";
       case 480: return "Temporarily Unavailable";
       case 481: return "Call/Transaction Does Not Exist";
@@ -543,60 +567,309 @@
     }
   }
 
-  async function hashHex(algorithm, input) {
-    const norm = String(algorithm || "MD5").toUpperCase().replace(/-SESS$/, "");
-    const subtleAlg = norm === "SHA-256" || norm === "SHA256" ? "SHA-256" : "MD5";
-    const digest = await crypto.subtle.digest(subtleAlg, _encoder.encode(input));
-    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  // -------------------------------------------------------------------------
+  // Digest authentication (RFC 3261 Section 22, RFC 7616, RFC 8760)
+  // -------------------------------------------------------------------------
+
+  // Strongest first. SHA-512-256 is missing because this runtime has no hash
+  // for it: it is not SHA-512 cut short.
+  const DIGEST_ALGORITHMS = ["SHA-256", "MD5"];
+  const HASH_HEX_LENGTH = { "SHA-256": 64, MD5: 32 };
+  const DEFAULT_NONCE_TTL_MS = 300_000;
+  const MIN_SECRET_BYTES = 16;
+
+  // Which hash an `algorithm` parameter means, or null when it is unsupported.
+  // Without the parameter it is MD5.
+  function digestAlgorithm(name) {
+    const upper = String(name || "MD5").toUpperCase();
+    const session = upper.endsWith("-SESS");
+    const base = session ? upper.slice(0, -"-SESS".length) : upper;
+    const hash = base === "SHA256" ? "SHA-256" : base;
+    return DIGEST_ALGORITHMS.includes(hash) ? { hash, session } : null;
+  }
+
+  const toHex = (bytes) =>
+    Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
+
+  async function hashHex(hash, input) {
+    return toHex(await crypto.subtle.digest(hash, _encoder.encode(input)));
+  }
+
+  // Both are hexadecimal text. The comparison time does not depend on where
+  // they differ.
+  function sameHex(a, b) {
+    const [left, right] = [_encoder.encode(a), _encoder.encode(b)];
+    return left.length === right.length && crypto.subtle.timingSafeEqual(left, right);
+  }
+
+  const quote = (value) => `"${String(value).replace(/["\\]/g, "\\$&")}"`;
+
+  // The challenges or credentials in one header value, in order. One value can
+  // hold several, because their parameters are joined by the same comma
+  // (RFC 9110 Section 11.3). `malformed` marks an entry that ended in something
+  // unreadable or names a parameter twice.
+  function parseAuthHeader(value) {
+    const text = String(value);
+    let at = 0;
+    const take = (pattern) => {
+      pattern.lastIndex = at;
+      const match = pattern.exec(text);
+      if (match) at = pattern.lastIndex;
+      return match;
+    };
+    const entries = [];
+    while (true) {
+      take(/[\s,]+/y);
+      if (at >= text.length) return entries;
+      const entry = entries.at(-1);
+      const param = take(
+        /([!#$%&'*+.^_`|~\w-]+)\s*=\s*(?:"((?:[^"\\]|\\[^])*)"|([^\s,"]+))(?=[\s,]|$)/y,
+      );
+      if (param && entry) {
+        const name = param[1].toLowerCase();
+        if (Object.hasOwn(entry.params, name)) entry.malformed = true;
+        entry.params[name] = param[2]?.replace(/\\([^])/g, "$1") ?? param[3];
+        continue;
+      }
+      const scheme = !param && take(/([!#$%&'*+.^_`|~\w-]+)(?=[\s,]|$)/y);
+      if (!scheme) {
+        if (entry) entry.malformed = true;
+        return entries;
+      }
+      entries.push({ scheme: scheme[1].toLowerCase(), params: {}, malformed: false });
+      // Other schemes, such as Basic, may have one opaque value instead.
+      take(/\s+[\w.~+/-]+=*\s*(?=,|$)/y);
+    }
   }
 
   function parseDigestChallenge(headerVal) {
     if (!headerVal) return null;
-    const trimmed = String(headerVal).trim();
-    if (!/^digest\s+/i.test(trimmed)) return null;
-    const rest = trimmed.replace(/^digest\s+/i, "");
-    const params = {};
-    const re = /([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|([^,\s]+))/g;
-    let match;
-    while ((match = re.exec(rest)) !== null) {
-      params[match[1].toLowerCase()] = match[2] !== undefined ? match[2] : match[3];
-    }
-    return params;
+    return parseAuthHeader(headerVal).find((c) => c.scheme === "digest")?.params ?? null;
   }
 
-  async function buildDigestAuthHeader({ challengeHeader, username, password, method, uri }) {
-    const params = parseDigestChallenge(challengeHeader);
-    if (!params?.realm || !params?.nonce) return null;
-    const rawAlg = (params.algorithm || "MD5").toUpperCase();
-    const isSess = rawAlg.endsWith("-SESS");
-
-    let ha1 = await hashHex(rawAlg, `${username}:${params.realm}:${password}`);
-    const ha2 = await hashHex(rawAlg, `${method}:${uri}`);
-    const useAuthQop = (params.qop || "")
-      .split(",")
-      .map((q) => q.trim().toLowerCase())
-      .includes("auth");
-    const cnonce = generateHex(4);
-    const nc = "00000001";
-
-    if (isSess) {
-      ha1 = await hashHex(rawAlg, `${ha1}:${params.nonce}:${cnonce}`);
+  // The strongest challenge that this side can answer. Null when there is no
+  // digest challenge at all.
+  function chooseChallenge(headerValues) {
+    const offered = headerValues.flatMap(parseAuthHeader)
+      .filter((c) => c.scheme === "digest" && c.params.realm && c.params.nonce)
+      .map((c) => c.params);
+    if (offered.length === 0) return null;
+    const usable = offered.flatMap((params) => {
+      const algorithm = digestAlgorithm(params.algorithm);
+      const qop = params.qop?.split(",").map((q) => q.trim().toLowerCase());
+      if (!algorithm || (qop && !qop.includes("auth"))) return [];
+      const rank = 2 * DIGEST_ALGORITHMS.indexOf(algorithm.hash) + (qop ? 0 : 1);
+      return [{ params, algorithm, useQop: Boolean(qop), rank }];
+    });
+    if (usable.length === 0) {
+      const list = offered.map((p) => `${p.algorithm ?? "MD5"} with qop=${p.qop ?? "none"}`);
+      throw new Error(
+        `The server offers no digest challenge that celld supports (${list.join("; ")}). ` +
+          `Supported: ${DIGEST_ALGORITHMS.join(", ")} with qop=auth or none.`,
+      );
     }
-    const response = useAuthQop
-      ? await hashHex(rawAlg, `${ha1}:${params.nonce}:${nc}:${cnonce}:auth:${ha2}`)
-      : await hashHex(rawAlg, `${ha1}:${params.nonce}:${ha2}`);
+    return usable.reduce((best, next) => next.rank < best.rank ? next : best);
+  }
+
+  async function computeDigestHa1({ username, realm, password, algorithm = "SHA-256" }) {
+    const known = digestAlgorithm(algorithm);
+    if (!known || known.session) {
+      throw new TypeError(`Unsupported digest algorithm: ${algorithm}`);
+    }
+    return await hashHex(known.hash, `${username}:${realm}:${password}`);
+  }
+
+  // The `response` parameter. `nc` and `cnonce` are absent without qop.
+  async function digestResponse({ hash, ha1, nonce, nc, cnonce, method, uri }) {
+    const ha2 = await hashHex(hash, `${method}:${uri}`);
+    const use = nc === undefined ? nonce : `${nonce}:${nc}:${cnonce}:auth`;
+    return await hashHex(hash, `${ha1}:${use}:${ha2}`);
+  }
+
+  // `challengeHeader` is one header value, or all of them. `nc` and `cnonce` are
+  // for a caller that uses a nonce again.
+  async function buildDigestAuthHeader({
+    challengeHeader, username, password, method, uri, nc = 1, cnonce = generateHex(8),
+  }) {
+    const values = Array.isArray(challengeHeader) ? challengeHeader : [challengeHeader];
+    const choice = chooseChallenge(values.filter(Boolean));
+    if (!choice) return null;
+    const { params: { realm, nonce, algorithm, opaque }, useQop } = choice;
+    const { hash, session } = choice.algorithm;
+    const count = Number(nc).toString(16).padStart(8, "0");
+
+    let ha1 = await hashHex(hash, `${username}:${realm}:${password}`);
+    if (session) ha1 = await hashHex(hash, `${ha1}:${nonce}:${cnonce}`);
+    const response = await digestResponse({
+      hash, ha1, nonce, method, uri,
+      ...(useQop ? { nc: count, cnonce } : {}),
+    });
 
     const parts = [
-      `username="${username}"`,
-      `realm="${params.realm}"`,
-      `nonce="${params.nonce}"`,
-      `uri="${uri}"`,
+      `username=${quote(username)}`,
+      `realm=${quote(realm)}`,
+      `nonce=${quote(nonce)}`,
+      `uri=${quote(uri)}`,
       `response="${response}"`,
     ];
-    if (params.algorithm) parts.push(`algorithm=${params.algorithm}`);
-    if (params.opaque !== undefined) parts.push(`opaque="${params.opaque}"`);
-    if (useAuthQop) parts.push(`qop=auth`, `nc=${nc}`, `cnonce="${cnonce}"`);
+    if (algorithm) parts.push(`algorithm=${algorithm}`);
+    if (opaque !== undefined) parts.push(`opaque=${quote(opaque)}`);
+    if (useQop || session) parts.push(`cnonce=${quote(cnonce)}`);
+    if (useQop) parts.push("qop=auth", `nc=${count}`);
     return `Digest ${parts.join(", ")}`;
+  }
+
+  // The address a request came from, without the port: a phone behind a NAT may
+  // come back from another one.
+  function sourceIp(request) {
+    const remote = String(request.peer?.remoteAddress || request.remoteAddress || "");
+    return remote.replace(/:\d+$/, "").replace(/^\[|\]$/g, "").toLowerCase()
+      .replace(/^::ffff:(?=\d+\.)/, "");
+  }
+
+  // Whether the `uri` parameter names the target of the request. Parameters and
+  // headers do not count, because clients disagree on whether to repeat them.
+  function sameTarget(a, b) {
+    if (a === b) return true;
+    const [left, right] = [SipUri.parse(a), SipUri.parse(b)];
+    return Boolean(left && right) &&
+      left.scheme === right.scheme &&
+      left.user === right.user &&
+      left.host.toLowerCase() === right.host.toLowerCase() &&
+      left.port === right.port;
+  }
+
+  function createDigestAuthenticator(options) {
+    const {
+      realm,
+      secret,
+      getHa1,
+      algorithms = DIGEST_ALGORITHMS,
+      nonceTtlMs = DEFAULT_NONCE_TTL_MS,
+      replayStore,
+      proxy = false,
+    } = options ?? {};
+    const need = (condition, what) => {
+      if (!condition) throw new TypeError(`createDigestAuthenticator() needs ${what}`);
+    };
+    need(typeof realm === "string" && /^[^\x00-\x1f\x7f]+$/.test(realm), "a realm");
+    const secretBytes = typeof secret === "string" ? _encoder.encode(secret) : secret;
+    need(
+      secretBytes instanceof Uint8Array && secretBytes.length >= MIN_SECRET_BYTES,
+      `a secret of at least ${MIN_SECRET_BYTES} characters, the same on every node`,
+    );
+    need(typeof getHa1 === "function", "a getHa1({ username, realm, algorithm }) function");
+    need(
+      Array.isArray(algorithms) && algorithms.length > 0 &&
+        algorithms.every((a) => DIGEST_ALGORITHMS.includes(a)),
+      `algorithms from ${DIGEST_ALGORITHMS.join(" and ")}`,
+    );
+    need(nonceTtlMs > 0 && Number.isFinite(nonceTtlMs), "a positive nonceTtlMs");
+    need(
+      replayStore === undefined || typeof replayStore?.check === "function",
+      "a replayStore with a check() function",
+    );
+    const [status, challengeName, credentialsName] = proxy
+      ? [407, "Proxy-Authenticate", "Proxy-Authorization"]
+      : [401, "WWW-Authenticate", "Authorization"];
+
+    let key;
+    async function sign(...parts) {
+      key ??= await crypto.subtle.importKey(
+        "raw", secretBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"],
+      );
+      const text = _encoder.encode(JSON.stringify(["celld-sip-nonce", realm, ...parts]));
+      return toHex(await crypto.subtle.sign("HMAC", key, text));
+    }
+
+    async function challenge(request, stale = false) {
+      const [stamp, random] = [Date.now().toString(16), generateHex(8)];
+      const nonce = `${stamp}.${random}.${await sign(stamp, random, sourceIp(request))}`;
+      const response = request.createResponse(status, {
+        headers: {
+          [challengeName]: algorithms.map((algorithm) =>
+            `Digest realm=${quote(realm)}, nonce="${nonce}", algorithm=${algorithm}, ` +
+            `qop="auth"${stale ? ", stale=true" : ""}`
+          ),
+        },
+      });
+      return { ok: false, response };
+    }
+
+    // When a nonce of ours for this source runs out, or null for any other.
+    async function nonceExpiry(nonce, request) {
+      const parts = /^([0-9a-f]{1,12})\.([0-9a-f]{16})\.([0-9a-f]{64})$/.exec(nonce);
+      if (!parts) return null;
+      const [, stamp, random, mac] = parts;
+      const ours = sameHex(mac, await sign(stamp, random, sourceIp(request)));
+      return ours ? parseInt(stamp, 16) + nonceTtlMs : null;
+    }
+
+    // The credentials for our realm, if they have all that a check needs.
+    function credentials(request) {
+      const entry = request.headers.getAll(credentialsName).flatMap(parseAuthHeader)
+        .find((c) => c.scheme === "digest" && c.params.realm === realm);
+      if (!entry || entry.malformed) return null;
+      const { params } = entry;
+      const algorithm = digestAlgorithm(params.algorithm);
+      const fits = params.username && params.nonce && params.cnonce &&
+        algorithm && !algorithm.session && algorithms.includes(algorithm.hash) &&
+        params.qop?.toLowerCase() === "auth" &&
+        params.userhash?.toLowerCase() !== "true" &&
+        /^[0-9a-f]{8}$/i.test(params.nc) && parseInt(params.nc, 16) > 0 &&
+        /^[0-9a-f]+$/i.test(params.response) &&
+        params.response.length === HASH_HEX_LENGTH[algorithm.hash] &&
+        sameTarget(params.uri, request.uri);
+      return fits ? { ...params, hash: algorithm.hash } : null;
+    }
+
+    async function passwordIsRight(request, given) {
+      const { username, hash } = given;
+      const found = await getHa1({ username, realm, algorithm: hash });
+      const known = typeof found === "string" && /^[0-9a-f]+$/i.test(found) &&
+        found.length === HASH_HEX_LENGTH[hash];
+      if (!known && found != null) {
+        console.error(`getHa1() did not return a ${hash} HA1 in hexadecimal for a known user`);
+      }
+      // An unknown user costs the same work, and then fails whatever it sent.
+      const ha1 = known ? found.toLowerCase() : "0".repeat(HASH_HEX_LENGTH[hash]);
+      const expected = await digestResponse({ ...given, ha1, method: request.method });
+      return sameHex(expected, given.response.toLowerCase()) && known;
+    }
+
+    return {
+      async verify(request, { allowTrusted = false } = {}) {
+        if (!(request instanceof SipRequest)) {
+          throw new TypeError("verify() expects a SipRequest instance");
+        }
+        // These cannot be challenged (RFC 3261 Section 22.1), and nobody sent a
+        // synthetic one.
+        if (request.synthetic || request.method === "ACK" || request.method === "CANCEL") {
+          return { ok: true, via: "exempt" };
+        }
+        if (allowTrusted && request.peer?.trusted === true) {
+          return { ok: true, via: "trusted" };
+        }
+        const given = credentials(request);
+        const expiresAt = given && await nonceExpiry(given.nonce, request);
+        if (!expiresAt) return await challenge(request);
+        if (expiresAt <= Date.now()) return await challenge(request, true);
+
+        const report = (passed) =>
+          __sip_auth_result(request.txId, request.peer?.remoteAddress ?? "", passed);
+        if (!await passwordIsRight(request, given)) {
+          report(false);
+          return await challenge(request);
+        }
+        const { username, nonce } = given;
+        const use = { nonce, nc: parseInt(given.nc, 16), username, expiresAt };
+        if (replayStore && !await replayStore.check(use)) {
+          return await challenge(request, true);
+        }
+        report(true);
+        return { ok: true, via: "digest", username };
+      },
+    };
   }
 
   function parseFramedResponse(framed) {
@@ -673,10 +946,9 @@
     const username = auth?.username ?? auth?.user;
     const password = auth?.password;
     if ((res.status === 401 || res.status === 407) && username && password) {
-      const challengeHeader =
-        res.status === 401
-          ? res.headers.get("WWW-Authenticate")
-          : res.headers.get("Proxy-Authenticate");
+      const challengeHeader = res.headers.getAll(
+        res.status === 401 ? "WWW-Authenticate" : "Proxy-Authenticate",
+      );
       const headerValue = await buildDigestAuthHeader({
         challengeHeader,
         username: String(username),
@@ -916,6 +1188,8 @@
     send,
     parseDigestChallenge,
     buildDigestAuthHeader,
+    computeDigestHa1,
+    createDigestAuthenticator,
   };
 
   __celld.__sipModule = sipModule;

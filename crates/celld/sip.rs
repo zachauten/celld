@@ -198,6 +198,8 @@ pub fn stats() -> Option<SipStats> {
 
 /// Tell the limits whether `source` gave the right credentials for a request.
 pub(crate) fn report_auth_result(tx_id: u64, source: &str, passed: bool) {
+    #[cfg(test)]
+    auth_tests::note_auth_result(tx_id, source, passed);
     if let Some(actor) = sip_cmd_sender() {
         let source = source.to_string();
         let _ = actor.send(SipCommand::AuthResult {
