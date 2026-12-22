@@ -55,8 +55,9 @@ async function sign(secret, callId, random) {
 }
 
 /**
- * A tag for our side of the call with this Call-ID. Only the other side gets to
- * see it, so whoever sends it back is that side, and any node can check it.
+ * A tag for our side of the call with this Call-ID. Whoever sends it back was
+ * let in with that Call-ID, and any node can check it. It does not name the
+ * user, so another user who knows the Call-ID can get one too.
  */
 export async function callTag(env, callId) {
   const random = crypto.randomUUID().slice(0, 8) + crypto.randomUUID().slice(0, 8);

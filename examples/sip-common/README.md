@@ -43,7 +43,7 @@ celld deploy --config examples/sip-media-echo/wrangler.production.jsonc --bucket
 
 1. A new call or a `REGISTER` has to log in, unless it comes from a source that the operator trusts (`request.peer.trusted`).
 2. The Worker then checks what the user may dial, gives the call a tag signed with `SIP_NONCE_SECRET`, and sends it in a `100 Trying`.
-3. The other side repeats the tag in `ACK`, `BYE` and re-`INVITE`, so those need no login. A `CANCEL` has no tag of its own, but the runtime adds the one it saw as `request.toTag`. The tag is bound to the Call-ID, and only that side has seen it. Someone who can read unencrypted SIP on the way can copy it, as with any SIP call.
+3. The other side repeats the tag in `ACK`, `BYE` and re-`INVITE`, so those need no login. A `CANCEL` has no tag of its own, but the runtime adds the one it saw as `request.toTag`. The tag is bound to the Call-ID, not to the user: another user who logs in and learns the Call-ID can get a valid tag for it, and so end that call. Someone who can read unencrypted SIP on the way can copy it, as with any SIP call.
 4. A request without a valid tag that cannot be asked to log in gets `481`, or is dropped if it takes no response.
 
 The HTTP pages of the examples have no login. Keep that port private.

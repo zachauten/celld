@@ -251,12 +251,18 @@ SIP does not allow a challenge for `ACK` or `CANCEL`, and celld sends synthetic 
 Our tag in the call can show that without a lookup:
 
 1. After the login, set `request.toTag` to a random part and an HMAC over that part and the Call-ID.
-2. Send `await request.reply(100, "Trying", { To: `${request.headers.get("To")};tag=${request.toTag}` })` before the first use of a Durable Object. If it rejects, the caller has already cancelled: stop there.
+2. Send the tag in a `100` before the first use of a Durable Object. If that rejects, the caller has already cancelled: stop there.
+
+   ```js
+   const To = `${request.headers.get("To")};tag=${request.toTag}`;
+   await request.reply(100, "Trying", { To });
+   ```
+
 3. For an exempt request, or one with a tag in `To`, check the HMAC in `request.toTag`. An `ACK` or `BYE` from the caller carries the tag. A `CANCEL` does not, but celld adds the one it saw in the responses.
 
 For a call that celld places, use such a tag in `From`, and the requests of the other side carry it too.
 
-The tag also stands in for a login within the call, so a `BYE` or a re-`INVITE` needs no second one. Someone who can read unencrypted SIP on the way can copy it. [`examples/sip-common/auth.js`](../../examples/sip-common/auth.js) does all of this, with accounts and dial rules.
+The tag also stands in for a login within the call, so a `BYE` or a re-`INVITE` needs no second one. Someone who can read unencrypted SIP on the way can copy it. The HMAC shows only that some login was let in with this Call-ID, so also compare the tag with the one stored for the call when users must not reach each other's calls. [`examples/sip-common/auth.js`](../../examples/sip-common/auth.js) has the login, the tag, accounts and dial rules, but not that comparison.
 
 #### Replays
 
@@ -407,6 +413,8 @@ A UDP transaction stays open for 32 seconds after it ends, so 65,536 transaction
 Set `CELLD_SIP_TLS_ADDR`, `CELLD_SIP_TLS_CERT` and `CELLD_SIP_TLS_KEY` together. celld reads the files again every 30 seconds and uses a new certificate for new connections. If the files are missing or do not match, it logs a warning and keeps the old one.
 
 Connections close when a message takes more than 10 seconds to arrive, and after 15 minutes without one. A source that logged in gets 4 hours, and a trusted one is never cut off.
+
+Give a peer on TCP or TLS a `Contact` that names its transport, as in `<sip:me@pbx.example.com:5061;transport=tls>`. Without that it may send the next request of the call over UDP. `request.peer` has both parts, `localAddress` and `transport`.
 
 ## Configuration
 

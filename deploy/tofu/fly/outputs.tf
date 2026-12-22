@@ -82,6 +82,6 @@ output "r2_secret_access_key" {
 }
 
 output "celld_deploy_example" {
-  description = "Example command to deploy the sip-media-echo Worker project to the fleet bucket."
-  value       = "celld deploy examples/sip-media-echo --bucket s3://${cloudflare_r2_bucket.fleet.name}${local.bucket_prefix} --endpoint ${local.r2_endpoint} --region auto"
+  description = "Example command to deploy the sip-media-echo Worker project to the fleet bucket. The config needs login variables first, see examples/sip-common/README.md."
+  value       = "celld deploy --config examples/sip-media-echo/wrangler.production.jsonc --bucket s3://${cloudflare_r2_bucket.fleet.name}${local.bucket_prefix} --endpoint ${local.r2_endpoint} --region auto"
 }
