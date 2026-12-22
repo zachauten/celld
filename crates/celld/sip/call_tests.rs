@@ -384,12 +384,13 @@ fn a_digest_retry_is_a_new_transaction_under_the_same_ring_limit() {
             callee.send(&challenge, celld).await;
             callee.expect("ACK").await;
             let (second, _) = callee.expect("INVITE").await;
-            let retried = std::time::Instant::now();
+            let retried = crate::asyncrt::mono_ms();
             assert_ne!(line(&second, "Via"), line(&first, "Via"));
             assert_eq!(line(&second, "CSeq"), "8 INVITE");
             callee.send(&callee.response(&second, "180 Ringing"), celld).await;
             assert_eq!(line(&peer.expect("200").await.0, "X-Result"), "TimeoutError");
-            assert!(retried.elapsed() < Duration::from_millis(850), "{:?}", retried.elapsed());
+            let rang = crate::asyncrt::mono_ms() - retried;
+            assert!(rang < 850, "rang for {rang}ms");
         },
     );
 }

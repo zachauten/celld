@@ -326,7 +326,7 @@ fn ringing_is_refreshed_every_minute_with_the_last_18x() {
         response: b"183".to_vec(),
     };
     assert!(stx.on_tick(69_999).is_empty());
-    assert_eq!(stx.on_tick(70_000), [refresh.clone()]);
+    assert_eq!(stx.on_tick(70_000), std::slice::from_ref(&refresh));
     assert!(stx.on_tick(129_999).is_empty());
     assert_eq!(stx.on_tick(130_000), [refresh]);
 }
