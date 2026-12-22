@@ -20,7 +20,8 @@ the internal listener, and object storage credentials control the fleet.
 
 ## Separate the listeners
 
-celld opens two HTTP listeners and terminates TLS on neither.
+celld opens two HTTP listeners and terminates TLS on neither. SIP and audio
+have [listeners of their own](#protect-sip-and-audio).
 
 | Listener | Serves | Required protection |
 | --- | --- | --- |
@@ -118,6 +119,32 @@ An error body has this form:
 A malformed scope returns 400. An error does not prove that the runtime is
 still resident. The runtime stop has no overall timeout, so a stop that never
 returns keeps the request pending.
+
+## Protect SIP and audio
+
+The SIP listener is on `127.0.0.1:5060` by default. Once it has a public
+address, scanners find it within hours and try to place calls at your expense.
+[SIP on the open internet](services/sip.md#on-the-open-internet) says what to
+set first. In short:
+
+- celld limits what each source may send, and never checks who a caller is.
+  The application must authenticate every request that is not from a trusted
+  network, before it calls a Durable Object. A new object leaves an ownership
+  record in the bucket for good.
+- Limit what each account may dial, and set a spending limit with the carrier.
+  A stolen password is worth money to whoever can call premium numbers with it.
+- `CELLD_SIP_TRUSTED` goes by source address. Over UDP that can be forged
+  unless the network in front of the node drops such packets. TLS prevents it.
+- Without TLS, anyone on the path reads who calls whom, and the SRTP keys,
+  which the SDP carries.
+- A media session hears only the peer that was negotiated.
+  [`allowAnySource`](services/media.md#who-is-heard) turns that off.
+- `request.flow` lets its holder reach a phone. Do not show it to others.
+- The login variables of the examples are in the deployment manifest, which
+  anyone who can read the fleet bucket can read.
+
+Nobody outside this project has reviewed the SIP and audio code yet. Have that
+done before it takes calls from strangers.
 
 ## Set the forwarded-header policy
 

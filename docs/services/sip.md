@@ -474,6 +474,18 @@ A UDP transaction stays open for 32 seconds after it ends, so 65,536 transaction
 
 [`/metrics`](#metrics) shows how close the node is to these limits, and what it dropped.
 
+A malformed request does not reach the application. That is one without a `Via`, `From`, `To`, `Call-ID` or `CSeq` that fits, with two of the last four, or with a wrong `Content-Length`. celld answers `400` where it answers `503` above, and counts it as `malformed`.
+
+### Before launch
+
+celld is tested with SIPp and with test phones on one machine. Before you depend on it for real calls:
+
+1. Run the [conformance, flood and fleet checks](../../examples/sip-load-test/README.md) on your hardware.
+2. Run twice your busiest hour for 24 hours. Memory, `celld_media_ports_in_use` and open file descriptors must stay flat.
+3. Have someone else review the security of your SIP and audio setup, and of celld.
+4. Test with your carrier and at least two kinds of phone, behind a NAT too, with hold and transfer.
+5. Start with a few numbers, alerts on the [metrics](#metrics), and a spending limit with the carrier.
+
 ### What `trusted` means over UDP
 
 `CELLD_SIP_TRUSTED` goes by the source address. Over TCP and TLS nobody can fake that. Over UDP anyone can, unless the network in front of the node drops packets that arrive from outside with your carrier's addresses. If you cannot be sure that it does, use TLS for the trunk, or have the application require credentials from UDP peers as well.
