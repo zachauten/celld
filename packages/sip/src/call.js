@@ -2,6 +2,9 @@
 // back-to-back user agent with leg "a" to the caller and leg "b" to the callee.
 // It never calls respond(), which the Worker does with what sip() returns.
 //
+// The caller's RTP can also end here: see call-media.js. A transfer adds leg
+// "c" until it has taken the place of "b".
+//
 // A request for the call can arrive while another one waits for the network, so
 // every state change is made without an await in it, and everything that awaits
 // checks `alive(call)` afterwards. The states are inviting, unacked, active and
@@ -9,6 +12,7 @@
 // while, for what its peers send again, and then deleted.
 import { send, SipHeaders, SipRequest } from "celld:sip";
 import { DurableObject } from "cloudflare:workers";
+import { anchor, answer as answerMode, transfer } from "./call-media.js";
 import {
   admitInvite,
   attemptFailure,
@@ -43,6 +47,7 @@ const DEFAULTS = {
   setupTimeoutMs: 25_000,
   ackTimeoutMs: 32_000,
   leaseRenewMs: 30_000,
+  mediaCheckMs: 30_000,
   maxDurationMs: 3_600_000,
   endedRetentionMs: 600_000,
 };
@@ -60,9 +65,11 @@ const reply = (request, { status, reason }, headers, body) =>
 
 const sdpType = (headers) => headers.get("content-type") ?? "application/sdp";
 
-// How the media of a forwarded call flows: `offer` is what leg B is asked,
-// `answer` what leg A is told, `reinvite` handles a new offer from `side`, and
-// `close` releases what the mode holds, at the end of a call or a failed setup.
+// How the media of a call flows: `offer` is what leg B is asked, `answer` what
+// leg A is told, `reinvite` handles a new offer from `side`, and `close`
+// releases what the mode holds, at the end of a call or a failed setup. `offer`
+// and `answer` may give `{ status, reason }` to refuse the call with. A mode that
+// holds something has `intact`, to tell whether it still does.
 const passthrough = {
   offer: (engine, call, request) => ({ body: request.body, contentType: sdpType(request.headers) }),
   answer: (engine, call, response) => ({
@@ -101,8 +108,9 @@ const passthrough = {
   close: () => {},
 };
 
-/** The media modes by the name that an action gives. */
-export const MEDIA = { passthrough };
+/** The media modes by name: those of a forward, and that of an answer. */
+export const MEDIA = { passthrough, anchor, answer: answerMode };
+const FORWARD_MEDIA = ["passthrough", "anchor"];
 
 /**
  * The logic of one Call object. It is not the Durable Object itself, so that
@@ -111,6 +119,7 @@ export const MEDIA = { passthrough };
 export class CallEngine {
   #call; // the stored call, null without one, undefined until read
   #reinviting = null;
+  #transferring = null;
 
   constructor(ctx, env, configFn, hooks) {
     this.ctx = ctx;
@@ -199,7 +208,7 @@ export class CallEngine {
    * BYE themselves, release the leases and report it. Does nothing the second
    * time.
    */
-  end(call, { status, reason, bye = ["a", "b"] }) {
+  end(call, { status, reason, bye = ["a", "b", "c"] }) {
     if (call.state === "ended") return;
     call.state = "ended";
     call.endedAt = Date.now();
@@ -541,29 +550,41 @@ export class CallEngine {
       deadline - Date.now(),
     );
     if (!this.alive(call)) return fail(over);
-    const plan = planAction(action, caller, Object.keys(MEDIA));
+    const plan = planAction(action, caller, FORWARD_MEDIA);
     if (plan.invalid) console.error(`sip: call=${call.callId} onInvite returned no action`);
     if (plan.status) return fail(plan);
 
     call.media = plan.media;
     const mode = MEDIA[plan.media];
-    const offer = await mode.offer(this, call, request);
-    const dialed = await this.dial(call, plan.targets, {
-      offer,
-      from: callerUri(caller, request.headers.get("from"), config),
-      hops: maxForwards(request.headers.get("max-forwards")),
-      deadline,
-      onAnswer: (leg) => {
-        call.legs.b = leg;
-        this.save(call);
-      },
-    });
-    if (!this.alive(call)) return fail(over);
-    if (!dialed.leg) return fail(dialed);
-    const answer = await mode.answer(this, call, dialed.response);
-    if (!this.alive(call)) return fail(over);
-    // The callee hung up before the caller was told of the answer.
-    if (dialed.leg.gone) return fail(UNAVAILABLE);
+    let answer;
+    if (plan.action === "answer") {
+      answer = await mode.accept(this, call, request, plan);
+      if (!this.alive(call)) return fail(over);
+    } else {
+      const offer = await mode.offer(this, call, request);
+      if (!this.alive(call)) return fail(over);
+      if (offer.status) return fail(offer);
+      // A transfer calls with these too.
+      call.hops = maxForwards(request.headers.get("max-forwards"));
+      const dialed = await this.dial(call, plan.targets, {
+        offer,
+        from: callerUri(caller, request.headers.get("from"), config),
+        hops: call.hops,
+        deadline,
+        onAnswer: (leg) => {
+          call.legs.b = leg;
+          this.save(call);
+        },
+      });
+      if (!this.alive(call)) return fail(over);
+      if (!dialed.leg) return fail(dialed);
+      answer = await mode.answer(this, call, dialed.response);
+      if (!this.alive(call)) return fail(over);
+      // The callee hung up before the caller was told of the answer.
+      if (dialed.leg.gone) return fail(UNAVAILABLE);
+    }
+    if (answer.status) return fail(answer);
+    call.hops ??= maxForwards(request.headers.get("max-forwards"));
 
     call.legs.a = {
       callId: call.callId,
@@ -577,6 +598,7 @@ export class CallEngine {
     call.status = 200;
     delete call.deadlines.setup;
     call.deadlines.ack = call.answeredAt + config.ackTimeoutMs;
+    if (mode.intact) call.deadlines["media-check"] = call.answeredAt + config.mediaCheckMs;
     this.save(call);
     await this.schedule(call);
 
@@ -610,9 +632,12 @@ export class CallEngine {
         if (call.state !== "ended") this.#bye(call, side);
         return ok();
       case "INVITE":
-        return call.state === "ended" ? gone() : this.#reinvite(call, side, request);
+        if (call.state === "ended") return gone();
+        // Leg c has nobody to talk to yet.
+        return side === "c" ? reply(request, PENDING) : this.#reinvite(call, side, request);
       case "INFO":
-        return call.state === "ended" ? gone() : this.#info(call, side, request);
+        if (call.state === "ended") return gone();
+        return side === "c" ? reply(request, PENDING) : this.#info(call, side, request);
       case "OPTIONS":
         // Peers ask this to find out whether a call is still up.
         if (call.state === "ended") return gone();
@@ -632,12 +657,15 @@ export class CallEngine {
     this.save(call);
     // The callee hung up while we waited for this.
     if (call.legs.b?.gone) return this.end(call, { reason: "callee hung up" });
+    MEDIA[call.media].start?.(this, call);
     await this.schedule(call);
   }
 
   #bye(call, side) {
     call.legs[side].gone = true;
     this.save(call);
+    // The transfer sees this.
+    if (side === "c") return;
     // While the call is set up the setup sees this. Before the ACK the caller
     // cannot be sent a BYE (RFC 3261 §15), so that waits for the ACK.
     if (call.state === "inviting" || (call.state === "unacked" && side === "b")) return;
@@ -646,7 +674,9 @@ export class CallEngine {
 
   async #reinvite(call, side, request) {
     const refuse = (refusal) => reply(request, refusal);
-    if (call.state !== "active" || this.#reinviting === call) return refuse(PENDING);
+    if (call.state !== "active" || this.#reinviting === call || this.#transferring === call) {
+      return refuse(PENDING);
+    }
     if (!request.body.byteLength) {
       return refuse({ status: 488, reason: "Not Acceptable Here" });
     }
@@ -675,6 +705,8 @@ export class CallEngine {
     if (call.state === "inviting") return reply(request, PENDING);
     const type = request.headers.get("content-type");
     const ok = () => reply(request, { status: 200, reason: "OK" });
+    // A call that we answered has nowhere to send it.
+    if (!call.legs[otherSide(side)]) return ok();
     try {
       const response = await within(
         this.sendOn(call, otherSide(side), "INFO", {
@@ -691,6 +723,25 @@ export class CallEngine {
     }
   }
 
+  /** Connect the caller to `target` instead. See transfer() in call-media.js. */
+  transfer(target) {
+    const no = (status, reason) => Promise.resolve({ ok: false, status, reason });
+    const call = this.call;
+    if (!call || call.state === "ended") return no(481, "Call/Transaction Does Not Exist");
+    // Passthrough media never comes here, so there is nothing to bridge.
+    if (call.media === "passthrough") return no(501, "Not Implemented");
+    if (call.state !== "active" || this.#transferring === call || this.#reinviting === call) {
+      return no(PENDING.status, PENDING.reason);
+    }
+    this.#transferring = call;
+    const result = transfer(this, call, target).finally(() => {
+      if (this.#transferring === call) this.#transferring = null;
+    });
+    // The app need not wait for it.
+    this.ctx.waitUntil(result);
+    return result;
+  }
+
   /** The caller never got our 2xx, such as after CANCEL. Does nothing twice. */
   abandon() {
     const call = this.call;
@@ -698,7 +749,7 @@ export class CallEngine {
     if (!call || call.state === "ended" || call.state === "inviting") return;
     call.status = 487;
     call.answeredAt = null;
-    this.end(call, { reason: "cancelled", bye: ["b"] });
+    this.end(call, { reason: "cancelled", bye: ["b", "c"] });
   }
 
   async alarm() {
@@ -712,10 +763,18 @@ export class CallEngine {
       else if (name === "ack") this.end(call, { reason: "no ACK" });
       else if (name === "duration") this.end(call, { reason: "maximum duration" });
       else if (name === "lease") this.#renew(call, now);
+      else if (name === "media-check") this.#checkMedia(call, now);
       // An overdue deadline that nothing moves would fire the alarm for ever.
       else delete call.deadlines[name];
     }
     if (this.alive(call)) await this.schedule(call);
+  }
+
+  // A restart, or the runtime, can take the media away without telling.
+  #checkMedia(call, now) {
+    if (!MEDIA[call.media].intact(call)) return this.end(call, { reason: "media_lost" });
+    call.deadlines["media-check"] = now + this.config.mediaCheckMs;
+    this.save(call);
   }
 
   // Delete an ended call once it has been kept long enough.
@@ -755,11 +814,17 @@ export function createCall(configFn) {
     /**
      * What to do with a call, `invite` being `{ uri, number, from, headers }`
      * with `from` as `{ kind: "user"|"trunk"|"anonymous", name }`. Override.
-     * Returns `{ action: "reject", status, reason }` or
-     * `{ action: "forward", targets, media: "passthrough" }`, where a target is
+     * Returns `{ action: "reject", status, reason }`,
+     * `{ action: "forward", targets, media }` or
+     * `{ action: "answer", media, onMedia }`, where a target is
      * `{ uri, auth? }`, `{ user }` or `{ trunk, number }`. An anonymous caller
      * cannot use a trunk. The `auth` of a `{ uri }` target is not stored, so it
      * answers the challenge of the INVITE but none later in the dialog.
+     *
+     * A forward's `media` is "passthrough", the default, where RTP goes directly
+     * between the two ends, or "anchor", where this node bridges it. An answer's
+     * `media` is the options of createMediaSession(), and `onMedia(session,
+     * call)` runs once the caller has acknowledged, with this object as `call`.
      *
      * A call moves to the next gateway after a 503 only. A gateway that does
      * not answer, or whose TCP port is closed, uses up the time of the call,
@@ -775,6 +840,16 @@ export function createCall(configFn) {
 
     sip(request) {
       return this.#engine.sip(request);
+    }
+
+    /**
+     * Connect the caller of an anchored or answered call to `target`, a target
+     * as above, in place of whom they talk to now, who is sent a BYE. Resolves
+     * to `{ ok: true }`, or to `{ ok: false, status, reason }` with the call as
+     * it was.
+     */
+    transfer(target) {
+      return this.#engine.transfer(target);
     }
 
     abandon() {

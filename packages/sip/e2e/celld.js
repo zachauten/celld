@@ -37,6 +37,9 @@ export async function startCelld(project, { clean = true, timeoutMs = 60_000 } =
   const httpPort = await freePort();
   const env = { ...process.env, CELLD_SIP_ADDR: `127.0.0.1:${sipPort}` };
   delete env.CELLD_NO_SIP;
+  // Anchored media, and the SDP that offers it, stay on this machine.
+  env.CELLD_MEDIA_LISTEN_ADDR = "127.0.0.1";
+  delete env.CELLD_MEDIA_ADVERTISE_ADDR;
   const args = ["dev", project, "--port", String(httpPort), "--no-watch", "--logs"];
   if (clean) args.push("--clean");
   const child = spawn(BINARY, args, { env, stdio: ["ignore", "pipe", "pipe"] });

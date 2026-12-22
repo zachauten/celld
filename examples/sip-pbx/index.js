@@ -8,9 +8,20 @@ export class Call extends sip.Call {
     // Anyone on the network can send an INVITE, so only our users and our
     // carrier may ring a phone.
     if (invite.from.kind === "anonymous") return { action: "reject", status: 403 };
+    // Dial "echo" to hear yourself.
+    if (invite.number === "echo") {
+      return {
+        action: "answer",
+        // The frames as they came, so nothing is transcoded.
+        media: { format: "encoded" },
+        onMedia: async (session) => await session.readable.pipeTo(session.writable),
+      };
+    }
     return {
       action: "forward",
-      media: "passthrough",
+      // RTP goes through this node, so that the call can be transferred and the
+      // phones need not reach each other.
+      media: "anchor",
       targets: [{ user: invite.number }],
     };
   }

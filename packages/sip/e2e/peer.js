@@ -2,7 +2,7 @@
 // message it receives in arrival order, and answers inbound requests, so it can
 // be a caller, a callee or a carrier.
 import dgram from "node:dgram";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 
 const COMPACT = {
@@ -21,6 +21,20 @@ function headerName(name) {
 }
 
 export const token = () => randomBytes(8).toString("hex");
+
+const md5 = (text) => createHash("md5").update(text).digest("hex");
+
+/** The Authorization value that answers a Digest `challenge`. */
+export function authorization(challenge, { method, uri, username, password }) {
+  const [, realm] = /realm="([^"]*)"/.exec(challenge);
+  const [, nonce] = /nonce="([^"]*)"/.exec(challenge);
+  const cnonce = token();
+  const nc = "00000001";
+  const ha1 = md5(`${username}:${realm}:${password}`);
+  const response = md5(`${ha1}:${nonce}:${nc}:${cnonce}:auth:${md5(`${method}:${uri}`)}`);
+  return `Digest username="${username}", realm="${realm}", nonce="${nonce}", uri="${uri}", ` +
+    `response="${response}", algorithm=MD5, cnonce="${cnonce}", qop=auth, nc=${nc}`;
+}
 
 export function parseMessage(data) {
   const split = data.indexOf("\r\n\r\n");

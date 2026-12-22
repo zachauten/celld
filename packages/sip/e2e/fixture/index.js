@@ -1,11 +1,38 @@
 // examples/sip-pbx, plus a user from outside the config, trunks and timings
 // that a test can supply, an onInvite that a test can script, and an HTTP
 // handler that lets a test call the Registrar and a Trunk as the Call object
-// does, and see what a Call object has stored.
+// does, see what a Call object has stored, and transfer a call.
 import { buildDigestAuthHeader } from "celld:sip";
 import { config } from "../../../../examples/sip-pbx/config.js";
 import { Call as ExampleCall } from "../../../../examples/sip-pbx/index.js";
 import { defineSip } from "../../src/index.js";
+
+// What an answered call does with its audio, by name, as a header cannot carry
+// a function. "<name> <json>" passes the JSON to it.
+const MEDIA_HANDLERS = {
+  // Plays back what it hears, through a queue as an agent would.
+  async echo(session) {
+    const queue = session.createOutputQueue({
+      onError: (error) => console.log(`e2e queue error ${error.message}`),
+    });
+    await session.readFrames((frame) => queue.enqueue(frame));
+  },
+  // Transfers at once, while something reads the session.
+  async transfer(session, call, target) {
+    const reading = MEDIA_HANDLERS.echo(session);
+    console.log(`e2e transfer ${JSON.stringify(await call.transfer(target))}`);
+    await reading;
+  },
+  // Transfers when the caller presses 0.
+  async dtmf(session, call, target) {
+    session.addEventListener("dtmf", async ({ digit }) => {
+      if (digit === "0") {
+        console.log(`e2e transfer ${JSON.stringify(await call.transfer(target))}`);
+      }
+    });
+    await MEDIA_HANDLERS.echo(session);
+  },
+};
 
 // A test knows the ports of its fake peers only when it runs, so it puts its
 // trunks in .dev.vars.
@@ -16,10 +43,14 @@ const sip = defineSip((env) => ({
 }));
 
 export class Call extends sip.Call {
-  // An X-Test-Action header is what to return; without one, as the example does.
+  // An X-Test-Action header is what to return; without one, as the example does,
+  // but with passthrough media.
   async onInvite(invite) {
     const scripted = invite.headers.get("x-test-action");
-    if (!scripted) return ExampleCall.prototype.onInvite.call(this, invite);
+    if (!scripted) {
+      const action = await ExampleCall.prototype.onInvite.call(this, invite);
+      return action.action === "forward" ? { ...action, media: "passthrough" } : action;
+    }
     const seen = {
       from: invite.from,
       number: invite.number,
@@ -29,7 +60,13 @@ export class Call extends sip.Call {
     console.log(`e2e invite ${JSON.stringify(seen)}`);
     if (scripted === "throw") throw new Error("scripted failure");
     if (scripted === "hang") return new Promise(() => {});
-    return JSON.parse(scripted);
+    const action = JSON.parse(scripted);
+    if (typeof action.onMedia === "string") {
+      const [name, ...rest] = action.onMedia.split(" ");
+      const argument = rest.length ? JSON.parse(rest.join(" ")) : undefined;
+      action.onMedia = (session, call) => MEDIA_HANDLERS[name](session, call, argument);
+    }
+    return action;
   }
 
   async onCallEnd(cdr) {
@@ -54,7 +91,7 @@ export default {
   scheduled: sip.scheduled,
   async fetch(request, env) {
     const { aor, trunk, call, method, args = [], ...rest } = await request.json();
-    if (call) return Response.json(await env.CALLS.getByName(call)[method]());
+    if (call) return Response.json(await env.CALLS.getByName(call)[method](...args) ?? null);
     if (trunk) {
       return Response.json(await env.TRUNKS.getByName(trunk)[method](...args) ?? null);
     }

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import dgram from "node:dgram";
 import { once } from "node:events";
 import { rm, writeFile } from "node:fs/promises";
@@ -9,7 +8,7 @@ import { after, before, describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { startCelld } from "./celld.js";
-import { Peer, token } from "./peer.js";
+import { authorization, Peer, token } from "./peer.js";
 
 const PROJECT = fileURLToPath(new URL("./fixture", import.meta.url));
 const DEV_VARS = fileURLToPath(new URL("./fixture/.dev.vars", import.meta.url));
@@ -17,7 +16,6 @@ const SCENARIO = fileURLToPath(
   new URL("../../../examples/sip-load-test/scenarios/uac_b2bua.xml", import.meta.url),
 );
 const SIPP = spawnSync("sipp", ["-v"]).error ? null : "sipp";
-const md5 = (text) => createHash("md5").update(text).digest("hex");
 
 // Short timings, so that the tests of them do not take minutes.
 const TIMINGS = {
@@ -32,17 +30,6 @@ const sdp = (port) =>
   `m=audio ${port} RTP/AVP 0\r\n`;
 const SDP_TYPE = ["Content-Type", "application/sdp"];
 const tagOf = (value) => /;tag=([^;>]+)/.exec(value)?.[1];
-
-function authorization(challenge, { method, uri, username, password }) {
-  const [, realm] = /realm="([^"]*)"/.exec(challenge);
-  const [, nonce] = /nonce="([^"]*)"/.exec(challenge);
-  const cnonce = token();
-  const nc = "00000001";
-  const ha1 = md5(`${username}:${realm}:${password}`);
-  const response = md5(`${ha1}:${nonce}:${nc}:${cnonce}:auth:${md5(`${method}:${uri}`)}`);
-  return `Digest username="${username}", realm="${realm}", nonce="${nonce}", uri="${uri}", ` +
-    `response="${response}", algorithm=MD5, cnonce="${cnonce}", qop=auth, nc=${nc}`;
-}
 
 /** A fake phone or gateway. It accepts BYE, INFO and OPTIONS by itself. */
 async function fakePeer(name) {
@@ -787,8 +774,9 @@ describe("call", () => {
   test("refuses what it cannot do", async () => {
     const cases = [
       [{ action: { action: "reject", status: 486, reason: "Busy\u0001Here" } }, 486],
-      [{ action: { action: "answer" } }, 501],
-      [{ action: { ...forward({ user: "bob" }), media: "anchor" } }, 501],
+      // An answer needs an onMedia, which a header cannot carry.
+      [{ action: { action: "answer" } }, 500],
+      [{ action: { ...forward({ user: "bob" }), media: "answer" } }, 501],
       [{ action: forward({ trunk: "out", number: "1@evil.test" }) }, 404],
       [{ action: forward({ uri: "tel:100" }) }, 404],
       [{ action: forward({ user: "a".repeat(300) }) }, 404],

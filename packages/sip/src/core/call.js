@@ -100,7 +100,8 @@ export const trunkRefused = (caller, targets) =>
 
 /**
  * Check what onInvite returned. `media` lists the media modes of a forward that
- * are implemented. Returns `{ action: "forward", targets, media }`, or
+ * are implemented. Returns `{ action: "forward", targets, media }`,
+ * `{ action: "answer", media: "answer", options, onMedia }`, or
  * `{ status, reason }` to answer with, with `invalid` if the value is not an
  * action at all.
  */
@@ -110,9 +111,14 @@ export function planAction(action, caller, media = ["passthrough"]) {
     const valid = Number.isInteger(status) && status >= 300 && status <= 699;
     return response(valid ? status : 403, clean(reason) || (valid ? "Rejected" : "Forbidden"));
   }
-  if (action?.action === "answer") return response(501, "Not Implemented");
+  const invalid = { ...response(500, "Server Internal Error"), invalid: true };
+  if (action?.action === "answer") {
+    const { media: options = {}, onMedia } = action;
+    if (typeof onMedia !== "function" || typeof options !== "object" || !options) return invalid;
+    return { action: "answer", media: "answer", options, onMedia };
+  }
   const targets = action?.action === "forward" ? [action.targets ?? []].flat() : [];
-  if (!targets.length) return { ...response(500, "Server Internal Error"), invalid: true };
+  if (!targets.length) return invalid;
   if (trunkRefused(caller, targets)) return response(403, "Forbidden");
   const mode = action.media ?? "passthrough";
   if (!media.includes(mode)) return response(501, "Not Implemented");
@@ -174,9 +180,9 @@ export const nextStep = (outcome) =>
 
 export const otherSide = (side) => side === "a" ? "b" : "a";
 
-/** The leg, "a" or "b", whose dialog a request is in: Call-ID and both tags. */
+/** The leg, "a", "b" or "c", whose dialog a request is in: Call-ID and both tags. */
 export function matchLeg(call, { callId, from, to }) {
-  return ["a", "b"].find((side) => {
+  return ["a", "b", "c"].find((side) => {
     const leg = call?.legs[side];
     return leg && leg.callId === callId && leg.remoteTag === tagOf(from) &&
       leg.localTag === tagOf(to);

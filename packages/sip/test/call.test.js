@@ -165,9 +165,25 @@ describe("the action of onInvite", () => {
     assert.equal(planAction(forward([trunk]), { kind: "surprise" }).status, 403);
   });
 
+  test("answers with the options and onMedia of the action", () => {
+    const onMedia = () => {};
+    assert.deepEqual(planAction({ action: "answer", onMedia }, anonymous), {
+      action: "answer",
+      media: "answer",
+      options: {},
+      onMedia,
+    });
+    const options = { format: "encoded" };
+    assert.equal(planAction({ action: "answer", media: options, onMedia }, user).options, options);
+    // Without something to use the audio, or with a mode in place of options.
+    for (const action of [{ action: "answer" }, { action: "answer", onMedia, media: "anchor" }]) {
+      assert.equal(planAction(action, user).invalid, true);
+    }
+  });
+
   test("refuses what is not implemented", () => {
     assert.equal(planAction(forward([{ user: "bob" }], "anchor"), user).status, 501);
-    assert.equal(planAction({ action: "answer" }, user).status, 501);
+    assert.equal(planAction(forward([{ user: "bob" }], "answer"), user).status, 501);
     assert.equal(
       planAction(forward([{ user: "b" }], "anchor"), user, ["passthrough", "anchor"]).media,
       "anchor",
@@ -264,12 +280,15 @@ test("a request is in a leg's dialog only with its Call-ID and both tags", () =>
     legs: {
       a: { callId: "c", remoteTag: "their", localTag: "our" },
       b: { callId: "b2b-1-c", remoteTag: null, localTag: "bleg-1" },
+      // The leg that a transfer is calling.
+      c: { callId: "b2b-2-c", remoteTag: "new", localTag: "bleg-2" },
     },
   };
   const match = (callId, from, to) =>
     matchLeg(call, { callId, from: `<sip:a@h>${from}`, to: `<sip:b@h>${to}` });
   assert.equal(match("c", ";tag=their", ";tag=our"), "a");
   assert.equal(match("b2b-1-c", "", ";tag=bleg-1"), "b");
+  assert.equal(match("b2b-2-c", ";tag=new", ";tag=bleg-2"), "c");
   assert.equal(match("c", ";tag=other", ";tag=our"), null);
   assert.equal(match("c", ";tag=their", ";tag=other"), null);
   assert.equal(match("c", ";tag=our", ";tag=their"), null);
