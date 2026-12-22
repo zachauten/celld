@@ -822,6 +822,22 @@ impl ServerTransactions {
             .collect()
     }
 
+    /// How many INVITEs got a final response whose ACK is still to come. A
+    /// challenge does not count: it is sent once, and scanners never confirm it.
+    pub fn unconfirmed(&self) -> usize {
+        self.table
+            .values()
+            .filter(|tx| match tx.state {
+                ServerTxState::Accepted => !tx.acked,
+                ServerTxState::Completed => {
+                    let status = tx.last_response.as_ref().map(|(status, _)| *status);
+                    tx.kind == ServerTxKind::Invite && !matches!(status, Some(401 | 407))
+                }
+                _ => false,
+            })
+            .count()
+    }
+
     /// Whether [`Self::on_request`] would open a transaction, so that a limit can
     /// be checked first. Repeats, ACKs and matched CANCELs take nothing new.
     pub fn is_new_request(&self, branch: &str, sent_by: &str, method: &str) -> bool {
@@ -1625,6 +1641,15 @@ impl ClientTransactions {
     /// that a CANCEL asked for.
     pub fn ringing(&self) -> usize {
         self.table.values().filter(|tx| tx.is_ringing()).count()
+    }
+
+    /// How many other requests, such as a BYE, still wait for their response.
+    pub fn unconfirmed(&self) -> usize {
+        let waits = |tx: &&ClientTx| {
+            tx.kind == ClientTxKind::NonInvite
+                && matches!(tx.state, ClientTxState::Trying | ClientTxState::Proceeding)
+        };
+        self.table.values().filter(waits).count()
     }
 
     pub fn is_ringing(&self, tx_id: u64) -> bool {

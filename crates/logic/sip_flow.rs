@@ -177,6 +177,8 @@ pub enum DrainStep {
 pub struct Drain {
     limit_ms: u64,
     ended_ms: Option<u64>,
+    /// Since when there are no calls left, only goodbyes that nobody confirmed.
+    quiet_ms: Option<u64>,
 }
 
 impl Drain {
@@ -184,15 +186,31 @@ impl Drain {
         Self {
             limit_ms: now_ms.saturating_add(max_wait_ms),
             ended_ms: None,
+            quiet_ms: None,
         }
     }
 
     /// `ringing` counts INVITEs without a final response, in both directions, and
-    /// `live` the calls whose audio runs through this node.
-    pub fn step(&mut self, ringing: usize, live: usize, now_ms: u64) -> DrainStep {
+    /// `live` the calls whose audio runs through this node. `unconfirmed` counts
+    /// what is said once, such as a BYE, and lost with a packet if the node is not
+    /// there to repeat it.
+    pub fn step(
+        &mut self,
+        ringing: usize,
+        live: usize,
+        unconfirmed: usize,
+        now_ms: u64,
+    ) -> DrainStep {
         if ringing == 0 && live == 0 {
-            return DrainStep::Done;
+            let since_ms = *self.quiet_ms.get_or_insert(now_ms);
+            let since_ms = self.ended_ms.unwrap_or(since_ms);
+            return if unconfirmed == 0 || now_ms >= since_ms + DRAIN_GRACE_MS {
+                DrainStep::Done
+            } else {
+                DrainStep::Wait
+            };
         }
+        self.quiet_ms = None;
         match self.ended_ms {
             Some(ended_ms) if now_ms >= ended_ms + DRAIN_GRACE_MS => DrainStep::Done,
             None if now_ms >= self.limit_ms => {

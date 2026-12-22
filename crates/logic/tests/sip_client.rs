@@ -395,6 +395,15 @@ fn an_invite_rings_until_its_final_response() {
 }
 
 #[test]
+fn a_bye_is_unconfirmed_until_its_response() {
+    let mut ctx = started("BYE", None);
+    assert_eq!(ctx.unconfirmed(), 1);
+    receive(&mut ctx, "BYE", 200, "a", 10);
+    assert_eq!(ctx.unconfirmed(), 0);
+    assert_eq!(started("INVITE", None).unconfirmed(), 0);
+}
+
+#[test]
 fn a_cancelled_invite_rings_until_the_far_end_confirms() {
     let mut ctx = started("INVITE", None);
     receive(&mut ctx, "INVITE", 180, "a", 10);

@@ -356,7 +356,6 @@ pub async fn start_sip_server_multi(
             .with_max_ring_ms(config.max_ring_ms),
         calls: HashMap::new(),
         accepted_invite_by_dialog: HashMap::new(),
-        ended_early: HashMap::new(),
         dispatches: HashMap::new(),
         active_calls: ActiveCalls::new(MAX_ACTIVE_CALLS),
         client_txs: ClientTransactions::new(65_536),
@@ -472,6 +471,9 @@ fn sock_idx(message: &InboundMessage) -> usize {
     }
 }
 
+/// Why an INVITE of the application failed when the node could wait no longer.
+const STOPPING: &str = "the node is about to stop";
+
 /// The single owner of every SIP transaction on this node.
 struct SipActor {
     net: SipNet,
@@ -482,11 +484,8 @@ struct SipActor {
     server_txs: ServerTransactions,
     calls: HashMap<u64, ServerCall>,
     accepted_invite_by_dialog: HashMap<AckKey, u64>,
-    /// New calls that ended while the Worker's INVITE handler still ran. If it
-    /// answers after all, it has to learn that there is no call.
-    ended_early: HashMap<u64, (SipRequestWire, SipPeerWire)>,
-    /// The running handlers of server transactions, and whose capacity they use.
-    dispatches: HashMap<u64, SourceClass>,
+    /// The running handlers of server transactions.
+    dispatches: HashMap<u64, Dispatch>,
     active_calls: ActiveCalls,
     client_txs: ClientTransactions,
     /// Requests that wait for a DNS answer.
@@ -499,6 +498,14 @@ struct SipActor {
     explicitly_routed: HashSet<u64>,
     /// Set once the node is about to stop.
     draining: Option<Draining>,
+}
+
+struct Dispatch {
+    /// Whose capacity it uses.
+    class: SourceClass,
+    /// The new call that it was to answer, which is over. If it answers after all,
+    /// it has to learn that there is no call.
+    ended_early: Option<(SipRequestWire, SipPeerWire)>,
 }
 
 struct Draining {
@@ -522,10 +529,12 @@ impl SipActor {
                 let _ = reply.send(self.respond(tx_id, response, now_ms));
             }
             SipCommand::Returned { tx_id, response } => {
-                if let Some(class) = self.dispatches.remove(&tx_id) {
-                    self.admission().close_dispatch(class);
+                let dispatch = self.dispatches.remove(&tx_id);
+                if let Some(dispatch) = &dispatch {
+                    self.admission().close_dispatch(dispatch.class);
                 }
-                self.on_returned(tx_id, response, now_ms);
+                let ended_early = dispatch.and_then(|dispatch| dispatch.ended_early);
+                self.on_returned(tx_id, response, ended_early, now_ms);
             }
             SipCommand::Notified { class } => self.admission().close_dispatch(class),
             SipCommand::SendRequest(start) => self.send_request(start, now_ms),
@@ -548,7 +557,7 @@ impl SipActor {
             SipCommand::Cancel { id } => {
                 // Only an INVITE can be cancelled. Any other request still goes out.
                 if let Some(start) = self.resolving.get(&id) {
-                    if start.request.method.eq_ignore_ascii_case("INVITE") {
+                    if start.is_invite() {
                         self.resolving.remove(&id);
                     }
                 }
@@ -594,10 +603,10 @@ impl SipActor {
         admission.close_transaction(call.class, call.slots);
         call.class = SourceClass::Authenticated;
         admission.open_transaction(call.class, call.slots);
-        if let Some(class) = self.dispatches.get_mut(&tx_id) {
-            admission.close_dispatch(*class);
-            *class = SourceClass::Authenticated;
-            admission.open_dispatch(*class);
+        if let Some(dispatch) = self.dispatches.get_mut(&tx_id) {
+            admission.close_dispatch(dispatch.class);
+            dispatch.class = SourceClass::Authenticated;
+            admission.open_dispatch(dispatch.class);
         }
     }
 
@@ -795,7 +804,7 @@ impl SipActor {
         // An INVITE gets its 100 Trying from a timer, if the Worker takes longer than
         // 200 ms. A flood that is turned away at once thus gets one answer, not two.
         let (request, peer, class) = (request.clone(), call.peer.clone(), call.class);
-        self.dispatches.insert(tx_id, class);
+        self.dispatches.insert(tx_id, Dispatch { class, ended_early: None });
         self.admission().open_dispatch(class);
         self.dispatch(runtime, tx_id, request, peer);
     }
@@ -920,16 +929,21 @@ impl SipActor {
     /// The runtime gave the caller a final response while the handler was running.
     fn note_early_end(&mut self, tx_id: u64) {
         // Without a To tag there was no call before this INVITE.
-        if let Some(call) = self.calls.get(&tx_id).filter(|call| {
+        let call = self.calls.get(&tx_id).filter(|call| {
             call.request.method == "INVITE" && call.request.to_tag.is_some()
-        }) {
-            let ended = (call.request.clone(), call.peer.clone());
-            self.ended_early.insert(tx_id, ended);
+        });
+        if let Some((call, dispatch)) = call.zip(self.dispatches.get_mut(&tx_id)) {
+            dispatch.ended_early = Some((call.request.clone(), call.peer.clone()));
         }
     }
 
-    fn on_returned(&mut self, tx_id: u64, response: Option<SipResponseWire>, now_ms: u64) {
-        let ended_early = self.ended_early.remove(&tx_id);
+    fn on_returned(
+        &mut self,
+        tx_id: u64,
+        response: Option<SipResponseWire>,
+        ended_early: Option<(SipRequestWire, SipPeerWire)>,
+        now_ms: u64,
+    ) {
         let Some(response) = response else {
             return;
         };
@@ -1249,8 +1263,19 @@ impl SipActor {
         else {
             return;
         };
-        let ringing = self.server_txs.ringing().len() + self.client_txs.ringing();
-        match draining.calls.step(ringing, crate::media::session_count(), now_ms) {
+        let relayed = outbound::relayed();
+        let resolving = self.resolving.len();
+        let resolving_invites = self.resolving.values().filter(|start| start.is_invite()).count();
+        let ringing = self.server_txs.ringing().len()
+            + self.client_txs.ringing()
+            + resolving_invites
+            + relayed.ringing;
+        let unconfirmed = self.server_txs.unconfirmed()
+            + self.client_txs.unconfirmed()
+            + (resolving - resolving_invites)
+            + relayed.unconfirmed;
+        let live = crate::media::session_count();
+        match draining.calls.step(ringing, live, unconfirmed, now_ms) {
             DrainStep::Wait => {}
             DrainStep::EndCalls => self.end_calls(now_ms),
             DrainStep::Done => {
@@ -1277,10 +1302,15 @@ impl SipActor {
                 self.notify_worker(ending, peer, SourceClass::InCall);
             }
         }
+        outbound::stop_relayed_invites(STOPPING);
+        let resolving = self.resolving.extract_if(|_, start| start.is_invite());
+        for (id, _) in resolving {
+            outbound::deliver(id, Err(STOPPING.to_string()));
+        }
         let outbound: Vec<_> = self
             .attempts
             .iter_mut()
-            .filter(|(_, attempt)| attempt.start.request.method.eq_ignore_ascii_case("INVITE"))
+            .filter(|(_, attempt)| attempt.start.is_invite())
             .map(|(id, attempt)| {
                 attempt.hops.clear();
                 (*id, attempt.tx_id)
@@ -1289,7 +1319,7 @@ impl SipActor {
         for (id, tx_id) in outbound {
             // An answered INVITE is a call of its own now, and stays.
             if self.client_txs.is_ringing(tx_id) {
-                outbound::deliver(id, Err("the node is about to stop".to_string()));
+                outbound::deliver(id, Err(STOPPING.to_string()));
                 self.cancel(tx_id, now_ms);
             }
         }

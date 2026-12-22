@@ -611,6 +611,10 @@ impl SipNet {
 
     /// Write one request, over an open connection if there is one. A failure is
     /// reported for `tx_id`, now or later.
+    pub(super) fn has_connection(&self, conn_id: u64) -> bool {
+        self.connections.lock().unwrap().writers.contains_key(&conn_id)
+    }
+
     pub(super) fn send_request(&self, hop: &Hop, bytes: Vec<u8>, tx_id: Option<u64>) {
         if hop.transport == SipTransport::Udp {
             let sent = self

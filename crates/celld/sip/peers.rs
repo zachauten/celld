@@ -33,6 +33,9 @@ const SILENCE_MS: u64 = 30_000;
 /// A SIP message, whose headers grow a little as JSON.
 pub const MAX_PEER_MESSAGE_BYTES: usize = 256 * 1024;
 const MAX_IDLE_PER_NODE: usize = 64;
+/// How long a stream is kept for the next request. A node that vanished or that
+/// restarted under another name would leave its streams here for good.
+const MAX_IDLE_MS: u64 = 60_000;
 
 pub trait PeerIo: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> PeerIo for T {}
@@ -160,6 +163,8 @@ pub(super) enum ToPeer {
     Finish,
     /// It does not want one, or not any more.
     Cancel,
+    /// Also says, as the first message after [`Self::Send`], that the request may
+    /// go out. Until then this side can still send it another way.
     Alive,
 }
 
@@ -188,7 +193,12 @@ pub(super) async fn read<T: DeserializeOwned>(stream: &mut Stream, deadline_ms: 
 /// Streams to the other nodes.
 pub(super) struct PeerLinks {
     peers: Arc<dyn SipPeers>,
-    idle: Mutex<HashMap<String, Vec<Stream>>>,
+    idle: Mutex<HashMap<String, Vec<Idle>>>,
+}
+
+struct Idle {
+    stream: Stream,
+    since_ms: u64,
 }
 
 impl PeerLinks {
@@ -204,18 +214,24 @@ impl PeerLinks {
         let mut idle = self.idle.lock().unwrap();
         let streams = idle.get_mut(node)?;
         loop {
-            let mut stream = streams.pop()?;
-            if stream.next().now_or_never().is_none() {
+            let Idle { mut stream, since_ms } = streams.pop()?;
+            let expired = crate::asyncrt::mono_ms() >= since_ms + MAX_IDLE_MS;
+            if !expired && stream.next().now_or_never().is_none() {
                 return Some(stream);
             }
         }
     }
 
     fn park(&self, node: String, stream: Stream) {
+        let since_ms = crate::asyncrt::mono_ms();
         let mut idle = self.idle.lock().unwrap();
+        idle.retain(|_, streams| {
+            streams.retain(|idle| since_ms < idle.since_ms + MAX_IDLE_MS);
+            !streams.is_empty()
+        });
         let streams = idle.entry(node).or_default();
         if streams.len() < MAX_IDLE_PER_NODE {
-            streams.push(stream);
+            streams.push(Idle { stream, since_ms });
         }
     }
 
@@ -303,14 +319,17 @@ impl PeerLinks {
     }
 }
 
-/// Send a request on this stream, and wait until the node says that it has it.
+/// Send a request on this stream. The node says that it has it, and sends it out
+/// once it hears from here again. So a node that is slow to answer never sends
+/// what this one has given up on or offered elsewhere.
 async fn offer_on(mut stream: Stream, request: Bytes) -> Result<Stream> {
     stream.send(request).await?;
     let deadline_ms = crate::asyncrt::mono_ms() + ACCEPT_TIMEOUT.as_millis() as u64;
     match read(&mut stream, deadline_ms).await? {
-        (FromPeer::Alive, _) => Ok(stream),
+        (FromPeer::Alive, _) => write(&mut stream, &ToPeer::Alive, &[]).await?,
         _ => bail!("unexpected SIP peer message"),
     }
+    Ok(stream)
 }
 
 /// Whether the caller has the final response or gave up, once either happened.
@@ -352,6 +371,8 @@ async fn serve_request(
     ring_timeout_ms: Option<u64>,
 ) -> Result<()> {
     write(stream, &FromPeer::Alive, &[]).await?;
+    let confirmed = read(stream, crate::asyncrt::mono_ms() + SILENCE_MS).await?;
+    anyhow::ensure!(matches!(confirmed, (ToPeer::Alive, _)), "the request was withdrawn");
     // Any early return drops this and thus hangs up.
     let guard = OutboundGuard::new();
     let id = guard.id();

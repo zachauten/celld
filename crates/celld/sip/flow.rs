@@ -156,7 +156,9 @@ impl Identity {
             sign(&self.flow_key, payload.as_bytes()).verify_slice(&mac).ok()?;
             serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()
         };
-        open().context("`flow` is not a token that this fleet made")
+        // A node without a fleet has a new key after a restart, so this can be an
+        // honest token of the process before.
+        open().ok_or_else(|| flow_closed("`flow` is not a token that this fleet made"))
     }
 
     /// The way to the phone, if this process still has it.
@@ -172,6 +174,10 @@ impl Identity {
             Path::Connection(session, conn_id) => {
                 if *session != self.session {
                     return Err(flow_closed("the node has restarted"));
+                }
+                // An ACK gets no response that could tell.
+                if !net.has_connection(*conn_id) {
+                    return Err(flow_closed("the phone disconnected"));
                 }
                 Flow::Connection(*conn_id)
             }

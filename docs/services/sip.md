@@ -182,8 +182,8 @@ try {
 
 The request leaves through the node, socket and connection that the phone used, whichever node runs the application.
 
-- **UDP**: a flow survives a restart of the node, if the node keeps its `CELLD_NODE` name and SIP address. Without `CELLD_NODE`, the name is new at each start.
-- **TCP and TLS**: a flow ends with its connection. `send()` then rejects at once with an error whose `code` is `"SIP_FLOW_CLOSED"`. It does the same when the node of the phone is not in the fleet any more.
+- **UDP**: a flow survives a restart of the node, if the node belongs to a fleet and keeps its `CELLD_NODE` name and SIP address. Without `CELLD_NODE`, the name is new at each start.
+- **TCP and TLS**: a flow ends with its connection. `send()` then rejects at once with an error whose `code` is `"SIP_FLOW_CLOSED"`. It does the same when the node of the phone is not in the fleet any more, and for a string that is no flow of this fleet.
 - A flow is signed, so a changed one is refused. Whoever has it can reach the phone, so do not show it to others.
 - celld sends each registered UDP phone an empty line every 25 seconds, which keeps the router's port open, and answers the keepalives of phones on TCP and TLS. It keeps that list in memory, so after a restart a phone gets keepalives again from its next `REGISTER`. Grant a short `Expires`, such as 120 seconds.
 
@@ -238,7 +238,7 @@ const restored = SipDialog.fromJSON(await ctx.storage.get("dialog"));
 - `SipDialog.fromClientTransaction(inviteRequest, response, sendOptions?)`
 - `SipDialog.generateTag(prefix?)`
 - `dialog.routeSet`: the proxies that asked to stay on the path (`Record-Route`). Requests go to the first one. A dialog saved without this field loads with an empty route set.
-- `dialog.flow`: the way back to the peer, taken from the `INVITE` that came in, or from the `flow` option in `sendOptions`. `ACK`, `BYE` and other requests use it, unless the call has a route set or you pass a `destination` or `transport`. When the flow has closed, they go to the address in the dialog. If the peer opens a new connection during a call, set `dialog.flow = request.flow` from its latest request.
+- `dialog.flow`: the way back to the peer, taken from the `INVITE` that came in, or from the `flow` option in `sendOptions`. `ACK`, `BYE` and other requests use it, unless the call has a route set or you pass a `destination` or `transport`. When the flow has closed, a UDP peer is tried at the address in the dialog, and a TCP or TLS peer at its `Contact`, since the port it connected from was for that connection only. A call that began over TLS stays on TLS or fails. If the peer opens a new connection during a call, set `dialog.flow = request.flow` from its latest request.
 - `dialog.remoteCSeq`: the `CSeq` number of the peer's `INVITE`, or `null` when celld started the call.
 - `SipDialog.fromJSON(obj)` / `dialog.toJSON()`
 - `dialog.createRequest(method, init?)`
@@ -429,7 +429,7 @@ By default a node that is told to stop drops its calls. Set `CELLD_SIP_DRAIN_MAX
 | Applications hang up on the calls that are left | 5 seconds |
 | Cells are handed over and the process ends | `CELLD_SHUTDOWN_TOTAL_MS` |
 
-While calls finish, the health check fails, new `INVITE` and `REGISTER` requests get `503`, and requests inside a call work as usual. The node goes on as soon as no `INVITE` is unanswered in either direction and no media session is open. At the limit, calls that still ring get `503` and the application a synthetic `CANCEL`, and each open media session gets a [`draining` event](./media.md#mediasession) so that the application can send `BYE`. A second stop signal skips the wait.
+While calls finish, the health check fails, new `INVITE`, `REGISTER` and `OPTIONS` requests get `503`, and requests inside a call work as usual. The node goes on as soon as no `INVITE` is unanswered in either direction and no media session is open, and gives the last `BYE` and the last answers up to 5 seconds to be confirmed. At the limit, calls that still ring get `503` and the application a synthetic `CANCEL`, and each open media session gets a [`draining` event](./media.md#mediasession) so that the application can send `BYE`. Close the media session after the `BYE` was answered, not at the same time, because the node may stop once no session is open. A second stop signal skips the wait.
 
 **celld does not wait for an answered call whose audio does not pass through this node**, because it cannot tell that the call is still up. Nothing plays or breaks on this node then, but the `BYE` of such a call finds the node gone.
 

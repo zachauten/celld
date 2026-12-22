@@ -111,27 +111,52 @@ fn an_absurd_registration_time_is_capped() {
 
 #[test]
 fn a_node_without_calls_drains_at_once() {
-    assert_eq!(Drain::new(240_000, 0).step(0, 0, 0), DrainStep::Done);
+    assert_eq!(Drain::new(240_000, 0).step(0, 0, 0, 0), DrainStep::Done);
 }
 
 #[test]
 fn a_drain_waits_for_ringing_and_live_calls() {
     let mut drain = Drain::new(240_000, 1_000);
-    assert_eq!(drain.step(1, 1, 1_000), DrainStep::Wait);
-    assert_eq!(drain.step(0, 1, 200_000), DrainStep::Wait);
-    assert_eq!(drain.step(1, 0, 200_000), DrainStep::Wait);
-    assert_eq!(drain.step(0, 0, 200_001), DrainStep::Done);
+    assert_eq!(drain.step(1, 1, 0, 1_000), DrainStep::Wait);
+    assert_eq!(drain.step(0, 1, 0, 200_000), DrainStep::Wait);
+    assert_eq!(drain.step(1, 0, 0, 200_000), DrainStep::Wait);
+    assert_eq!(drain.step(0, 0, 0, 200_001), DrainStep::Done);
 }
 
 #[test]
 fn at_the_limit_the_calls_are_ended_once_and_get_a_moment_for_it() {
     let mut drain = Drain::new(240_000, 0);
-    assert_eq!(drain.step(1, 1, 239_999), DrainStep::Wait);
-    assert_eq!(drain.step(1, 1, 240_000), DrainStep::EndCalls);
-    assert_eq!(drain.step(0, 1, 240_050), DrainStep::Wait);
-    assert_eq!(drain.step(0, 1, 240_000 + DRAIN_GRACE_MS), DrainStep::Done);
+    assert_eq!(drain.step(1, 1, 0, 239_999), DrainStep::Wait);
+    assert_eq!(drain.step(1, 1, 0, 240_000), DrainStep::EndCalls);
+    assert_eq!(drain.step(0, 1, 0, 240_050), DrainStep::Wait);
+    assert_eq!(drain.step(0, 1, 0, 240_000 + DRAIN_GRACE_MS), DrainStep::Done);
 
     let mut drain = Drain::new(240_000, 0);
-    assert_eq!(drain.step(0, 1, 240_000), DrainStep::EndCalls);
-    assert_eq!(drain.step(0, 0, 240_100), DrainStep::Done);
+    assert_eq!(drain.step(0, 1, 0, 240_000), DrainStep::EndCalls);
+    assert_eq!(drain.step(0, 0, 0, 240_100), DrainStep::Done);
+}
+
+#[test]
+fn the_last_goodbye_gets_a_moment_to_arrive() {
+    let mut drain = Drain::new(240_000, 0);
+    assert_eq!(drain.step(0, 1, 1, 1_000), DrainStep::Wait);
+    assert_eq!(drain.step(0, 0, 1, 2_000), DrainStep::Wait);
+    assert_eq!(drain.step(0, 0, 0, 2_050), DrainStep::Done);
+
+    // A peer that never confirms holds the node for no longer than that.
+    let mut drain = Drain::new(240_000, 0);
+    assert_eq!(drain.step(0, 0, 1, 2_000), DrainStep::Wait);
+    assert_eq!(drain.step(0, 0, 1, 2_000 + DRAIN_GRACE_MS), DrainStep::Done);
+
+    // A call that begins to ring in the meantime counts as before.
+    let mut drain = Drain::new(240_000, 0);
+    assert_eq!(drain.step(0, 0, 1, 2_000), DrainStep::Wait);
+    assert_eq!(drain.step(1, 0, 1, 3_000), DrainStep::Wait);
+    assert_eq!(drain.step(0, 0, 1, 100_000), DrainStep::Wait);
+
+    // The goodbyes said at the limit fit into the time after it.
+    let mut drain = Drain::new(240_000, 0);
+    assert_eq!(drain.step(0, 1, 0, 240_000), DrainStep::EndCalls);
+    assert_eq!(drain.step(0, 0, 1, 241_000), DrainStep::Wait);
+    assert_eq!(drain.step(0, 0, 1, 240_000 + DRAIN_GRACE_MS), DrainStep::Done);
 }

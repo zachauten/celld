@@ -131,6 +131,12 @@ async fn send_from_peer(stream: &mut Stream, response: SipResponseWire) {
     write(stream, &FromPeer::Response(response), &body).await.unwrap();
 }
 
+/// Say as node "b" that the request arrived, and wait until it may go out.
+async fn accept(stream: &mut Stream) {
+    write(stream, &FromPeer::Alive, &[]).await.unwrap();
+    assert!(matches!(next(stream).await, (ToPeer::Alive, _)));
+}
+
 /// Calls the flow in `X-Flow`, and answers with what came of it.
 const CALL_FLOW: &str = r#"
     const seen = [];
@@ -254,7 +260,7 @@ fn a_request_goes_out_through_the_node_that_has_the_phone() {
             };
             assert_eq!((sent, request.method.as_str()), (flow.clone(), "INVITE"));
             assert_eq!(body, b"offer");
-            write(stream, &FromPeer::Alive, &[]).await.unwrap();
+            accept(stream).await;
             send_from_peer(stream, phone_response(180, b"")).await;
             send_from_peer(stream, phone_response(200, b"answer")).await;
             assert!(matches!(next_to_peer(stream).await, (ToPeer::Finish, _)));
@@ -271,7 +277,7 @@ fn giving_up_and_losing_the_other_node_both_end_the_request() {
         ask(&phone, server, 1, &format!("X-Flow: {flow}\r\nX-Give-Up-Ms: 100\r\n")).await;
         let mut stream = node_b.stream().await;
         assert!(matches!(next_to_peer(&mut stream).await.0, ToPeer::Send { .. }));
-        write(&mut stream, &FromPeer::Alive, &[]).await.unwrap();
+        accept(&mut stream).await;
         send_from_peer(&mut stream, phone_response(180, b"")).await;
         assert!(matches!(next_to_peer(&mut stream).await, (ToPeer::Cancel, _)));
         assert!(result(&phone).await.starts_with("180 "));
@@ -281,7 +287,7 @@ fn giving_up_and_losing_the_other_node_both_end_the_request() {
         ask(&phone, server, 2, &format!("X-Flow: {flow}\r\n")).await;
         let mut stream = node_b.stream().await;
         assert!(matches!(next_to_peer(&mut stream).await.0, ToPeer::Send { .. }));
-        write(&mut stream, &FromPeer::Alive, &[]).await.unwrap();
+        accept(&mut stream).await;
         drop(stream);
         assert!(result(&phone).await.starts_with("Error node b"));
 
@@ -322,6 +328,11 @@ fn a_node_calls_its_phone_for_another_one_and_hangs_up_when_that_one_vanishes() 
             };
             let send = ToPeer::Send { flow: flow.clone(), request: Box::new(request), ring_timeout_ms: None };
             write(&mut stream, &send, b"offer").await.unwrap();
+            assert!(matches!(next(&mut stream).await, (FromPeer::Alive, _)));
+            // The other node may have given up on this one by now.
+            let early = crate::asyncrt::timeout(Duration::from_millis(50), phone.expect("INVITE"));
+            assert!(early.await.is_err());
+            write(&mut stream, &ToPeer::Alive, &[]).await.unwrap();
             let (invite, from) = phone.expect("INVITE").await;
             // A NAT lets nothing else in than what comes from there.
             assert_eq!(from, server);
@@ -379,8 +390,13 @@ fn a_flow_reaches_a_phone_on_tcp_until_it_hangs_up() {
         while stats().unwrap().admission.connections > 0 {
             crate::asyncrt::sleep(Duration::from_millis(5)).await;
         }
-        ask(&caller, server, 3, &extra).await;
-        assert!(result(&caller).await.starts_with("SIP_FLOW_CLOSED "));
+        // An ACK gets no response, so nothing else would tell.
+        for (call, method) in [(3, "MESSAGE"), (4, "ACK")] {
+            let extra = format!("X-Flow: {flow}\r\nX-Method: {method}\r\n");
+            ask(&caller, server, call, &extra).await;
+            let result = result(&caller).await;
+            assert!(result.starts_with("SIP_FLOW_CLOSED "), "{method}: {result}");
+        }
     });
 }
 
@@ -450,6 +466,63 @@ fn a_dialog_reaches_a_phone_behind_a_nat() {
     });
 }
 
+#[test]
+fn a_dialog_whose_connection_closed_goes_to_the_contact_and_never_below_tls() {
+    let handler = r#"
+        if (request.method !== "INVITE") return;
+        const response = request.createResponse(200);
+        const saved = SipDialog.fromServerTransaction(request, response).toJSON();
+        const header = (name) => request.headers.get(name);
+        const sendTo = (transport, remoteTarget) => SipDialog.fromJSON({
+            ...saved, transport, remoteTarget, flow: header("X-Gone"),
+            // Where a closed connection came from. Nobody listens there.
+            destination: "127.0.0.1:1",
+        }).send("INFO");
+        ctx.waitUntil((async () => {
+            const seen = [];
+            const [tcp, udp] = [header("X-Tcp"), `${header("X-Udp")};transport=udp`];
+            const named = await sendTo("tcp", `sip:peer@${udp}`);
+            seen.push(named.status, (await sendTo("tcp", `sip:peer@${tcp}`)).status);
+            // No server speaks TLS there, and the keys of the call must not leak.
+            await sendTo("tls", `sip:peer@${udp}`).catch(() => seen.push("refused"));
+
+            const outbound = invite(request);
+            const answer = new SipResponse(200, { peer: { transport: "tls" } });
+            const dialog = SipDialog.fromClientTransaction(outbound, answer, { flow: "x" });
+            seen.push(dialog.transport);
+            await send(new SipRequest("OPTIONS", "sip:peer", { headers: {
+                "X-Seen": seen.join(" ") } }), { destination: request.peer.remoteAddress });
+        })());
+        return response;
+    "#;
+    on_node_a(handler, |phone, server, _| async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let contact = Peer::bind().await;
+        let gone = flow_on("c", phone.addr);
+        let (tcp, udp) = (listener.local_addr().unwrap(), contact.addr);
+        let extra = format!("X-Tcp: {tcp}\r\nX-Udp: {udp}\r\nX-Peer: {udp}\r\nX-Gone: {gone}\r\n");
+        phone.send(&phone.request("INVITE", server, &extra), server).await;
+        phone.expect("200").await;
+
+        let (info, from) = contact.expect("INFO").await;
+        contact.send(&contact.response(&info, "202 Accepted"), from).await;
+
+        let accepted = crate::asyncrt::timeout(LIMIT, listener.accept()).await;
+        let (mut stream, _) = accepted.expect("no connection").unwrap();
+        let mut buf = vec![0; 8192];
+        let n = crate::asyncrt::timeout(LIMIT, stream.read(&mut buf)).await.unwrap().unwrap();
+        let info = String::from_utf8_lossy(&buf[..n]).to_string();
+        assert!(info.starts_with("INFO "), "{info}");
+        stream.write_all(contact.response(&info, "200 OK").as_bytes()).await.unwrap();
+
+        let (seen, from) = phone.expect("OPTIONS").await;
+        phone.send(&phone.response(&seen, "200 OK"), from).await;
+        assert_eq!(line(&seen, "X-Seen"), "202 200 refused tls");
+        let mut buf = [0; 16];
+        assert!(contact.socket.try_recv_from(&mut buf).is_err(), "it went out in the clear");
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Stopping
 // ---------------------------------------------------------------------------
@@ -467,13 +540,24 @@ fn a_node_that_stops_turns_calls_away_and_waits_for_the_ringing_one() {
             caller.send(&caller.request(method, server, ""), server).await;
             let (refused, _) = caller.expect("SIP/2.0").await;
             assert!(refused.starts_with("SIP/2.0 503"), "{method}: {refused}");
+            if method == "INVITE" {
+                caller.send(&ack(&caller, server), server).await;
+            }
         }
         assert!((&mut drained).now_or_never().is_none());
         // The call that rang before still gets its answer, and then nothing is left.
         respond_to_request(&handle.to_string(), response).await.unwrap();
         phone.expect("200").await;
+        // Without its ACK the answer may be lost, and would have to be repeated.
+        assert!((&mut drained).now_or_never().is_none());
+        phone.send(&ack(&phone, server), server).await;
         crate::asyncrt::timeout(LIMIT, drained).await.expect("still draining");
     });
+}
+
+/// The ACK for the final response to the INVITE of `phone`.
+fn ack(phone: &Peer, server: SocketAddr) -> String {
+    phone.request("ACK", server, "")
 }
 
 #[test]
@@ -496,6 +580,7 @@ fn a_call_that_rings_past_the_limit_is_refused_and_the_worker_hears_of_it() {
         let drained = drain(50);
         let conversation = async {
             phone.expect("SIP/2.0 503").await;
+            phone.send(&ack(&phone, server), server).await;
             let (told, from) = phone.expect("OPTIONS").await;
             assert!(line(&told, "X-Told").contains("cause=503"), "{told}");
             phone.send(&phone.response(&told, "200 OK"), from).await;
@@ -503,6 +588,51 @@ fn a_call_that_rings_past_the_limit_is_refused_and_the_worker_hears_of_it() {
         let both = async { tokio::join!(drained, conversation) };
         crate::asyncrt::timeout(LIMIT, both).await.expect("still draining");
     });
+}
+
+#[test]
+fn a_node_repeats_its_last_goodbye_until_the_phone_has_it() {
+    let handler = r#"
+        const bye = new SipRequest("BYE", "sip:peer", { headers: { "Call-ID": "over" } });
+        ctx.waitUntil(send(bye, { destination: request.peer.remoteAddress }));
+        return request.createResponse(200);
+    "#;
+    on_node_a(handler, |phone, server, _| async move {
+        phone.send(&phone.request("MESSAGE", server, ""), server).await;
+        phone.expect("BYE").await;
+        // That one got lost. A node that is gone could not repeat it.
+        let mut drained = Box::pin(drain(60_000));
+        assert!((&mut drained).now_or_never().is_none());
+        let (bye, from) = phone.expect("BYE").await;
+        assert!((&mut drained).now_or_never().is_none());
+        phone.send(&phone.response(&bye, "200 OK"), from).await;
+        crate::asyncrt::timeout(LIMIT, drained).await.expect("still draining");
+    });
+}
+
+#[test]
+fn a_call_that_another_node_places_counts_as_ringing() {
+    for (limit_ms, answered) in [(60_000, true), (50, false)] {
+        on_node_a(CALL_FLOW, |phone, server, mut node_b| async move {
+            let flow = flow_on("b", "192.0.2.7:40000".parse().unwrap());
+            ask(&phone, server, 1, &format!("X-Flow: {flow}\r\n")).await;
+            let mut stream = node_b.stream().await;
+            assert!(matches!(next_to_peer(&mut stream).await.0, ToPeer::Send { .. }));
+            accept(&mut stream).await;
+            send_from_peer(&mut stream, phone_response(180, b"")).await;
+            let mut drained = Box::pin(drain(limit_ms));
+            assert!((&mut drained).now_or_never().is_none());
+            if answered {
+                crate::asyncrt::sleep(Duration::from_millis(100)).await;
+                assert!((&mut drained).now_or_never().is_none());
+                send_from_peer(&mut stream, phone_response(200, b"")).await;
+            } else {
+                assert!(matches!(next_to_peer(&mut stream).await, (ToPeer::Cancel, _)));
+                assert!(result(&phone).await.contains("about to stop"));
+            }
+            crate::asyncrt::timeout(LIMIT, drained).await.expect("still draining");
+        });
+    }
 }
 
 #[test]

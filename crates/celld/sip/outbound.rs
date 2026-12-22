@@ -47,6 +47,48 @@ struct Events {
     queue: VecDeque<Result<SipResponseWire, String>>,
     /// A final response or an error was queued. Nothing follows it.
     ended: bool,
+    /// Another node sends the request.
+    relay: Option<Relay>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Relay {
+    Invite,
+    Other,
+}
+
+/// The requests that other nodes send for this one and that have no final response.
+#[derive(Default)]
+pub(super) struct Relayed {
+    pub(super) ringing: usize,
+    pub(super) unconfirmed: usize,
+}
+
+pub(super) fn relayed() -> Relayed {
+    let mut relayed = Relayed::default();
+    for request in REQUESTS.lock().unwrap().values() {
+        let events = request.events.lock().unwrap();
+        match events.relay {
+            Some(Relay::Invite) if !events.ended => relayed.ringing += 1,
+            Some(Relay::Other) if !events.ended => relayed.unconfirmed += 1,
+            _ => {}
+        }
+    }
+    relayed
+}
+
+/// Have the other nodes cancel what still rings, and tell the callers why.
+pub(super) fn stop_relayed_invites(why: &str) {
+    for request in REQUESTS.lock().unwrap().values() {
+        let ringing = {
+            let events = request.events.lock().unwrap();
+            events.relay == Some(Relay::Invite) && !events.ended
+        };
+        if ringing {
+            request.push(Err(why.to_string()));
+            request.decide(Fate::Cancelled);
+        }
+    }
 }
 
 impl Outbound {
@@ -86,6 +128,12 @@ pub(crate) struct OutboundStart {
     /// A token from `request.flow`. The request takes that path and no other.
     pub(crate) flow: Option<String>,
     pub(crate) ring_timeout_ms: Option<u64>,
+}
+
+impl OutboundStart {
+    pub(super) fn is_invite(&self) -> bool {
+        self.request.method.eq_ignore_ascii_case("INVITE")
+    }
 }
 
 /// Owns one outbound request. Dropping it before [`finish_outbound`] cancels an INVITE.
@@ -140,7 +188,11 @@ pub(crate) fn start_outbound(start: OutboundStart) -> Result<()> {
         return start_here(start);
     };
     // The relay learns of a cancel that came first from the fate itself.
-    let fate = REQUESTS.lock().unwrap().get(&start.id).map(|request| request.fate.subscribe());
+    let fate = REQUESTS.lock().unwrap().get(&start.id).map(|request| {
+        let relay = if start.is_invite() { Relay::Invite } else { Relay::Other };
+        request.events.lock().unwrap().relay = Some(relay);
+        request.fate.subscribe()
+    });
     links.spawn_relay(node, start, fate.context("SIP request was cancelled")?);
     Ok(())
 }
@@ -192,6 +244,7 @@ pub(crate) fn cancel_outbound(id: u64) {
         *request.events.lock().unwrap() = Events {
             queue: VecDeque::from([Err("SIP request was cancelled".to_string())]),
             ended: true,
+            relay: None,
         };
         request.notify.notify_one();
         request.decide(Fate::Cancelled);

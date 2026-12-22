@@ -1150,7 +1150,10 @@
         remoteParty: response.headers.get("To") || inviteRequest.headers.get("To") || "",
         remoteTarget,
         destination,
-        transport: sendOptions?.transport || undefined,
+        // For the day that the flow is gone: what it was, so that a call that began
+        // over TLS does not go on without it.
+        transport: sendOptions?.transport ||
+          (sendOptions?.flow ? response.peer?.transport : undefined) || undefined,
         localCSeq: inviteCSeq,
         inviteCSeq,
         contactHost: "",
@@ -1234,6 +1237,24 @@
       });
     }
 
+    // Where the peer is once its flow has closed. Its end of a connection was a
+    // port for that connection only, so then it is at its Contact.
+    _withoutFlow() {
+      if (this.transport !== "tcp" && this.transport !== "tls") {
+        return {
+          destination: this.destination || undefined,
+          transport: this.transport || undefined,
+        };
+      }
+      // In brackets, so that its parameters are its own and not those of a header.
+      const contact = SipUri.parse(`<${this.remoteTarget}>`);
+      const named = contact?.scheme === "sips" || contact?.uriParams.transport;
+      return {
+        destination: undefined,
+        transport: this.transport === "tcp" && named ? undefined : this.transport,
+      };
+    }
+
     async send(method, init = {}, sendOptions = {}) {
       const m = String(method || "").toUpperCase();
       const req = this.createRequest(m, init);
@@ -1260,7 +1281,11 @@
         // The request did not go out. A peer with an address of its own, such as a
         // carrier that opens a connection for each call, is still there.
         if (error?.code !== FLOW_CLOSED) throw error;
-        res = await send(req, { ...direct, flow: undefined });
+        res = await send(req, {
+          ...(sendOptions || {}),
+          ...this._withoutFlow(),
+          flow: undefined,
+        });
       }
       const resCSeq = res.headers.get("CSeq");
       if (resCSeq) {
