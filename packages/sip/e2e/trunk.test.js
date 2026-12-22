@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { rm, writeFile } from "node:fs/promises";
+import net from "node:net";
 import { after, before, describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -56,11 +58,22 @@ describe("trunk", () => {
   let first;
   let second;
   let registrar;
+  let strict;
+  let stream; // a TCP gateway that reads and never answers
+  let received = "";
+  const connections = [];
 
   before(async () => {
-    [live, flaky, first, second, registrar] = await Promise.all(
-      Array.from({ length: 5 }, gateway),
+    [live, flaky, first, second, registrar, strict] = await Promise.all(
+      Array.from({ length: 6 }, gateway),
     );
+    stream = net.createServer((socket) => {
+      connections.push(socket);
+      socket.on("data", (chunk) => (received += chunk));
+      socket.on("error", () => {});
+    });
+    stream.listen(0, "127.0.0.1");
+    await once(stream, "listening");
     const idle = { probeIntervalMs: 600_000 };
     const trunks = [
       { name: "channels", gateways: [live.config], maxChannels: 2, ...idle },
@@ -83,6 +96,19 @@ describe("trunk", () => {
         registerRetryMaxMs: 1600,
         ...idle,
       },
+      {
+        name: "strict",
+        gateways: [strict.config],
+        register: { user: "acct", expires: 4 },
+        registerRetryMs: 400,
+        ...idle,
+      },
+      {
+        name: "stream",
+        gateways: [{ host: "127.0.0.1", port: stream.address().port, transport: "tcp" }],
+        register: { user: "acct", expires: 300 },
+        ...idle,
+      },
     ];
     await writeFile(DEV_VARS, `E2E_TRUNKS='${JSON.stringify(trunks)}'\n`);
     celld = await startCelld(PROJECT);
@@ -90,7 +116,9 @@ describe("trunk", () => {
 
   after(async () => {
     await celld?.stop();
-    for (const fake of [live, flaky, first, second, registrar]) await fake?.peer.close();
+    for (const fake of [live, flaky, first, second, registrar, strict]) await fake?.peer.close();
+    for (const socket of connections) socket.destroy();
+    stream?.close();
     await rm(DEV_VARS, { force: true });
   });
 
@@ -328,6 +356,38 @@ describe("trunk", () => {
     assert.equal(new Set(all.map((r) => r.get("call-id"))).size, 1);
     const numbers = all.map((r) => Number(r.get("cseq").split(" ")[0]));
     assert.ok(numbers.every((n, i) => i === 0 || n > numbers[i - 1]), `CSeq: ${numbers}`);
+  });
+
+  test("asks for the Min-Expires of a 423, then and at each refresh", async () => {
+    strict.answer = (request) => {
+      if (request.method !== "REGISTER") return strict.peer.reply(request, 200, "OK");
+      if (Number(request.get("expires")) < 6) {
+        return strict.peer.reply(request, 423, "Interval Too Brief", {
+          headers: [["Min-Expires", "6"]],
+        });
+      }
+      strict.peer.reply(request, 200, "OK", {
+        headers: [["Contact", `${request.get("contact")};expires=6`]],
+      });
+    };
+    await rpc("strict", "ensureStarted");
+    await eventually(() => strict.of("REGISTER").length >= 3, "a refresh", 15_000);
+    const [first, ...later] = strict.of("REGISTER");
+    assert.equal(first.get("expires"), "4");
+    assert.deepEqual(later.slice(0, 2).map((r) => r.get("expires")), ["6", "6"]);
+    const { registration } = await rpc("strict", "status");
+    assert.equal(registration.failures, 0);
+    // What was asked for, not what was configured, limits what is granted.
+    assert.ok(registration.expiresAt > Date.now() + 1000);
+  });
+
+  test("names the transport in the Contact that it registers over TCP", async () => {
+    await rpc("stream", "ensureStarted");
+    const [, contact] = await eventually(
+      () => /REGISTER[^]*?\r\nContact: ([^\r]*)\r\n/i.exec(received),
+      "a REGISTER over TCP",
+    );
+    assert.equal(contact, "<sip:acct@127.0.0.1;transport=tcp>");
   });
 
   test("keeps the password to itself and leaves nothing unhandled", async () => {

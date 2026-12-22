@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { grantedExpiry, refreshDelay, retryDelay } from "../src/core/registration.js";
+import {
+  grantedExpiry,
+  raisedExpiry,
+  refreshDelay,
+  registerContact,
+  retryDelay,
+} from "../src/core/registration.js";
 
 const granted = (contacts, expires, requested = 3600) =>
   grantedExpiry({ contacts, expires, contact: "sip:acct@pbx.test", requested });
@@ -71,5 +77,28 @@ describe("registration timing", () => {
   test("backs off exponentially up to the cap", () => {
     const delays = [1, 2, 3, 4, 5, 100].map((failures) => retryDelay(failures, 5000, 30_000));
     assert.deepEqual(delays, [5000, 10_000, 20_000, 30_000, 30_000, 30_000]);
+  });
+});
+
+describe("raisedExpiry", () => {
+  test("is the Min-Expires of a 423", () => {
+    assert.equal(raisedExpiry("600", 300), 600);
+    assert.equal(raisedExpiry(" 86400 ", 300), 86_400);
+  });
+
+  test("is nothing for one that does not help, or is more than a day", () => {
+    for (const header of [null, "", "soon", "-600", "300", "200", "86401", "9".repeat(400)]) {
+      assert.equal(raisedExpiry(header, 300), undefined, String(header));
+    }
+  });
+});
+
+describe("registerContact", () => {
+  const contact = (transport) =>
+    registerContact({ user: "acct", contactHost: "pbx.test:5080", transport });
+
+  test("names a transport other than UDP", () => {
+    assert.equal(contact("udp"), "sip:acct@pbx.test:5080");
+    assert.equal(contact("tcp"), "sip:acct@pbx.test:5080;transport=tcp");
   });
 });

@@ -14,7 +14,13 @@ import {
   uriHost,
 } from "./core/gateways.js";
 import { DEFAULT_LEASE_TTL_MS, Leases } from "./core/leases.js";
-import { grantedExpiry, refreshDelay, retryDelay } from "./core/registration.js";
+import {
+  grantedExpiry,
+  raisedExpiry,
+  refreshDelay,
+  registerContact,
+  retryDelay,
+} from "./core/registration.js";
 import { dueNames, nextDue, reconcile, within } from "./core/timers.js";
 
 // A trunk config can set any of these.
@@ -229,7 +235,7 @@ export function createTrunk(configFn) {
 
     // REGISTER with the best gateway, and set when to do it again.
     async #register(trunk) {
-      const { user, expires = DEFAULT_REGISTER_EXPIRES } = trunk.register;
+      const { user, expires: configured = DEFAULT_REGISTER_EXPIRES } = trunk.register;
       const [gateway] = orderGateways(gatewaysOf(trunk), this.#health());
       const { kv } = this.ctx.storage;
       // One Call-ID for every REGISTER, with a CSeq that only goes up.
@@ -238,9 +244,15 @@ export function createTrunk(configFn) {
       const cseq = (state.cseq ?? 0) + 1;
       // send() adds one to answer a challenge, so two numbers are used up.
       kv.put("registration", { ...state, cseq: cseq + 1 });
+      // What a 423 has asked for stays, or every refresh would be refused first.
+      const expires = Math.max(configured, state.minExpires ?? 0);
 
       const aor = `sip:${user}@${uriHost(gateway)}`;
-      const contact = `sip:${user}@${trunk.contactHost}`;
+      const contact = registerContact({
+        user,
+        contactHost: trunk.contactHost,
+        transport: gateway.transport,
+      });
       const register = request("REGISTER", `sip:${uriHost(gateway)}`, {
         from: aor,
         fromTag: state.tag,
@@ -251,6 +263,7 @@ export function createTrunk(configFn) {
       });
       let status = null;
       let granted = 0;
+      let minExpires;
       try {
         const sent = send(register, {
           destination: hostPort(gateway),
@@ -259,6 +272,9 @@ export function createTrunk(configFn) {
         });
         const response = await within(sent, trunk.registerTimeoutMs);
         status = response.status;
+        if (status === 423) {
+          minExpires = raisedExpiry(response.headers.get("min-expires"), expires);
+        }
         if (response.ok) {
           granted = grantedExpiry({
             contacts: response.headers.getAll("contact"),
@@ -281,6 +297,7 @@ export function createTrunk(configFn) {
         ...latest,
         status,
         failures,
+        ...(minExpires && { minExpires }),
         // A failed refresh does not end the registration that is still running.
         expiresAt: granted > 0 ? now + granted * 1000 : latest.expiresAt ?? 0,
       });

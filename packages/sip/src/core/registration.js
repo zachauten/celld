@@ -33,6 +33,25 @@ function shortestExpiry(listed) {
   return values.length ? Math.min(...values) : undefined;
 }
 
+// The longest lifetime that a 423 can make us ask for.
+const MAX_MIN_EXPIRES = 86_400;
+
+/**
+ * The expiry to ask for after a 423 whose Min-Expires header is `header`, or
+ * undefined if that is no help: unreadable, not above what was `requested`, or
+ * more than a day.
+ */
+export function raisedExpiry(header, requested) {
+  const minimum = seconds(header);
+  return minimum > requested && minimum <= MAX_MIN_EXPIRES ? minimum : undefined;
+}
+
+/** Our Contact URI in a REGISTER, which the carrier sends its calls to. */
+export function registerContact({ user, contactHost, transport }) {
+  const parameter = transport === "udp" ? "" : `;transport=${transport}`;
+  return `sip:${user}@${contactHost}${parameter}`;
+}
+
 /** Milliseconds until the refresh: half the lifetime, but not in a tight loop. */
 export const refreshDelay = (granted) => Math.max(1000, granted * 500);
 
