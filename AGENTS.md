@@ -22,6 +22,7 @@ In addition to upstream Workers/DO/KV/Queues/D1/R2/Workflows/Cron/Assets/Contain
   - `sim/`: Deterministic simulation backend (`sim/asyncrt.rs`), split-phase fault-injecting `SimStore`, `SimCellHost`, discrete-event `Simulation` driver (`sim/world.rs`), invariant oracles (`sim/oracle.rs`), and DST tests (`sim/tests/`).
 - `crates/ltx/` (`celld-ltx`): Vendored/owned in-process SQLite WAL-to-LTX replication library (L0 capture, L1 compaction, restore, bundling, fault-in paged SQLite VFS).
 - `docs/`: Architecture, guarantees (`docs/guarantees.md`), testing (`docs/testing.md`), compatibility, and per-service docs (including `docs/services/sip.md`).
+- `packages/sip/`: JavaScript library of `Call`, `Registrar` and `Trunk` Durable Objects on `celld:sip` and `celld:media`, with `node --test` unit tests that run in plain Node (`test/`) and end-to-end tests against `celld dev` (`e2e/`). Documented in `docs/services/sip.md`.
 - `examples/`: Deployable Wrangler examples and the SIP benchmark suite (`examples/sip-load-test/`).
 - `deploy/fly/`: Fly.io 3-node fleet + 6PN test runner provisioning and live fleet test suite (`deploy/fly/suite/fleet_suite.ts`).
 

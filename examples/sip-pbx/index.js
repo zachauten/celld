@@ -17,12 +17,16 @@ export class Call extends sip.Call {
         onMedia: async (session) => await session.readable.pipeTo(session.writable),
       };
     }
+    // Our users can dial a phone number through the carrier.
+    const outbound = invite.from.kind === "user" && /^\+?\d{3,}$/.test(invite.number);
     return {
       action: "forward",
       // RTP goes through this node, so that the call can be transferred and the
       // phones need not reach each other.
       media: "anchor",
-      targets: [{ user: invite.number }],
+      targets: [
+        outbound ? { trunk: "carrier-a", number: invite.number } : { user: invite.number },
+      ],
     };
   }
 

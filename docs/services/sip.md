@@ -230,13 +230,139 @@ For long-running or asynchronous operations (e.g., ringing, database lookups, or
 2. Keep a reference to `request`.
 3. Call `await request.respond(response)` or `await request.reply(status, reason, headers, body)` when ready.
 
+Do this only in the Worker that received the request. Transaction IDs are local to a node, so `respond()` or `reply()` in a Durable Object on another node can fail or answer an unrelated transaction. Return the response from the Durable Object instead.
+
 ## Configuration
 
 | CLI Flag | Environment Variable | Purpose |
 | --- | --- | --- |
-| `--sip-listen IP:PORT` | `CELLD_SIP_ADDR` | SIP listener address for TCP and UDP (default: `0.0.0.0:5060`) |
+| `--sip-listen IP:PORT` | `CELLD_SIP_ADDR` | SIP listener address for TCP and UDP (default: `127.0.0.1:5060`) |
 | `--no-sip` | `CELLD_NO_SIP=1` | Disable SIP listener |
 
 ## Real-Time Media (RTP / SRTP)
 
 For audio media streams (`ArrayBuffer` Web Streams), SDP offer/answer negotiation, SRTP, DTMF, and B2BUA fast-path bridging alongside `celld:sip`, see [Real-Time Media (`celld:media`)](media.md).
+
+## Durable Object Library
+
+[`packages/sip`](../../packages/sip) has `Call`, `Registrar` and `Trunk` Durable Objects that make a back-to-back user agent. It is plain JavaScript that you import by relative path; it is not built into celld. [`examples/sip-pbx`](../../examples/sip-pbx) uses it.
+
+```js
+import { defineSip } from "../../packages/sip/src/index.js";
+
+const sip = defineSip((env) => ({
+  domain: "pbx.example.com",
+  contactHost: "192.0.2.10",
+  nonceSecret: env.SIP_NONCE_SECRET,
+  users: { alice: env.ALICE_PASSWORD },
+}));
+
+export class Call extends sip.Call {
+  async onInvite(invite) {
+    if (invite.from.kind !== "user") return { action: "reject", status: 403 };
+    return { action: "forward", media: "anchor", targets: [{ user: invite.number }] };
+  }
+}
+export const Registrar = sip.Registrar;
+export const Trunk = sip.Trunk;
+export default { sip: sip.router, scheduled: sip.scheduled };
+```
+
+Bind the three classes, with SQLite storage, as `CALLS`, `REGISTRAR` and `TRUNKS`. There is one `Call` per Call-ID, one `Registrar` per `user@domain` and one `Trunk` per trunk name. `sip.router` answers every SIP request. `sip.scheduled` starts each trunk, so add a Cron Trigger if you have trunks.
+
+### Configuration
+
+The function given to `defineSip` returns:
+
+| Field | Meaning |
+| --- | --- |
+| `domain` | Required. The digest realm and the domain of users. |
+| `contactHost` | Required. The `host` or `host:port` that peers use to reach the node. |
+| `nonceSecret` | Required for authentication, which fails with 500 without it. |
+| `users` | `{ name: password }`. |
+| `trunks` | A list of trunks, below. |
+| `minExpires` | Shortest registration accepted, in seconds. Default 60. The longest is 3600. |
+| `setupTimeoutMs` | Time to set up a call. Default 25000, at most 30000. |
+| `ackTimeoutMs` | Wait for the caller's `ACK`. Default 32000. |
+| `maxDurationMs` | Longest call. Default 3600000 (one hour). |
+| `leaseRenewMs` | How often a call renews its trunk channel. Default 30000. |
+| `mediaCheckMs` | How often a call checks that its media is still there. Default 30000. |
+| `endedRetentionMs` | How long an ended call is stored. Default 600000. |
+
+Each trunk has:
+
+| Field | Meaning |
+| --- | --- |
+| `name` | Required. |
+| `sources` | Addresses that inbound calls come from: `ip`, `ip:port` or IPv4 CIDR. |
+| `gateways` | `{ host, port, transport }`, in order of preference. Port defaults to 5060, transport to `"udp"`. |
+| `auth` | `{ username, password }` for outbound calls and registration. |
+| `register` | `{ user, expires }`: keep a registration with the carrier. `expires` defaults to 300. |
+| `maxChannels`, `maxCps` | Limits on concurrent calls and on new calls per second, counting both directions. No limit by default. A call over a limit gets 503. |
+| `leaseTtlMs` | A channel that is not renewed is freed after this. Default 90000. |
+| `probeIntervalMs`, `probeTimeoutMs` | `OPTIONS` health checks. Defaults 30000 and 5000. Two failures mark a gateway down, and one answer other than 503 restores it. |
+| `registerTimeoutMs`, `registerRetryMs`, `registerRetryMaxMs` | Outbound `REGISTER` timeout and retry backoff. Defaults 10000, 5000 and 300000. |
+
+### Callers
+
+The source address and `From` decide `invite.from.kind`:
+
+- `trunk`: the source matches a trunk's `sources`. No password is asked.
+- `user`: `From` is in `domain`, the host of `contactHost` or any IP address. The caller must pass digest authentication (407) with that user name.
+- `anonymous`: anyone else. A `{ trunk }` target is refused with 403, whatever `onInvite` returns.
+
+### Hooks and actions
+
+Override these:
+
+- `Call.onInvite(invite)`: returns an action. `invite` is `{ uri, number, from: { kind, name }, headers }`, where `number` is the user part of the request URI. The default rejects with 403. A hook that throws, or takes longer than the setup time, gives 500.
+- `Call.onCallEnd(cdr)`: `cdr` is `{ callId, from, uri, number, target, startedAt, answeredAt, endedAt, duration, status, reason }`, with `duration` in seconds.
+- `Registrar.getPassword(aor)`: the password of `user@domain`, for a user store other than `users`.
+
+The actions are:
+
+- `{ action: "reject", status, reason }`.
+- `{ action: "forward", targets, media }`: `media` is `"passthrough"` (default), where RTP goes between the two ends, or `"anchor"`, where the node bridges it.
+- `{ action: "answer", media, onMedia }`: `media` holds `createMediaSession()` options. `onMedia(session, call)` runs after the caller's `ACK`, with `call` being the `Call` object. Call `session.close()` to hang up.
+
+A target is one of:
+
+- `{ user }`: the registered contacts of a user.
+- `{ uri, auth }`: a `sip:` URI, with optional `{ username, password }`.
+- `{ trunk, number }`: a number through a trunk's gateways.
+
+Targets are tried in order, and so are the contacts or gateways of each one. A 503 or a send error moves to the next contact or gateway. A 404, 480 or 486, or a target that cannot be used (nothing registered, trunk at its limit), moves to the next target. Anything else, including no answer, stops there.
+
+### Transfer
+
+`call.transfer(target)`, or `env.CALLS.getByName(callId).transfer(target)`, connects the caller to `target` in place of the current party, who gets a `BYE`. It works on established anchored and answered calls, and resolves to `{ ok: true }` or `{ ok: false, status, reason }`. On failure the call stays as it was. After a transfer, `onMedia` has no more audio and its output queues are detached.
+
+### Limitations
+
+Signalling:
+
+- A Durable Object must not call `request.respond()` or `reply()`. Transaction IDs are local to a node. This is from reading the code and has not been reproduced.
+- Setup has to end within the 32-second SIP transaction.
+- There is no ringback or early media: `send()` drops provisional responses.
+- `CANCEL` is answered by celld and not passed to the application, and the library cannot send it. The callee keeps ringing after the caller cancels or the setup times out. If it answers within 32 seconds of its `INVITE`, it gets an `ACK` and a `BYE`; a later answer is ignored.
+- A lost `ACK` to the callee is not sent again.
+- There is no forking. If the first contact of a user is busy or does not answer, the others do not ring.
+- A gateway that does not answer, whose name does not resolve or whose TCP port is closed does not cause failover: the call gets 408. Health checks only change the order for later calls, and a down gateway is still tried last.
+- There is no inbound `REFER`, delayed offer (an `INVITE` without SDP gets 488), conference or TLS.
+- Without `Record-Route`, requests in a dialog are sent to the address that the `INVITE` came from or went to, not to the `Contact`.
+- The `auth` of a `{ uri }` target answers only the initial `INVITE`, not later requests in the dialog.
+
+Deployment and security:
+
+- Requests leave from the node of the Durable Object. A phone behind NAT or on TCP may be unreachable from another node, and a carrier must accept every node's address.
+- Behaviour across nodes is untested.
+- Trunk calls are trusted by source address, which can be forged over UDP. Firewall the SIP port to the carrier's ranges.
+- After 10 failed passwords in a minute for a user from one IP address, further attempts from it get 403. Forged packets can lock out a user's address this way. The count is in memory.
+- An unauthenticated `INVITE` or `REGISTER` for an unknown user still creates Durable Objects.
+
+Media:
+
+- An RTCP `BYE` ends an anchored or answered call. Its source is not checked, so without SRTP anyone who can reach the port can send one. A `BYE` that is not the first packet of its datagram is missed.
+- `onMedia` returning or throwing does not end the call.
+- If a call answered with `format: "encoded"` is transferred and the caller then changes codec, the caller hears nothing. This is from reading the code.
+- A node restart loses the media. The call is ended at its next media check.
