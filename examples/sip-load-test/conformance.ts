@@ -1152,9 +1152,8 @@ const cases: Case[] = [
       );
       await bridged(ctx, [
         ...steps,
-        // The runtime's 100, and the one that claims the call. Hanging up before
-        // the first ringing has to work too.
-        recv(100),
+        // The 100 that claims the call. The runtime sends its own only when the
+        // Worker is slow. Hanging up before the first ringing has to work too.
         recv(100, "To: <[^>]*>;tag="),
         pause(300),
         known.cancel(),

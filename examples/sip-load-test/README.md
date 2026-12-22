@@ -104,3 +104,14 @@ deno run -A conformance.ts --only cancel-inbound,record-route --keep
 ```
 
 A case marked `expectFail` documents a known gap and the error it gives. The run fails if such a case fails differently or starts passing, so remove the marker in the commit that closes the gap.
+
+---
+
+## 4. Flood Check
+
+[`flood.ts`](flood.ts) floods a local node with calls from strangers for a minute, while real calls go on. It fails when one of those calls fails or the node's memory keeps growing. It needs `lsof` as well.
+
+```sh
+deno run -A flood.ts --callers trusted  # from a network in CELLD_SIP_TRUSTED
+deno run -A flood.ts --callers login    # from a phone that logs in
+```

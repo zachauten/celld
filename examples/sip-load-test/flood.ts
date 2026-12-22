@@ -1,10 +1,10 @@
 #!/usr/bin/env -S deno run -A
 
 // Floods a local node with INVITEs that all look like they come from a new
-// source, while calls from a trusted network go on. Fails when one of those calls
-// fails, or when the node's memory does not level off.
+// source, while calls from a trusted network, or from a phone that logs in, go on.
+// Fails when one of those calls fails, or when the node's memory does not level off.
 //
-//   deno run -A flood.ts [--celld-bin PATH] [--seconds 60]
+//   deno run -A flood.ts [--callers trusted|login] [--celld-bin PATH] [--seconds 60]
 //
 // Faking source addresses needs raw sockets. This script raises the rate per
 // source instead, so that only the limits for the whole node can stop the flood.
@@ -14,7 +14,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const TRUSTED_CPS = 50;
+const CALLS_PER_SECOND = 50;
 
 function option(name: string, fallback: string): string {
   const at = Deno.args.indexOf(name);
@@ -59,6 +59,8 @@ async function state(pid: number): Promise<string> {
 }
 
 const seconds = Number(option("--seconds", "60"));
+const callers = option("--callers", "trusted");
+if (!["trusted", "login"].includes(callers)) throw new Error(`--callers ${callers}?`);
 const bin = option("--celld-bin", path.join(HERE, "../../target/lab/celld"));
 const [sipPort, httpPort] = [await freePort(), await freePort()];
 const node = new Deno.Command(bin, {
@@ -66,7 +68,7 @@ const node = new Deno.Command(bin, {
   env: {
     CELLD_SIP_UDP_ADDR: `127.0.0.1:${sipPort},[::1]:${sipPort}`,
     CELLD_SIP_TCP_ADDR: `127.0.0.1:${sipPort}`,
-    CELLD_SIP_TRUSTED: "::1",
+    ...(callers === "trusted" ? { CELLD_SIP_TRUSTED: "::1" } : {}),
     CELLD_SIP_SOURCE_RATE: "100000000",
   },
   stdout: "null",
@@ -86,13 +88,18 @@ try {
 
   const calls = new Deno.Command("sipp", {
     args: [
-      `[::1]:${sipPort}`, "-sf", path.join(HERE, "scenarios/uac_call.xml"), "-i", "::1",
-      "-p", String(await freePort()), "-m", String(TRUSTED_CPS * seconds),
-      "-r", String(TRUSTED_CPS), "-nostdin", "-timeout", `${seconds + 30}s`,
+      `[::1]:${sipPort}`, "-sf",
+      path.join(HERE, "scenarios", callers === "login" ? "uac_call_login.xml" : "uac_call.xml"),
+      "-auth_uri", `service@[::1]:${sipPort}`, "-i", "::1",
+      "-p", String(await freePort()), "-m", String(CALLS_PER_SECOND * seconds),
+      "-r", String(CALLS_PER_SECOND), "-nostdin", "-timeout", `${seconds + 30}s`,
     ],
     stdout: "null",
     stderr: "null",
   }).output();
+  // A phone has to log in before the flood. During it, a source that never did is
+  // one of the strangers.
+  await sleep(1_000);
 
   const attacker = dgram.createSocket("udp4");
   await new Promise<void>((resolve) => attacker.bind(0, "127.0.0.1", resolve));
@@ -138,7 +145,7 @@ try {
   console.log(`flood: ${Math.round(sent / seconds)} INVITE/s for ${seconds}s`);
   console.log(`reflected: ${(receivedBytes / sentBytes).toFixed(2)} bytes per byte sent`);
   console.log(`memory every 5s, MiB: ${samples.join(" ")}`);
-  console.log(`trusted calls: ${code === 0 ? "all completed" : `SIPp exited ${code}`}`);
+  console.log(`${callers} calls: ${code === 0 ? "all completed" : `SIPp exited ${code}`}`);
   console.log(`state: ${await state(node.pid)}`);
   failed = code !== 0 || growth > Math.max(20, settled[0] * 0.1);
   console.log(failed ? "FAIL" : "pass");
