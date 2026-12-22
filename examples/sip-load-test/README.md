@@ -86,3 +86,20 @@ sipp 127.0.0.1:5060 -sf scenarios/uac_b2bua.xml -s stateless-b2bua -r 50 -m 200 
 # Stateful B2buaSession Durable Object
 sipp 127.0.0.1:5060 -sf scenarios/uac_b2bua.xml -s stateful-b2bua -r 50 -m 200 -d 0
 ```
+
+---
+
+## 3. Conformance Suite
+
+[`conformance.ts`](conformance.ts) starts `celld dev` on the Worker in [`conformance/`](conformance) and runs every case at the same time: long ringing, CANCEL, ringback relay, lost ACK, `Record-Route`, and hostile RTP. It takes about a minute, because several cases wait on real SIP timers. It needs `sipp` and `esbuild` on `PATH`, and uses the newest `celld` under `target/`.
+
+```sh
+cargo build -p celld
+deno run -A conformance.ts
+
+# List the cases, or run some of them and keep the SIPp traces
+deno run -A conformance.ts --list
+deno run -A conformance.ts --only cancel-inbound,record-route --keep
+```
+
+A case marked `expectFail` documents a known gap and the error it gives. The run fails if such a case fails differently or starts passing, so remove the marker in the commit that closes the gap.

@@ -823,7 +823,10 @@ impl MediaSessionHandle {
             return Err("cannot read() from a MediaSession while its inbound stream is bridged".to_string());
         }
         loop {
-            let notified = {
+            // Register before checking state, so a close or frame that lands in between
+            // still wakes this waiter.
+            let notified = self.inbound_notify.notified();
+            {
                 if self.bridge_rx.lock().unwrap().is_some() {
                     return Err("MediaSession inbound stream was bridged".to_string());
                 }
@@ -834,8 +837,7 @@ impl MediaSessionHandle {
                 if self.closed.load(Ordering::Acquire) {
                     return Ok(None);
                 }
-                self.inbound_notify.notified()
-            };
+            }
             notified.await;
         }
     }
@@ -908,7 +910,8 @@ impl MediaSessionHandle {
     pub async fn write_pending(&self, pending: PendingOutboundWrite) -> Result<(), String> {
         match pending {
             PendingOutboundWrite::Encoded(bytes) => loop {
-                let notified = {
+                let notified = self.outbound_space_notify.notified();
+                {
                     if self.closed.load(Ordering::Acquire) {
                         return Err("MediaSession is closed".to_string());
                     }
@@ -927,14 +930,14 @@ impl MediaSessionHandle {
                         packets.push_back(bytes);
                         return Ok(());
                     }
-                    self.outbound_space_notify.notified()
-                };
+                }
                 notified.await;
             },
             PendingOutboundWrite::Pcm8k(pcm_8k) => {
                 let mut offset = 0usize;
                 while offset < pcm_8k.len() {
-                    let notified = {
+                    let notified = self.outbound_space_notify.notified();
+                    {
                         if self.closed.load(Ordering::Acquire) {
                             return Err("MediaSession is closed".to_string());
                         }
@@ -958,8 +961,7 @@ impl MediaSessionHandle {
                                 return Ok(());
                             }
                         }
-                        self.outbound_space_notify.notified()
-                    };
+                    }
                     notified.await;
                 }
                 Ok(())
@@ -1265,7 +1267,8 @@ impl MediaSessionHandle {
 
     pub async fn next_event(&self) -> Option<MediaEvent> {
         loop {
-            let notified = {
+            let notified = self.events_notify.notified();
+            {
                 let mut q = self.events.lock().unwrap();
                 if let Some(ev) = q.pop_front() {
                     return Some(ev);
@@ -1273,8 +1276,7 @@ impl MediaSessionHandle {
                 if self.closed.load(Ordering::Acquire) {
                     return None;
                 }
-                self.events_notify.notified()
-            };
+            }
             notified.await;
         }
     }
@@ -2332,11 +2334,14 @@ pub fn close_session(id: u64, reason: &str) -> bool {
 
     handle.flush_pending_inbound_pcm();
 
-    if !handle.closed.swap(true, Ordering::AcqRel) {
-        let _ = handle.shutdown_tx.send(true);
+    // Removing the registry entry above makes this caller the only closer. Queue `Close`
+    // before publishing `closed`, or a reader could see the end of the stream without it.
+    if !handle.closed.load(Ordering::Acquire) {
         handle.push_event(MediaEvent::Close {
             reason: reason.to_string(),
         });
+        handle.closed.store(true, Ordering::Release);
+        let _ = handle.shutdown_tx.send(true);
         handle.inbound_notify.notify_waiters();
         handle.outbound_space_notify.notify_waiters();
         handle.events_notify.notify_waiters();
@@ -2588,4 +2593,55 @@ pub fn close_bridge(bridge_id: u64) -> bool {
         detach_bridge_leg(&bridge.leg_b, &bridge.leg_a, bridge_id);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn plain_session() -> Arc<MediaSessionHandle> {
+        let meta = create_session(None, MediaSessionOptions::default())
+            .await
+            .expect("create media session");
+        get_session(meta.id).expect("registered media session")
+    }
+
+    /// A waiter that races `close_session` must see the `Close` event, then the end of the
+    /// stream. It must never miss the event or sleep past the close.
+    #[test]
+    fn close_wakes_racing_event_and_frame_waiters() {
+        crate::asyncrt::test_runtime().block_on(async {
+            for round in 0..1500u32 {
+                let session = plain_session().await;
+                let start = Arc::new(tokio::sync::Barrier::new(3));
+                let (events, events_start) = (session.clone(), start.clone());
+                let first_event = crate::asyncrt::spawn(async move {
+                    events_start.wait().await;
+                    events.next_event().await
+                });
+                let (frames, frames_start) = (session.clone(), start.clone());
+                let first_frame = crate::asyncrt::spawn(async move {
+                    frames_start.wait().await;
+                    frames.read_frame().await
+                });
+                start.wait().await;
+                close_session(session.id, "test");
+
+                let limit = Duration::from_secs(5);
+                let event = crate::asyncrt::timeout(limit, first_event)
+                    .await
+                    .unwrap_or_else(|_| panic!("next_event() hung in round {round}"))
+                    .unwrap();
+                assert!(
+                    matches!(event, Some(MediaEvent::Close { .. })),
+                    "round {round}: expected Close, got {event:?}"
+                );
+                let frame = crate::asyncrt::timeout(limit, first_frame)
+                    .await
+                    .unwrap_or_else(|_| panic!("read_frame() hung in round {round}"))
+                    .unwrap();
+                assert_eq!(frame.unwrap(), None);
+            }
+        });
+    }
 }

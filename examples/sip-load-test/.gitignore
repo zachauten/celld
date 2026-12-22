@@ -1,1 +1,4 @@
 results/
+.celld/
+conformance/.celld/
+conformance/.wrangler/

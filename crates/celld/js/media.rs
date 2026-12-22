@@ -672,7 +672,16 @@ mod tests {
                         for (let i = 0; i < 480; i++) frame24k[i] = 0.5;
                         await writer.write(frame24k.buffer);
 
-                        const readRes = await b.readable.getReader().read();
+                        // The pacer may put a few frames of the long buffer on the wire before
+                        // clearOutput() runs. Skip those; barge-in means the rest never arrives.
+                        const average = (pcm) => pcm.reduce((s, x) => s + x, 0) / pcm.length;
+                        const reader = b.readable.getReader();
+                        let staleFrames = 0;
+                        let readRes = await reader.read();
+                        while (average(new Int16Array(readRes.value)) < 12000 && staleFrames < 50) {
+                            staleFrames++;
+                            readRes = await reader.read();
+                        }
                         const samples16k = new Int16Array(readRes.value);
 
                         // Send RFC 4733 DTMF digit and listen on B
@@ -694,7 +703,8 @@ mod tests {
                             clearedBufferedMs: statsAfterClear.outboundBufferedMs,
                             outIsArrayBuffer: readRes.value instanceof ArrayBuffer,
                             outSamples16k: samples16k.length,
-                            sampleAvg: samples16k.reduce((s, x) => s + x, 0) / samples16k.length,
+                            sampleAvg: average(samples16k),
+                            staleFrames,
                             dtmfEvents,
                         });
                     }
@@ -716,7 +726,9 @@ mod tests {
             assert_eq!(json["clearedBufferedMs"], 0);
             assert_eq!(json["outIsArrayBuffer"], true);
             assert_eq!(json["outSamples16k"], 320); // 20ms at 16kHz = 320 samples
-            assert!(json["sampleAvg"].as_f64().unwrap() > 14000.0);
+            assert!(json["sampleAvg"].as_f64().unwrap() > 14000.0, "{json}");
+            // One second is 50 frames; clearing must drop nearly all of them.
+            assert!(json["staleFrames"].as_u64().unwrap() < 25, "{json}");
             assert_eq!(json["dtmfEvents"][0]["digit"], "7");
             assert_eq!(json["dtmfEvents"][1]["digit"], "#");
         });
@@ -859,10 +871,15 @@ mod tests {
             assert_eq!(resp.status, 200);
             let json: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
             let leaked_id = json["id"].as_u64().unwrap();
-            assert!(
-                crate::media::get_session(leaked_id).is_none(),
-                "worker request retirement must close MediaSession"
-            );
+            // The reply is sent before the same turn retires the request, so the caller can
+            // observe the response a moment before the session closes.
+            crate::asyncrt::timeout(std::time::Duration::from_secs(2), async {
+                while crate::media::get_session(leaked_id).is_some() {
+                    crate::asyncrt::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("worker request retirement must close MediaSession");
 
             // 2. Verify celld:sip INVITE with SDP offer -> 200 OK SDP answer -> RTP echo!
             let caller = crate::media::create_session(
