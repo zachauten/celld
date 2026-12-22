@@ -187,6 +187,8 @@ export class CallEngine {
       const sentTo = splitHostPort(leg.dialog.destination);
       if (!sentTo || !trunksAt(sentTo, trunks).includes(leg.trunk)) auth = undefined;
     }
+    // Not `gone`, which says that the peer left, but the dialog is over too.
+    if (method === "BYE") leg.hungUp = true;
     const dialog = new Dialog(leg.dialog);
     const response = await dialog.send(method, { ...init, auth, save: () => this.save(call) });
     if (method === "ACK") this.#background(call, "ACK", this.#sendAgain(leg, dialog));
@@ -198,7 +200,7 @@ export class CallEngine {
   async #sendAgain(leg, dialog) {
     for (const wait of ACK_WAITS_MS) {
       await new Promise((resolve) => setTimeout(resolve, wait));
-      if (leg.gone) return;
+      if (leg.gone || leg.hungUp) return;
       await dialog.again();
     }
   }

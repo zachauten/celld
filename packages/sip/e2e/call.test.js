@@ -8,7 +8,7 @@ import { after, before, describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { startCelld } from "./celld.js";
-import { authorization, Peer, token } from "./peer.js";
+import { authorization, formatMessage, Peer, token } from "./peer.js";
 
 const PROJECT = fileURLToPath(new URL("./fixture", import.meta.url));
 const DEV_VARS = fileURLToPath(new URL("./fixture/.dev.vars", import.meta.url));
@@ -954,6 +954,33 @@ describe("call", () => {
     });
     const registered = await other.waitResponse(second);
     assert.match(registered.get("contact"), /;expires=600$/);
+  });
+
+  // The sources of the trunk "sipp" name a port, which a TCP peer does not send
+  // from.
+  test("knows a trunk over TCP by its address, whatever the port", async () => {
+    const socket = net.connect(celld.sipPort, "127.0.0.1");
+    let text = "";
+    socket.on("data", (chunk) => (text += chunk));
+    await once(socket, "connect");
+    const callId = `${token()}@127.0.0.1`;
+    socket.write(formatMessage("INVITE sip:bob@pbx.test SIP/2.0", [
+      ["Via", `SIP/2.0/TCP 127.0.0.1:${socket.localPort};branch=z9hG4bK${token()}`],
+      ["Max-Forwards", "70"],
+      ["From", "<sip:+1555@c.test>;tag=t"],
+      ["To", "<sip:bob@pbx.test>"],
+      ["Call-ID", callId],
+      ["CSeq", "1 INVITE"],
+      ["Contact", `<sip:c@127.0.0.1:${socket.localPort};transport=tcp>`],
+      ["X-Test-Action", JSON.stringify({ action: "reject", status: 486 })],
+      SDP_TYPE,
+    ], sdp(4000)));
+    try {
+      await eventually(() => /SIP\/2\.0 486/.test(text), "the 486");
+      assert.deepEqual((await record(callId)).from, { kind: "trunk", name: "sipp" });
+    } finally {
+      socket.destroy();
+    }
   });
 
   test("sends the ACK again, in case it was lost", async () => {

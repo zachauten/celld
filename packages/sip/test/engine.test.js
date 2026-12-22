@@ -212,6 +212,14 @@ describe("the ACK of a 2xx", () => {
     assert.equal(new Set(acks().map((r) => r.get("cseq"))).size, 1);
     engine.end(engine.call, { reason: "test" });
   });
+
+  test("is not sent again once we have sent the BYE", async () => {
+    const { engine } = engineOf(config, forward({ user: "alice" }), { bindings });
+    const { callId } = await connect(engine);
+    engine.end(engine.call, { reason: "test" });
+    await tick(700);
+    assert.equal(inCall(callId).filter((r) => r.method === "ACK").length, 1);
+  });
 });
 
 describe("a transfer", () => {
