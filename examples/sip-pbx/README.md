@@ -99,6 +99,11 @@ A Cron Trigger starts each trunk in `config.js` once a minute. The trunk then
 sends OPTIONS to its gateways every 30 seconds, and registers if it has a
 `register` setting.
 
+Only a call to a trunk reaches the carrier. celld refuses a phone that
+registers a contact at a carrier's address, or that names one in a call. List
+every address of the carrier in the trunk's `sources`, also when you give its
+gateway by name.
+
 A call to a trunk moves to the next gateway after a 503 or a send error. A
 gateway that does not answer, whose name does not resolve or whose TCP port is
 closed costs that call a 408 after 25 seconds, and later calls try it last.

@@ -281,7 +281,8 @@ The function given to `defineSip` returns:
 | `nonceSecret` | Required for authentication, which fails with 500 without it. |
 | `users` | `{ name: password }`. |
 | `trunks` | A list of trunks, below. |
-| `minExpires` | Shortest registration accepted, in seconds. Default 60. The longest is 3600. |
+| `minExpires` | Shortest registration accepted, in seconds. Default 60. |
+| `maxExpires` | Longest registration granted, in seconds. Default 3600. A number, not a string. |
 | `setupTimeoutMs` | Time to set up a call. Default 25000, at most 30000. |
 | `ackTimeoutMs` | Wait for the caller's `ACK`. Default 32000. |
 | `maxDurationMs` | Longest call. Default 3600000 (one hour). |
@@ -294,7 +295,7 @@ Each trunk has:
 | Field | Meaning |
 | --- | --- |
 | `name` | Required. |
-| `sources` | Addresses that inbound calls come from: `ip`, `ip:port` or IPv4 CIDR. |
+| `sources` | Addresses that inbound calls come from: `ip`, `ip:port` or IPv4 CIDR. Over TCP the port is ignored, as the peer's is ephemeral. Any other entry, such as a host name or an IPv6 CIDR, is an error when the config is read. |
 | `gateways` | `{ host, port, transport }`, in order of preference. Port defaults to 5060, transport to `"udp"`. |
 | `auth` | `{ username, password }` for outbound calls and registration. |
 | `register` | `{ user, expires }`: keep a registration with the carrier. `expires` defaults to 300. |
@@ -310,6 +311,23 @@ The source address and `From` decide `invite.from.kind`:
 - `trunk`: the source matches a trunk's `sources`. No password is asked.
 - `user`: `From` is in `domain`, the host of `contactHost` or any IP address. The caller must pass digest authentication (407) with that user name.
 - `anonymous`: anyone else. A `{ trunk }` target is refused with 403, whatever `onInvite` returns.
+
+An `INVITE` without a `From` tag gets 400.
+
+### Keeping carriers out of reach
+
+A carrier that trusts celld's address takes any call that celld sends it, so only a `{ trunk }` target, and a call that a trunk made, can reach one. A carrier's addresses are the `gateways` hosts and the `sources` of every trunk. The port counts only on loopback, and host names are compared as written.
+
+For a leg that is not a trunk's:
+
+- Requests go to where the `INVITE` came from or was sent to. `Record-Route` and `Contact` never choose the destination.
+- A `Contact`, `Record-Route` or Request-URI that names a carrier refuses the leg: the caller gets 403, and an answer counts as 502. A `Contact` that names one later is ignored.
+- A `{ uri }` or `{ user }` target at a carrier is not called. Use `{ trunk, number }`.
+- A `REGISTER` from a carrier, or with a `Contact` at one, gets 403.
+
+A 2xx without a `To` tag also counts as 502, and nothing is sent in a dialog that lacks a tag.
+
+For a trunk's leg, `Record-Route` chooses the destination. Without it, `ACK` and `BYE` to the callee go to the `Contact` of the 2xx, unless that is another trunk's address. To the caller of a trunk's call, and to a destination taken from such a `Contact`, the trunk's credentials are given only if the address is one of the trunk's own. List a carrier's other SBCs in `sources`.
 
 ### Hooks and actions
 
@@ -329,13 +347,13 @@ A target is one of:
 
 - `{ user }`: the registered contacts of a user.
 - `{ uri, auth }`: a `sip:` URI, with optional `{ username, password }`.
-- `{ trunk, number }`: a number through a trunk's gateways.
+- `{ trunk, number }`: a number through a trunk's gateways. The number is up to 64 digits, letters and `+*#._()-`. A `%` is refused, so decode a `%23` that a phone sent before you pass it on.
 
 Targets are tried in order, and so are the contacts or gateways of each one. A 503 or a send error moves to the next contact or gateway. A 404, 480 or 486, or a target that cannot be used (nothing registered, trunk at its limit), moves to the next target. Anything else, including no answer, stops there.
 
 ### Transfer
 
-`call.transfer(target)`, or `env.CALLS.getByName(callId).transfer(target)`, connects the caller to `target` in place of the current party, who gets a `BYE`. It works on established anchored and answered calls, and resolves to `{ ok: true }` or `{ ok: false, status, reason }`. On failure the call stays as it was. After a transfer, `onMedia` has no more audio and its output queues are detached.
+`call.transfer(target)`, or `env.CALLS.getByName(callId).transfer(target)`, connects the caller to `target` in place of the current party, who gets a `BYE`. It works on established anchored and answered calls, and resolves to `{ ok: true }` or `{ ok: false, status, reason }`. On failure the call stays as it was, unless the party to be replaced hung up meanwhile, which then ends the call. After a transfer, `onMedia` has no more audio and its output queues are detached.
 
 ### Limitations
 
@@ -345,11 +363,11 @@ Signalling:
 - Setup has to end within the 32-second SIP transaction.
 - There is no ringback or early media: `send()` drops provisional responses.
 - `CANCEL` is answered by celld and not passed to the application, and the library cannot send it. The callee keeps ringing after the caller cancels or the setup times out. If it answers within 32 seconds of its `INVITE`, it gets an `ACK` and a `BYE`; a later answer is ignored.
-- A lost `ACK` to the callee is not sent again.
+- celld does not report a 2xx that is sent again, so the `ACK` of one is sent again 0.5, 1.5 and 3.5 seconds later. If all four are lost, the callee drops the call.
 - There is no forking. If the first contact of a user is busy or does not answer, the others do not ring.
 - A gateway that does not answer, whose name does not resolve or whose TCP port is closed does not cause failover: the call gets 408. Health checks only change the order for later calls, and a down gateway is still tried last.
 - There is no inbound `REFER`, delayed offer (an `INVITE` without SDP gets 488), conference or TLS.
-- Without `Record-Route`, requests in a dialog are sent to the address that the `INVITE` came from or went to, not to the `Contact`.
+- A proxy must be the one that the `INVITE` came from or was sent to. Outside trunks, requests are not sent to another first hop that `Record-Route` names.
 - The `auth` of a `{ uri }` target answers only the initial `INVITE`, not later requests in the dialog.
 
 Deployment and security:
@@ -357,6 +375,8 @@ Deployment and security:
 - Requests leave from the node of the Durable Object. A phone behind NAT or on TCP may be unreachable from another node, and a carrier must accept every node's address.
 - Behaviour across nodes is untested.
 - Trunk calls are trusted by source address, which can be forged over UDP. Firewall the SIP port to the carrier's ranges.
+- A gateway that is given by host name is not recognized by its IP address. List the address in `sources`. Without that, a registered user who forges the source of a `REGISTER` can bind the carrier.
+- The host of a `{ uri }` target is checked as written, not resolved. Do not build it from what a caller sent.
 - After 10 failed passwords in a minute for a user from one IP address, further attempts from it get 403. Forged packets can lock out a user's address this way. The count is in memory.
 - An unauthenticated `INVITE` or `REGISTER` for an unknown user still creates Durable Objects.
 
