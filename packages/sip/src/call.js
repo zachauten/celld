@@ -466,6 +466,7 @@ export class CallEngine {
           ...request.headers.getAll("proxy-authorization"),
           ...request.headers.getAll("authorization"),
         ],
+        source: request.remoteAddress,
       });
       // Nothing is stored: the retry, with the same Call-ID, finds us idle.
       if (result.challenge) {

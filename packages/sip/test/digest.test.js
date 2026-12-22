@@ -246,6 +246,102 @@ describe("nonce", () => {
   });
 });
 
+describe("password guessing", () => {
+  const FORBIDDEN = { ok: false, status: 403, reason: "Forbidden" };
+  const source = "192.0.2.1:5060";
+  const bad = async (check, extra = {}) =>
+    check(await credentials((await check(null)).challenge, { password: "nope" }), extra);
+  const good = async (check, extra = {}) =>
+    check(await credentials((await check(null)).challenge), extra);
+  const fail = async (check, times, extra) => {
+    for (let i = 0; i < times; i++) assert.deepEqual(await bad(check, extra), FORBIDDEN);
+  };
+  // Counts the passwords that are looked up, which is the checks made.
+  const counted = (extra = {}) => {
+    const count = { ...extra, checks: 0 };
+    count.getPassword = () => (count.checks++, "wonderland");
+    return count;
+  };
+
+  test("is refused without a check after 10 failures in a minute", async () => {
+    const { check, clock } = setup();
+    const from = counted({ source });
+    await fail(check, 9, from);
+    assert.equal((await good(check, from)).ok, true);
+    await fail(check, 1, from);
+    assert.deepEqual(await good(check, from), FORBIDDEN);
+    assert.equal(from.checks, 11);
+    // A new request still gets its challenge.
+    assert.ok((await check(null, from)).challenge);
+  });
+
+  test("is allowed again when the failures are a minute old", async () => {
+    const { check, clock } = setup();
+    await fail(check, 10, { source });
+    // What is refused does not count, or a phone that retries would never pass.
+    clock.now += 59_999;
+    assert.deepEqual(await bad(check, { source }), FORBIDDEN);
+    clock.now += 1;
+    assert.equal((await good(check, { source })).ok, true);
+  });
+
+  test("is counted for each user and source address, whatever the port", async () => {
+    const { check } = setup();
+    await fail(check, 10, { source });
+    assert.deepEqual(await good(check, { source: "192.0.2.1:40000" }), FORBIDDEN);
+    assert.deepEqual(await good(check, { source: "[::ffff:192.0.2.1]:5060" }), FORBIDDEN);
+    assert.equal((await good(check, { source: "192.0.2.2:5060" })).ok, true);
+    assert.equal((await good(check)).ok, true);
+  });
+
+  test("is counted for the user alone without a source", async () => {
+    const { check } = setup();
+    await fail(check, 10);
+    assert.deepEqual(await good(check), FORBIDDEN);
+  });
+
+  test("counts no stale nonce and no other username", async () => {
+    const { check, clock } = setup();
+    const header = await credentials((await check(null)).challenge);
+    assert.equal((await check(header)).ok, true);
+    const other = await credentials((await check(null)).challenge, { username: "bob" });
+    for (let i = 0; i < 20; i++) {
+      assert.ok(isStale(await check(header)));
+      assert.deepEqual(await check(other), FORBIDDEN);
+    }
+    assert.equal((await good(check)).ok, true);
+  });
+
+  test("lets every one of many good requests at once through", async () => {
+    const { check } = setup();
+    const results = await Promise.all(Array.from({ length: 30 }, () => good(check, { source })));
+    assert.ok(results.every((result) => result.ok));
+  });
+
+  // The guesses are all sent before the first of them is found to be wrong.
+  test("tells nothing about the guesses after the tenth that are sent at once", async () => {
+    const { check } = setup();
+    const { challenge } = await check(null);
+    const guesses = await Promise.all(Array.from({ length: 30 }, (_, i) =>
+      credentials(challenge, {
+        password: i === 20 ? "wonderland" : `guess-${i}`,
+        nc: (i + 1).toString(16).padStart(8, "0"),
+      })
+    ));
+    const results = await Promise.all(guesses.map((guess) => check(guess, { source })));
+    assert.ok(results.every((result) => result.status === 403));
+  });
+
+  test("forgets the user and source unused the longest when there are too many", async () => {
+    const { check } = setup({ maxThrottled: 2 });
+    for (const ip of ["192.0.2.1", "192.0.2.2", "192.0.2.3"]) {
+      await fail(check, 10, { source: `${ip}:5060` });
+    }
+    assert.equal((await good(check, { source: "192.0.2.1:5060" })).ok, true);
+    assert.deepEqual(await good(check, { source: "192.0.2.3:5060" }), FORBIDDEN);
+  });
+});
+
 // The client half is celld's own, loaded from the runtime's source.
 describe("interoperation with celld:sip", () => {
   function loadClient() {

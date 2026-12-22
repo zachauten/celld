@@ -743,6 +743,10 @@ describe("call", () => {
     }
     const wrong = await refusal({ user: "alice", password: "no", action: forward({ user: "bob" }) });
     assert.equal(wrong.final.status, 403);
+    // The Call object tells the Registrar where the guess came from.
+    await celld.waitForOutput(
+      new RegExp(`authentication failed aor=alice@pbx\\.test source=127\\.0\\.0\\.1:${alice.port}`),
+    );
     // bob's credentials do not make a caller alice.
     const other = await refusal({
       user: "bob",

@@ -43,24 +43,34 @@ export function createRegistrar(configFn) {
     /**
      * Check that a request comes from this object's user. `uri` is the request
      * URI as received, and `authorization` the value or values of its
-     * Authorization or Proxy-Authorization header.
+     * Authorization or Proxy-Authorization header. Pass `request.remoteAddress`
+     * as `source`: after 10 failed passwords in a minute from one address,
+     * that address gets 403 without a check, until the failures are a minute
+     * old. A sender who forges it can lock that address out.
      *
      * Returns `{ ok: true, username }`, or `{ ok: false, challenge, stale }`,
      * where `challenge` is the value for WWW-Authenticate with a 401 or for
      * Proxy-Authenticate with a 407, or `{ ok: false, status, reason }`.
      */
-    async authenticate({ method, uri, authorization }) {
+    async authenticate({ method, uri, authorization, source }) {
       const { domain, nonceSecret } = configFn(this.env);
       if (!nonceSecret) console.error("sip: config has no nonceSecret");
-      return this.#authenticator.authenticate({
+      const result = await this.#authenticator.authenticate({
         method,
         uri,
         authorization,
+        source,
         realm: domain,
         secret: nonceSecret,
         aor: this.ctx.id.name,
         getPassword: (aor) => this.getPassword(aor),
       });
+      if (result.status === 403) {
+        console.warn(
+          `sip: authentication failed aor=${this.ctx.id.name} source=${source ?? "unknown"}`,
+        );
+      }
+      return result;
     }
 
     /** The contacts to call, best first, as `{ uri, destination, transport }`. */
@@ -78,6 +88,7 @@ export function createRegistrar(configFn) {
         method: request.method,
         uri: request.uri,
         authorization: request.headers.getAll("authorization"),
+        source: request.remoteAddress,
       });
       if (auth.challenge) {
         return request.createResponse(401, "Unauthorized", { "WWW-Authenticate": auth.challenge });

@@ -275,4 +275,17 @@ describe("registrar", () => {
     assert.match(replay.get("www-authenticate"), /stale=true/);
     assert.ok((await lookup("alice")).every((b) => b.uri !== "sip:evil@h"));
   });
+
+  // Last, as it leaves carol locked out.
+  test("logs failed passwords, and stops checking them after 10", async () => {
+    const attempt = async (password) =>
+      (await phone("carol", password).register({ contact: "<sip:carol@guess>" })).status;
+    for (let i = 0; i < 10; i++) assert.equal(await attempt(`guess-${i}`), 403);
+    assert.equal(await attempt("test-carol-password"), 403);
+    assert.ok((await lookup("carol")).every((b) => b.uri !== "sip:carol@guess"));
+    await celld.waitForOutput(
+      new RegExp(`sip: authentication failed aor=carol@pbx\\.test source=127\\.0\\.0\\.1:${peer.port}`),
+    );
+    assert.doesNotMatch(celld.output, /guess-\d|test-carol-password/);
+  });
 });

@@ -1,8 +1,14 @@
 // The server side of SIP digest authentication: MD5 with qop=auth. The hash
 // functions are parameters, because plain Node's WebCrypto has no MD5.
+import { parseAddress } from "./net.js";
 
 /** How long a nonce is good for. */
 export const NONCE_LIFETIME_MS = 5 * 60_000;
+
+// After this many failed passwords in this time, for one user from one source,
+// more are refused without being checked.
+const MAX_FAILURES = 10;
+const FAILURE_WINDOW_MS = 60_000;
 
 /** Compare two strings in a time that depends only on their lengths. */
 function constantTimeEqual(a, b) {
@@ -38,14 +44,24 @@ const badRequest = () => ({ ok: false, status: 400, reason: "Bad Request" });
 
 /**
  * An authenticator holds what must outlive one request: the highest nc of each
- * nonce it has accepted. A nonce is good only at the authenticator that made
- * it, so a new one, such as after a restart, cannot be sent an old request.
+ * nonce it has accepted, and the recent failures. A nonce is good only at the
+ * authenticator that made it, so a new one, such as after a restart, cannot be
+ * sent an old request.
  *
  * `md5(text)` and `hmac(secret, text)` give hex, or a promise of it. `random()`
  * gives a new unguessable token without a "." in it.
  */
-export function createAuthenticator({ md5, hmac, random, now, maxNonces = 1000 }) {
+export function createAuthenticator({
+  md5,
+  hmac,
+  random,
+  now,
+  maxNonces = 1000,
+  maxThrottled = 1000,
+}) {
   const instance = random();
+  // "aor address" to the times of its failures, the one unused longest first.
+  const failures = new Map();
   // Nonce to { nc, issuedAt }, in the order of first use.
   const counts = new Map();
   // A nonce issued before this and not in `counts` may have been forgotten.
@@ -85,15 +101,37 @@ export function createAuthenticator({ md5, hmac, random, now, maxNonces = 1000 }
     return true;
   }
 
+  const recentFailures = (key) =>
+    (failures.get(key) ?? []).filter((at) => at > now() - FAILURE_WINDOW_MS);
+  const throttled = (key) => recentFailures(key).length >= MAX_FAILURES;
+
+  function addFailure(key) {
+    const times = [...recentFailures(key), now()];
+    failures.delete(key);
+    failures.set(key, times);
+    if (failures.size > maxThrottled) failures.delete(failures.keys().next().value);
+  }
+
   /**
    * Check the credentials of one request. `aor` is `user@domain` of the only
    * user who may pass, `uri` the request URI as it was received, and
    * `authorization` the Authorization or Proxy-Authorization value or values.
+   * `source` is the address that the request came from, as `ip:port`; failures
+   * are counted for it, or for the user alone without it.
    *
    * Returns `{ ok: true, username }`, or `{ ok: false, challenge, stale }` to
    * send as a 401 or 407, or `{ ok: false, status, reason }`.
    */
-  async function authenticate({ method, uri, authorization, realm, secret, aor, getPassword }) {
+  async function authenticate({
+    method,
+    uri,
+    authorization,
+    realm,
+    secret,
+    aor,
+    source,
+    getPassword,
+  }) {
     if (typeof secret !== "string" || !secret) {
       return { ok: false, status: 500, reason: "Server Internal Error" };
     }
@@ -109,6 +147,9 @@ export function createAuthenticator({ md5, hmac, random, now, maxNonces = 1000 }
       return badRequest();
     }
     if (username !== aor.slice(0, aor.lastIndexOf("@"))) return forbidden();
+    // Not the port, which a sender can change with every guess.
+    const key = `${aor} ${parseAddress(source)?.ip ?? source ?? ""}`;
+    if (throttled(key)) return forbidden();
 
     const password = await getPassword(aor);
     const known = typeof password === "string" && password !== "";
@@ -116,7 +157,13 @@ export function createAuthenticator({ md5, hmac, random, now, maxNonces = 1000 }
     const ha1 = await md5(`${username}:${realm}:${known ? password : random()}`);
     const ha2 = await md5(`${method}:${uri}`);
     const expected = await md5(`${ha1}:${nonce}:${nc}:${cnonce}:${qop}:${ha2}`);
-    if (!constantTimeEqual(response.toLowerCase(), expected) || !known) return forbidden();
+    // Again, because many guesses can be sent before the first is found to be
+    // wrong. No await from here to addFailure.
+    if (throttled(key)) return forbidden();
+    if (!constantTimeEqual(response.toLowerCase(), expected) || !known) {
+      addFailure(key);
+      return forbidden();
+    }
 
     // The password is right. Anything wrong with the nonce makes it stale, so
     // the client tries again with a new one without asking its user.
