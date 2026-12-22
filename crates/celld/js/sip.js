@@ -872,6 +872,50 @@
     };
   }
 
+  // A `replayStore` in the SQL storage of a Durable Object. A nonce is forgotten
+  // when it expires. A user who fills their share gets no new nonces until then,
+  // because forgetting one that is still good would allow a replay.
+  function createNonceCounter(storage, { maxPerUser = 1_000 } = {}) {
+    const sql = storage?.sql;
+    if (typeof sql?.exec !== "function") {
+      throw new TypeError("createNonceCounter() needs the ctx.storage of a Durable Object");
+    }
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS sip_nonce_counts (
+        nonce TEXT PRIMARY KEY,
+        username TEXT NOT NULL,
+        count INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS sip_nonce_counts_expiry ON sip_nonce_counts (expires_at);
+      CREATE INDEX IF NOT EXISTS sip_nonce_counts_user ON sip_nonce_counts (username);
+    `);
+    return {
+      // No await between the statements, so no other check comes between them.
+      async check({ nonce, nc, username, expiresAt }) {
+        const now = Date.now();
+        if (!(expiresAt > now)) return false;
+        sql.exec("DELETE FROM sip_nonce_counts WHERE expires_at <= ?", now);
+        const [seen] = sql.exec(
+          "SELECT count FROM sip_nonce_counts WHERE nonce = ?", nonce,
+        ).toArray();
+        if (seen) {
+          if (nc <= seen.count) return false;
+          sql.exec("UPDATE sip_nonce_counts SET count = ? WHERE nonce = ?", nc, nonce);
+          return true;
+        }
+        const { used } = sql.exec(
+          "SELECT COUNT(*) AS used FROM sip_nonce_counts WHERE username = ?", username,
+        ).one();
+        if (used >= maxPerUser) return false;
+        sql.exec(
+          "INSERT INTO sip_nonce_counts VALUES (?, ?, ?, ?)", nonce, username, nc, expiresAt,
+        );
+        return true;
+      },
+    };
+  }
+
   function parseFramedResponse(framed) {
     const metaLen = new DataView(framed.buffer, framed.byteOffset, 4).getUint32(0, true);
     const meta = JSON.parse(_decoder.decode(framed.subarray(4, 4 + metaLen)));
@@ -1190,6 +1234,7 @@
     buildDigestAuthHeader,
     computeDigestHa1,
     createDigestAuthenticator,
+    createNonceCounter,
   };
 
   __celld.__sipModule = sipModule;

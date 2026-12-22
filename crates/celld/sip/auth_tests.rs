@@ -738,3 +738,102 @@ fn an_application_can_choose_the_tag_of_its_responses() {
         },
     );
 }
+
+// ---------------------------------------------------------------------------
+// createNonceCounter()
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_nonce_counter_is_strict_bounded_and_cleans_up() {
+    use crate::js::{CellJob, CellStorage, Compat, RequestBody, Worker, WorkerConfig, WorkerConfigOptions};
+    let src = r#"
+        import { DurableObject } from "cloudflare:workers";
+        import { createNonceCounter } from "celld:sip";
+        export class Nonces extends DurableObject {
+            async fetch() {
+                const realNow = Date.now();
+                const counter = createNonceCounter(this.ctx.storage, { maxPerUser: 3 });
+                const use = (nonce, nc, username = "alice", expiresAt = realNow + 1_000) =>
+                    counter.check({ nonce, nc, username, expiresAt });
+                const rows = () => this.ctx.storage.sql
+                    .exec("SELECT COUNT(*) AS n FROM sip_nonce_counts").one().n;
+                const strict = [
+                    await use("a", 1), await use("a", 1), await use("a", 10),
+                    await use("a", 9), await use("a", 11),
+                ];
+                // The limit is per user, and a full table forgets nothing.
+                const bounded = [
+                    await use("b", 1), await use("c", 1), await use("d", 1),
+                    await use("a", 12), await use("a", 12), await use("e", 1, "bob"),
+                ];
+                const full = rows();
+                Date.now = () => realNow + 1_000;
+                const later = [
+                    await use("a", 13),
+                    await use("f", 1, "alice", realNow + 9_000),
+                ];
+                return Response.json({ strict, bounded, full, later, left: rows() });
+            }
+        }
+        export default { fetch() { return new Response("ok"); } };
+    "#;
+    test_runtime().block_on(async {
+        let config = WorkerConfig::new(WorkerConfigOptions {
+            src: src.to_string(),
+            script_name: "sip-nonces".to_string(),
+            do_classes: vec!["Nonces".to_string()],
+            bindings: Vec::new(),
+            r2_bindings: Vec::new(),
+            d1_bindings: Vec::new(),
+            kv_bindings: Vec::new(),
+            queue_bindings: Vec::new(),
+            queue_consumers: Vec::new(),
+            workflow_bindings: Vec::new(),
+            vars: Vec::new(),
+            node: "node-1".to_string(),
+            modules: Vec::new(),
+            compat: Compat::default(),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("do.sqlite");
+        let namespace = crate::engine_api::namespace_key("sip-nonces", "Nonces");
+        let id = crate::js::durable_object_id_for_name(&namespace, "one");
+        let scope = format!("Nonces:{}", crate::js::durable_object_id_hex(&id));
+        let mut worker = Worker::load_config(Arc::new(config)).unwrap();
+        let storage = CellStorage {
+            path: path.to_str().unwrap(),
+            epoch: 1,
+            replicated_wake: false,
+            vfs: None,
+        };
+        worker.own_cell(&scope, Some(storage)).unwrap();
+        let slot = crate::pool::Slot::loaded_worker(worker);
+        let (reply, response) = oneshot::channel();
+        let job = CellJob::Fetch {
+            request_id: None,
+            scope,
+            name: Some("one".to_string()),
+            url: "http://do/".to_string(),
+            method: "GET".to_string(),
+            body: RequestBody::Bytes(bytes::Bytes::new()),
+            headers: Vec::new(),
+            reply,
+            order: None,
+        };
+        crate::asyncrt::spawn(crate::runtime::drive_cell(slot.affiliate(), job, None, None))
+            .detach();
+        let body = response.await.unwrap().unwrap().body;
+        let json: serde_json::Value = serde_json::from_slice(&body)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&body)));
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "strict": [true, false, true, false, true],
+                "bounded": [true, true, false, true, false, true],
+                "full": 4,
+                "later": [false, true],
+                "left": 1,
+            })
+        );
+    });
+}
