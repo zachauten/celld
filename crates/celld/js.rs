@@ -5150,6 +5150,8 @@ fn begin_sip(
             tx_id: u64,
             to_tag: Option<&'a str>,
             synthetic: bool,
+            handle: Option<&'a str>,
+            flow: Option<&'a str>,
         }
         let dispatch = internal_function(tc, "__dispatchEntrypointSip")?;
         let entrypoint = v8::String::new(tc, entrypoint.unwrap_or("default")).unwrap();
@@ -5161,6 +5163,8 @@ fn begin_sip(
             tx_id: request.tx_id,
             to_tag: request.to_tag.as_deref(),
             synthetic: request.synthetic,
+            handle: request.handle.as_deref(),
+            flow: request.flow.as_deref(),
         };
         let req_json = serde_json::to_string(&req_meta)?;
         let req_str = v8::String::new(tc, &req_json).unwrap();
@@ -7302,7 +7306,7 @@ fn op_sip_respond(
             );
         }
     }
-    let tx_id = args.get(0).to_integer(scope).map(|i| i.value() as u64).unwrap_or(0);
+    let handle = args.get(0).to_rust_string_lossy(scope);
     let raw = args.get(1).to_rust_string_lossy(scope);
     let mut response: crate::sip::SipResponseWire = match serde_json::from_str(&raw) {
         Ok(r) => r,
@@ -7316,10 +7320,10 @@ fn op_sip_respond(
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Sip);
     let async_id = asyncrt::enqueue(async move {
         await_egress_gate(gate).await?;
-        crate::sip::respond_to_transaction(tx_id, response)
+        crate::sip::respond_to_request(&handle, response)
             .await
             .map(|_| String::new())
-            .map_err(|e| e.to_string())
+            .map_err(|e| format!("{e:#}"))
     });
     rv.set(promise_for(scope, async_id));
 }
@@ -7383,11 +7387,13 @@ fn op_sip_send_start(
         .get(5)
         .is_number()
         .then(|| args.get(5).integer_value(scope).unwrap_or(0).max(0) as u64);
+    let flow = args.get(6).is_string().then(|| args.get(6).to_rust_string_lossy(scope));
     let start = crate::sip::OutboundStart {
         id,
         request,
         destination,
         forced_transport,
+        flow,
         ring_timeout_ms,
     };
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Sip);
@@ -7408,29 +7414,11 @@ fn op_sip_send_next(
 ) {
     let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
     let async_id = asyncrt::enqueue(async move {
-        #[derive(serde::Serialize)]
-        struct SipResponseMeta<'a> {
-            status: u16,
-            reason: &'a str,
-            headers: &'a [(String, String)],
-            peer: &'a Option<crate::sip::SipPeerWire>,
-        }
-        let resp = crate::sip::next_outbound_response(id)
+        let mut response = crate::sip::next_outbound_response(id)
             .await
             .map_err(|e| e.to_string())?;
-        let meta_bytes = serde_json::to_vec(&SipResponseMeta {
-            status: resp.status,
-            reason: &resp.reason,
-            headers: &resp.headers,
-            peer: &resp.peer,
-        })
-        .map_err(|e| e.to_string())?;
-        let meta_len = u32::try_from(meta_bytes.len())
-            .map_err(|_| "SIP response headers exceeded 4 GiB".to_string())?;
-        let mut framed = Vec::with_capacity(4 + meta_bytes.len() + resp.body.len());
-        framed.extend_from_slice(&meta_len.to_le_bytes());
-        framed.extend_from_slice(&meta_bytes);
-        framed.extend_from_slice(&resp.body);
+        let body = std::mem::take(&mut response.body);
+        let framed = crate::sip::encode_message(&response, &body).map_err(|e| e.to_string())?;
         Ok::<asyncrt::OpOut, String>(asyncrt::OpOut::Bytes(framed))
     });
     rv.set(promise_for(scope, async_id));
@@ -7459,8 +7447,9 @@ fn op_sip_auth_result(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let tx_id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
-    let source = args.get(1).to_rust_string_lossy(scope);
-    crate::sip::report_auth_result(tx_id, &source, args.get(2).is_true());
+    let handle = args.get(1).to_rust_string_lossy(scope);
+    let source = args.get(2).to_rust_string_lossy(scope);
+    crate::sip::report_auth_result(tx_id, &handle, &source, args.get(3).is_true());
 }
 
 fn op_queue_dispatch(

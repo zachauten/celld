@@ -1201,14 +1201,72 @@ async function runPhase6(cfg: SuiteConfig, machines: Machine[], outDir: string) 
     `  ✓ 6c passed: mid-failover SIPp exit=${loadOut.code}; post-failover 60/60 stateful calls succeeded`
   );
 
+  const callsAcrossNodes = await runCallsAcrossNodes(cfg, machines, runnerIp);
+
   return {
     sip6pnSummary: sipSummary,
+    callsAcrossNodes,
     crossNodeBurstOk: true,
     publicEdgeSip: publicSipResults,
     failoverBurstExitCode: loadOut.code,
     failoverBurstTail: loadStderr.slice(-300),
     postFailoverCallsOk: postFailover.code === 0,
   };
+}
+
+/** 6d: the cases of examples/sip-load-test/fleet.ts, on real machines. */
+async function runCallsAcrossNodes(
+  cfg: SuiteConfig,
+  machines: Machine[],
+  local: string
+): Promise<string[]> {
+  console.log("  ▶ 6d. Calls across nodes, NAT, restarts and drain...");
+  // Not a static import, because the path exists only in the runner image.
+  const { cases, restarts } = await import(`${"/app/sip-load-test"}/fleet/cases.ts`);
+  const dir = "/tmp/sip-fleet-deploy";
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.cpSync("/app/sip-common", `${dir}/sip-common`, { recursive: true });
+  fs.cpSync("/app/sip-load-test/fleet", `${dir}/sip-load-test/fleet`, { recursive: true });
+  await deployWorkerProject(`${dir}/sip-load-test/fleet`, machines, "sip-fleet");
+
+  /** The restart policy starts it again at once, so look for the gap. */
+  const down = async (machine: Machine) => {
+    const health = `http://${formatHost(machine.private_ip)}:8080/.well-known/celld/health`;
+    const deadline = Date.now() + 90_000;
+    while (Date.now() < deadline) {
+      const answer = await fetch(health, { signal: AbortSignal.timeout(2_000) }).catch(() => null);
+      if (!answer) return;
+      await answer.body?.cancel();
+      await sleep(100);
+    }
+    throw new Error(`machine ${machine.id} did not stop`);
+  };
+  const node = (machine: Machine) => {
+    const stop = async () => {
+      await signalMachine(cfg.fleetApp, machine.id, "SIGTERM");
+      await down(machine);
+    };
+    return {
+      sip: { address: machine.private_ip, port: 5060 },
+      get: (where: string) => fetchJson(`http://${formatHost(machine.private_ip)}:8080${where}`),
+      stop,
+      restart: async () => {
+        await stop();
+        await waitForNodeHealth(machine.private_ip, 150_000, "sip-fleet");
+      },
+    };
+  };
+  const setup = { local, drainS: 15 };
+  const passed: string[] = [];
+  const [a, b] = [node(machines[0]), node(machines[1])];
+  for (const [name, test] of [...cases, ...restarts]) {
+    // A case may have left node a stopped.
+    await waitForNodeHealth(machines[0].private_ip, 150_000, "sip-fleet");
+    await test(a, b, setup);
+    passed.push(name);
+    console.log(`    ✓ ${name}`);
+  }
+  return passed;
 }
 
 async function runPhase7(machines: Machine[], outDir: string) {

@@ -198,6 +198,7 @@ fn a_wildcard_socket_is_never_advertised_as_such() {
             addr: addr.parse().unwrap(),
             transport,
             domain: String::new(),
+            flow: None,
         };
         let udp = hop("127.0.0.1:5060", SipTransport::Udp);
         let tls = hop("127.0.0.1:5061", SipTransport::Tls);
@@ -582,6 +583,37 @@ fn a_worker_that_answers_a_cancelled_call_is_told_that_it_is_over() {
             let (report, celld) = peer.expect("INFO").await;
             assert!(line(&report, "X-Reason").contains("after the caller gave up"), "{report}");
             peer.send(&peer.response(&report, "200 OK"), celld).await;
+        },
+    );
+}
+
+#[test]
+fn a_request_gets_the_headers_that_the_application_left_out() {
+    with_worker(
+        r#"
+        if (request.method === "INFO") {
+            const peer = `sip:peer@${request.peer.remoteAddress}`;
+            await send(new SipRequest("OPTIONS", peer));
+            await send(new SipRequest("MESSAGE", peer, { headers: { CSeq: "7 MESSAGE", i: "mine" } }));
+        }
+        return request.createResponse(200);
+        "#,
+        |peer, server| async move {
+            peer.send(&peer.request("INFO", server, ""), server).await;
+            let (bare, celld) = peer.expect("OPTIONS").await;
+            let uri = bare.split(' ').nth(1).unwrap();
+            assert_eq!(line(&bare, "To"), format!("<{uri}>"));
+            assert!(line(&bare, "From").starts_with("<sip:anonymous@anonymous.invalid>;tag="), "{bare}");
+            assert!(!line(&bare, "Call-ID").is_empty());
+            assert_eq!(line(&bare, "CSeq"), "1 OPTIONS");
+            assert_eq!(line(&bare, "Max-Forwards"), "70");
+            peer.send(&peer.response(&bare, "200 OK"), celld).await;
+            let (own, _) = peer.expect("MESSAGE").await;
+            assert_eq!(line(&own, "CSeq"), "7 MESSAGE");
+            // The short name counts too, so there is no second Call-ID.
+            assert!(!own.contains("Call-ID"), "{own}");
+            let own = own.replace("\ni: ", "\nCall-ID: ");
+            peer.send(&peer.response(&own, "200 OK"), celld).await;
         },
     );
 }

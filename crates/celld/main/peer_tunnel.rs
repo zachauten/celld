@@ -54,7 +54,11 @@ const CONTROL_HEADERS: [&str; 4] = [SCOPE_HEADER, NAME_HEADER, REQUEST_ID_HEADER
 enum TunnelKind {
     Do,
     Rpc,
+    /// Not HTTP inside, but a stream for the SIP service.
+    Sip,
 }
+
+pub(crate) const SIP_KIND: &str = "sip";
 
 /// The control fields of one tunneled call, carried as inner-request headers
 /// so one tunnel can serve calls for any cell.
@@ -121,6 +125,7 @@ pub(crate) fn accept(mut request: Request<Incoming>, app: AppHandle) -> HttpRepl
     {
         Some(b"do") => TunnelKind::Do,
         Some(b"rpc") => TunnelKind::Rpc,
+        Some(kind) if kind == SIP_KIND.as_bytes() => TunnelKind::Sip,
         _ => {
             return peer_response(response(StatusCode::BAD_REQUEST, "unknown tunnel kind"));
         }
@@ -134,6 +139,9 @@ pub(crate) fn accept(mut request: Request<Incoming>, app: AppHandle) -> HttpRepl
         match kind {
             TunnelKind::Do => serve_do(upgraded, app).await,
             TunnelKind::Rpc => serve_rpc(upgraded, app).await,
+            TunnelKind::Sip => {
+                celld::sip::serve_peer_stream(Box::new(TokioIo::new(upgraded))).await;
+            }
         }
     });
     let mut reply = response(StatusCode::SWITCHING_PROTOCOLS, "");
@@ -353,10 +361,13 @@ fn park(key: &str, sender: TunnelSender) {
     }
 }
 
-/// Establish a fresh tunnel to `addr` and hand back its inner h1 client.
-/// The establishment is a bodiless GET, so the fleet HMAC signs it whole —
-/// the one signature every call on this tunnel then rides.
-async fn establish(peer: &Peer<'_>, kind: &'static str) -> anyhow::Result<TunnelSender> {
+/// Establish a fresh tunnel to `addr`. The establishment is a bodiless GET, so the
+/// fleet HMAC signs it whole — the one signature every call on this tunnel then
+/// rides.
+pub(crate) async fn dial(
+    peer: &Peer<'_>,
+    kind: &'static str,
+) -> anyhow::Result<reqwest::Upgraded> {
     let request = peer
         .http
         .get(format!("http://{}/peer/tunnel", peer.addr))
@@ -386,7 +397,12 @@ async fn establish(peer: &Peer<'_>, kind: &'static str) -> anyhow::Result<Tunnel
         "tunnel establishment answered {}",
         response.status()
     );
-    let upgraded = response.upgrade().await?;
+    Ok(response.upgrade().await?)
+}
+
+/// The inner h1 client of a fresh tunnel.
+async fn establish(peer: &Peer<'_>, kind: &'static str) -> anyhow::Result<TunnelSender> {
+    let upgraded = dial(peer, kind).await?;
     let (sender, connection) = hyper::client::conn::http1::Builder::new()
         .handshake(TokioIo::new(upgraded))
         .await?;

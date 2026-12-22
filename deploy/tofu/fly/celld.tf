@@ -1,4 +1,7 @@
 locals {
+  # The SIP drain, 5s for calls to hang up, the shutdown itself and a margin.
+  celld_stop_timeout_s = var.celld_sip_drain_max_s + 5 + ceil(var.celld_shutdown_total_ms / 1000) + 15
+
   media_range_start = [
     for i in range(var.celld_node_count) :
     var.celld_media_port_base + i * var.celld_media_port_stride
@@ -74,6 +77,13 @@ resource "fly_machine" "celld" {
 
   depends_on = [fly_machine.lgtm]
 
+  lifecycle {
+    precondition {
+      condition     = local.celld_stop_timeout_s <= 300
+      error_message = "Fly kills a machine 300s after the stop signal: lower celld_sip_drain_max_s or celld_shutdown_total_ms."
+    }
+  }
+
   guest {
     cpu_kind  = var.celld_cpu_kind
     cpus      = var.celld_cpus
@@ -120,6 +130,7 @@ resource "fly_machine" "celld" {
         CELLD_ASSET_CACHE_DIR         = "/var/lib/celld/assets"
         CELLD_DURABILITY              = "fleet"
         CELLD_SHUTDOWN_TOTAL_MS       = tostring(var.celld_shutdown_total_ms)
+        CELLD_SIP_DRAIN_MAX_S         = tostring(var.celld_sip_drain_max_s)
         CELLD_TRUST_FORWARDED_HEADERS = "1"
         CELLD_OTEL                    = "http://${fly_app.lgtm.name}.internal:4318"
         CELLD_OTEL_FLUSH_MS           = tostring(var.celld_otel_flush_ms)
@@ -158,7 +169,7 @@ resource "fly_machine" "celld" {
 
   stop_config {
     signal  = "SIGTERM"
-    timeout = "${ceil(var.celld_shutdown_total_ms / 1000) + 20}s"
+    timeout = "${local.celld_stop_timeout_s}s"
   }
 
   restart {

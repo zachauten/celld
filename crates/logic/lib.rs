@@ -35,6 +35,7 @@ pub mod schedule;
 pub mod sip;
 pub mod sip_admission;
 pub mod sip_dns;
+pub mod sip_flow;
 pub mod sqlite;
 pub mod sweep;
 pub mod wake;

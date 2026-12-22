@@ -487,6 +487,8 @@ ENVIRONMENT:
   CELLD_SIP_TCP_ADDR              SIP TCP listener override; same as --sip-tcp-listen
   CELLD_SIP_ADVERTISE_ADDR        SIP address given to peers; same as --sip-advertise
   CELLD_SIP_MAX_RING_S            Longest time an inbound call may ring (default: 600)
+  CELLD_SIP_DRAIN_MAX_S           Longest wait for SIP calls to end before a stop, in seconds.
+                                  0 does not wait. Raise the stop timeout of the platform too
   CELLD_SIP_TLS_ADDR              SIP over TLS listener address, usually port 5061
   CELLD_SIP_TLS_CERT              PEM file with the certificate chain of that listener
   CELLD_SIP_TLS_KEY               PEM file with its private key; both are reloaded on change

@@ -59,6 +59,7 @@ WORKDIR /app
 COPY deploy/fly/worker /app/worker
 COPY deploy/fly/suite /app/suite
 COPY examples/sip-load-test /app/sip-load-test
+COPY examples/sip-common /app/sip-common
 COPY examples/sip-call-state/plot_stat.ts /app/sip-call-state/plot_stat.ts
 
 RUN celld --version && deno --version && esbuild --version && sipp -v | head -n 2

@@ -496,12 +496,19 @@ fn a_login_earns_a_caller_the_reserved_capacity() {
         }
 
         // Someone else's address in the report changes nothing.
-        report_auth_result(1, "192.0.2.1:5060", true);
+        let handle = SERVICE.read().unwrap().as_ref().unwrap().identity.handle(1);
+        report_auth_result(1, &handle, "192.0.2.1:5060", true);
         send(5).await;
         while dropped(DropReason::DispatchesFull) == 1 {
             crate::asyncrt::sleep(Duration::from_millis(5)).await;
         }
-        report_auth_result(1, &peer.addr.to_string(), true);
+        // Nor does a report about a request on another node.
+        report_auth_result(1, "elsewhere.1.b", &peer.addr.to_string(), true);
+        send(5).await;
+        while dropped(DropReason::DispatchesFull) == 2 {
+            crate::asyncrt::sleep(Duration::from_millis(5)).await;
+        }
+        report_auth_result(1, &handle, &peer.addr.to_string(), true);
         send(6).await;
         dispatches(4).await;
     });

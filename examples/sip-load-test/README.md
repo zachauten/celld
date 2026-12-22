@@ -115,3 +115,14 @@ A case marked `expectFail` documents a known gap and the error it gives. The run
 deno run -A flood.ts --callers trusted  # from a network in CELLD_SIP_TRUSTED
 deno run -A flood.ts --callers login    # from a phone that logs in
 ```
+
+---
+
+## 5. Fleet Cases
+
+[`fleet.ts`](fleet.ts) starts pairs of nodes on this machine, each pair on one local store, and runs [`fleet/cases.ts`](fleet/cases.ts): an answer from the other node, calls to phones behind a NAT, a phone whose connection closed, keepalives, a restart, and a drain with one call ringing and one live. The fleet suite in `deploy/fly/suite` runs the same cases on real machines.
+
+```sh
+cargo build --profile lab -p celld
+deno run -A fleet.ts
+```

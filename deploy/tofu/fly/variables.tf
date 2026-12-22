@@ -92,11 +92,22 @@ variable "celld_bucket_prefix" {
 variable "celld_shutdown_total_ms" {
   type        = number
   default     = 40000
-  description = "Complete celld graceful shutdown bound in milliseconds (Fly stop timeout is set 20s higher)."
+  description = "Complete celld graceful shutdown bound in milliseconds after SIP calls have drained."
 
   validation {
     condition     = var.celld_shutdown_total_ms >= 5000 && var.celld_shutdown_total_ms <= 280000
     error_message = "celld_shutdown_total_ms must be between 5000 and 280000 ms (Fly caps stop_config.timeout at 300s)."
+  }
+}
+
+variable "celld_sip_drain_max_s" {
+  type        = number
+  default     = 240
+  description = "How long a stopping node waits for its SIP calls. Fly allows 300s for the whole stop: this, 5s for calls to hang up, celld_shutdown_total_ms and a 15s margin."
+
+  validation {
+    condition     = var.celld_sip_drain_max_s >= 0 && floor(var.celld_sip_drain_max_s) == var.celld_sip_drain_max_s
+    error_message = "celld_sip_drain_max_s must be a whole number of seconds, or 0 for no wait."
   }
 }
 

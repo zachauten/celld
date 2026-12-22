@@ -7,6 +7,7 @@ fn client_target() -> Hop {
         addr: "10.0.0.1:5060".parse().unwrap(),
         transport: SipTransport::Udp,
         domain: "sip.example.com".into(),
+        flow: None,
     }
 }
 
@@ -380,4 +381,39 @@ fn any_response_stops_the_failover_timer() {
     receive(&mut ctx, "INVITE", 100, "", 7_000);
     assert!(!ctx.is_unanswered(7));
     assert_eq!(ctx.on_tick(8_000), []);
+}
+
+#[test]
+fn an_invite_rings_until_its_final_response() {
+    let mut ctx = started("INVITE", None);
+    assert_eq!(ctx.ringing(), 1);
+    receive(&mut ctx, "INVITE", 180, "a", 10);
+    assert_eq!(ctx.ringing(), 1);
+    receive(&mut ctx, "INVITE", 200, "a", 20);
+    assert_eq!(ctx.ringing(), 0);
+    assert_eq!(started("BYE", None).ringing(), 0);
+}
+
+#[test]
+fn a_bye_is_unconfirmed_until_its_response() {
+    let mut ctx = started("BYE", None);
+    assert_eq!(ctx.unconfirmed(), 1);
+    receive(&mut ctx, "BYE", 200, "a", 10);
+    assert_eq!(ctx.unconfirmed(), 0);
+    assert_eq!(started("INVITE", None).unconfirmed(), 0);
+}
+
+#[test]
+fn a_cancelled_invite_rings_until_the_far_end_confirms() {
+    let mut ctx = started("INVITE", None);
+    receive(&mut ctx, "INVITE", 180, "a", 10);
+    ctx.cancel(7, 20);
+    assert_eq!(ctx.ringing(), 1);
+    receive(&mut ctx, "INVITE", 487, "a", 30);
+    assert_eq!(ctx.ringing(), 0);
+
+    // A server that never reacted cannot be told, so nothing is left to wait for.
+    let mut ctx = started("INVITE", None);
+    ctx.cancel(7, 20);
+    assert_eq!(ctx.ringing(), 0);
 }

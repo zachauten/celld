@@ -2,6 +2,7 @@
 
 //! Settings of the SIP service.
 
+use super::SipFleet;
 use crate::env_vars;
 use anyhow::{anyhow, Result};
 use celld_logic::sip;
@@ -79,6 +80,8 @@ pub struct SipConfig {
     pub advertise: Option<SipAdvertise>,
     /// How long an inbound INVITE may go without a final response.
     pub max_ring_ms: u64,
+    /// How long a node that stops waits for its calls. `None` when nobody decided.
+    pub drain_max_ms: Option<u64>,
     pub admission: AdmissionConfig,
     /// What the TLS listener shows. Required when there is one.
     pub certificate: Option<SipCertificate>,
@@ -86,6 +89,8 @@ pub struct SipConfig {
     pub extra_ca: Option<PathBuf>,
     /// The DNS server for NAPTR and SRV records, in place of the system's.
     pub dns_server: Option<SocketAddr>,
+    /// `None` for a node on its own.
+    pub fleet: Option<SipFleet>,
 }
 
 impl Default for SipConfig {
@@ -93,10 +98,12 @@ impl Default for SipConfig {
         Self {
             advertise: None,
             max_ring_ms: sip::DEFAULT_MAX_RING_MS,
+            drain_max_ms: None,
             admission: AdmissionConfig::default(),
             certificate: None,
             extra_ca: None,
             dns_server: None,
+            fleet: None,
         }
     }
 }
@@ -112,6 +119,8 @@ impl SipConfig {
                 .transpose()?,
             max_ring_ms: 1_000
                 * env_vars::positive_or("CELLD_SIP_MAX_RING_S", sip::DEFAULT_MAX_RING_MS / 1_000)?,
+            drain_max_ms: env_vars::optional::<u64>("CELLD_SIP_DRAIN_MAX_S")?
+                .map(|seconds| seconds.saturating_mul(1_000)),
             admission: AdmissionConfig {
                 allow: networks("CELLD_SIP_ALLOW")?,
                 deny: networks("CELLD_SIP_DENY")?,
@@ -143,6 +152,7 @@ impl SipConfig {
             )?,
             extra_ca: env_vars::value("CELLD_SIP_TLS_CA")?.map(PathBuf::from),
             dns_server: None,
+            fleet: None,
         })
     }
 }

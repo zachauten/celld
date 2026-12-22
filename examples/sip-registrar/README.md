@@ -13,10 +13,18 @@ using `celld`'s native SIP support over TCP and UDP.
 3. **Registration State**: `stub.sip(request)` forwards a `REGISTER` to the
    `Registrar` Durable Object, which stores the contact until it expires. A
    refused request never gets there.
-4. **Outbound SIP Requests**: `send(request)` from `celld:sip` sends outbound SIP
+4. **Phones behind a NAT**: the registrar also stores `request.flow`, the way
+   back to the phone, and `send(request, { flow })` uses it from any node. Before
+   it answers a call, it sends the phone an `OPTIONS` that way, and answers `480`
+   when the phone is not there. It grants at most 120 seconds, so that phones
+   register again soon after a node restarts.
+5. **Outbound SIP Requests**: `send(request)` from `celld:sip` sends outbound SIP
    requests (demonstrated via the `/send-options` HTTP endpoint).
-5. **HTTP Inspection**: The `fetch` handler lets you inspect registered contacts
+6. **HTTP Inspection**: The `fetch` handler lets you inspect registered contacts
    via standard HTTP `curl`.
+
+It answers a call itself instead of connecting the caller to the phone. See
+[sip-call-forward](../sip-call-forward/README.md) for that.
 
 ## Running the example
 
@@ -33,7 +41,8 @@ the password `alice-dev-only`:
 celld dev .
 ```
 
-By default, celld binds HTTP to `127.0.0.1:8080` and SIP to `0.0.0.0:5060` (UDP and TCP).
+`celld dev` binds HTTP to `127.0.0.1:8080` and SIP to `127.0.0.1:5060` (UDP and
+TCP). Set `CELLD_SIP_ADDR=0.0.0.0:5060` for a phone on another machine.
 
 ### Sending a SIP OPTIONS Ping
 
@@ -65,4 +74,10 @@ curl http://127.0.0.1:8080/
 
 ```sh
 curl 'http://127.0.0.1:8080/send-options?target=sip:127.0.0.1:5060'
+```
+
+Ask a phone that is registered as `alice`, over the way it registered:
+
+```sh
+curl 'http://127.0.0.1:8080/send-options?user=alice'
 ```

@@ -432,3 +432,30 @@ fn only_a_request_that_opens_a_transaction_counts_as_new() {
     assert!(!is_new("z9hG4bK-ring", "CANCEL"));
     assert!(!is_new("z9hG4bK-other", "ACK"));
 }
+
+#[test]
+fn a_final_response_is_unconfirmed_until_its_ack() {
+    for status in [200, 486] {
+        let (mut stx, invite) = ringing_server(SipTransport::Udp);
+        assert_eq!(stx.unconfirmed(), 0);
+        stx.on_response(invite, status, b"final".to_vec(), 10);
+        assert_eq!(stx.unconfirmed(), 1);
+        on_method(&mut stx, "ACK", SipTransport::Udp, 20);
+        assert_eq!(stx.unconfirmed(), 0, "{status}");
+    }
+    // Whoever scans for open servers never confirms a challenge.
+    let (mut stx, invite) = ringing_server(SipTransport::Udp);
+    stx.on_response(invite, 401, b"401".to_vec(), 10);
+    assert_eq!(stx.unconfirmed(), 0);
+}
+
+#[test]
+fn only_an_invite_without_a_final_response_rings() {
+    let (mut stx, invite) = ringing_server(SipTransport::Udp);
+    on_method(&mut stx, "OPTIONS", SipTransport::Udp, 0);
+    assert_eq!(stx.ringing(), [invite]);
+    stx.on_response(invite, 180, b"180".to_vec(), 10);
+    assert_eq!(stx.ringing(), [invite]);
+    stx.on_response(invite, 486, b"486".to_vec(), 20);
+    assert_eq!(stx.ringing(), []);
+}

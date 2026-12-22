@@ -129,7 +129,10 @@ Events (`EventTarget`):
 - `"rtcp"`: `{ packetsLost, jitterMs }`
 - `"rtcpbye"`: `{ ssrc }`. The peer sent an RTCP BYE for the stream it is sending. It fires once per SSRC and does **not** close the session, because a transfer or a new stream can also cause it and plain RTCP can be forged. End the call when SIP says so (`BYE`), and let `idleTimeoutMs` cover a peer that vanished.
 - `"error"`: `{ message }`
+- `"draining"`: the node stops in 5 seconds, and the call is still up. Send `BYE` now: `ctx.waitUntil(dialog.bye())`. It comes only when `CELLD_SIP_DRAIN_MAX_S` is set. See [Stopping a node](./sip.md#stopping-a-node).
 - `"close"`: `{ reason }`, such as `"idle_timeout"` or `"hold_timeout"`
+
+Events arrive only while the event that created the session is still open. Reading the audio in `ctx.waitUntil()` keeps it open. Without that, as with a bridge, use `ctx.waitUntil(media.closed)`.
 
 ### Refusing a call
 
