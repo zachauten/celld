@@ -786,7 +786,7 @@ async function main() {
     // 2. Write .dev.vars so the Worker/DO knows the downstream B-leg UAS address and shard count
     fs.writeFileSync(
       devVarsPath,
-      `B2BUA_TARGET=127.0.0.1:${cfg.b2buaPort}\nDO_SHARD_COUNT=${cfg.shards}\n`,
+      `SIP_OPEN_FOR_TESTING=true\nB2BUA_TARGET=127.0.0.1:${cfg.b2buaPort}\nDO_SHARD_COUNT=${cfg.shards}\n`,
       "utf8",
     );
     wroteDevVars = true;

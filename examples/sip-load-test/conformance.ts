@@ -1,6 +1,7 @@
 #!/usr/bin/env -S deno run -A
-// SIP conformance runner. Starts `celld dev` on conformance/ and runs every
-// case at the same time, because several of them wait on real SIP timers.
+// SIP conformance runner. Starts `celld dev` on conformance/ and on some of the
+// examples, and runs every case at the same time, because several of them wait
+// on real SIP timers.
 //
 //   deno run -A examples/sip-load-test/conformance.ts [--celld-bin PATH]
 //     [--only NAME[,NAME]] [--list] [--keep]
@@ -11,23 +12,33 @@
 // the case.
 
 import { Buffer } from "node:buffer";
+import { createHash } from "node:crypto";
 import dgram from "node:dgram";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "../..");
+const EXAMPLES = path.join(REPO_ROOT, "examples");
 const HOST = "127.0.0.1";
 
-type Server = { sipPort: number; httpPort: number };
+type Server = {
+  sipPort: number;
+  httpPort: number;
+  /** Where sip-call-forward sends the calls of this server. */
+  forwardPort: number;
+  /** The names of the Durable Objects that the bucket knows. */
+  cells: () => string[];
+};
 type Context = Server & { name: string; callId: string; dir: string };
 type Case = {
   name: string;
-  /** The example under test, when it is not conformance/. */
-  worker?: "../sip-call-forward";
+  /** Which of `projects` it runs against, when it is not conformance/. */
+  server?: keyof typeof projects;
   /** Absent when the case must pass now. */
   expectFail?: { task: string; error: RegExp };
   run: (ctx: Context) => Promise<void>;
@@ -43,13 +54,25 @@ function check(condition: unknown, message: string): asserts condition {
 // Ports and processes
 // ---------------------------------------------------------------------------
 
-/** Bind and release a UDP port, so concurrent cases never share one. */
+const taken = new Set<number>();
+
+/** A port that is free for UDP and TCP, and that nobody here got before. */
 async function freePort(): Promise<number> {
-  const socket = dgram.createSocket("udp4");
-  await new Promise<void>((resolve) => socket.bind(0, HOST, resolve));
-  const { port } = socket.address();
-  await new Promise<void>((resolve) => socket.close(() => resolve()));
-  return port;
+  while (true) {
+    const socket = dgram.createSocket("udp4");
+    await new Promise<void>((resolve) => socket.bind(0, HOST, resolve));
+    const { port } = socket.address();
+    const server = net.createServer();
+    const free = await new Promise<boolean>((resolve) => {
+      server.once("error", () => resolve(false));
+      server.listen(port, HOST, () => resolve(true));
+    });
+    if (free) await new Promise<void>((r) => server.close(() => r()));
+    await new Promise<void>((resolve) => socket.close(() => resolve()));
+    if (!free || taken.has(port)) continue;
+    taken.add(port);
+    return port;
+  }
 }
 
 function findCelld(explicit?: string): string {
@@ -67,17 +90,69 @@ function findCelld(explicit?: string): string {
   return found;
 }
 
+type Vars = Record<string, string>;
+
+/** The public development accounts, alice and bob, with logins required. */
+const devVars = (): Vars =>
+  Object.fromEntries(
+    fs.readFileSync(path.join(EXAMPLES, "sip-common/.dev.vars.example"), "utf8")
+      .split("\n").filter((l) => /^\w+=/.test(l))
+      .map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]),
+  );
+
+const openVars = (): Vars => ({ SIP_OPEN_FOR_TESTING: "true" });
+
+/** The servers that cases can ask for. */
+const projects = {
+  conformance: { example: "sip-load-test/conformance", vars: () => ({}) },
+  "forward-open": { example: "sip-call-forward", vars: openVars },
+  "forward-login": { example: "sip-call-forward", vars: devVars },
+  "state-login": { example: "sip-call-state", vars: devVars },
+  /** Only for the case that counts its Durable Objects. */
+  "state-counted": { example: "sip-call-state", vars: devVars },
+  "state-unset": { example: "sip-call-state", vars: () => ({}) },
+  "echo-login": { example: "sip-media-echo", vars: devVars },
+  registrar: { example: "sip-registrar", vars: devVars },
+};
+
+/** Copy an example, so that its .dev.vars and local state are ours alone. */
+function copyProject(example: string, vars: Vars, to: string): string {
+  for (const from of ["sip-common", example]) {
+    fs.cpSync(path.join(EXAMPLES, from), path.join(to, from), {
+      recursive: true,
+      filter: (file) =>
+        ![".celld", ".wrangler", ".dev.vars"].includes(path.basename(file)),
+    });
+  }
+  const project = path.join(to, example);
+  fs.writeFileSync(
+    path.join(project, ".dev.vars"),
+    Object.entries(vars).map(([k, v]) => `${k}=${v}\n`).join(""),
+  );
+  return project;
+}
+
 async function startCelld(
   bin: string,
-  worker: string,
-  logPath: string,
+  name: keyof typeof projects,
+  dir: string,
 ): Promise<Server & { stop: () => Promise<void> }> {
-  const [sipPort, httpPort] = [await freePort(), await freePort()];
+  const logPath = path.join(dir, `celld-${name}.log`);
+  const [sipPort, httpPort, forwardPort] = [
+    await freePort(),
+    await freePort(),
+    await freePort(),
+  ];
+  const { example, vars } = projects[name];
+  const project = copyProject(example, {
+    ...vars(),
+    FORWARD_TARGET: `${HOST}:${forwardPort}`,
+  }, path.join(dir, name));
   const log = await Deno.open(logPath, { create: true, write: true });
   const child = new Deno.Command(bin, {
     args: [
       "dev",
-      path.join(HERE, worker),
+      project,
       "--host",
       HOST,
       "--port",
@@ -93,8 +168,11 @@ async function startCelld(
     for await (const chunk of from) await log.write(chunk);
   };
   const copied = Promise.allSettled([copy(child.stdout), copy(child.stderr)]);
+  let exited = false;
+  child.status.then(() => exited = true);
   const deadline = Date.now() + 60_000;
   while (true) {
+    if (exited) throw new Error(`celld stopped. See ${logPath}`);
     try {
       const response = await fetch(`http://${HOST}:${httpPort}/`);
       await response.body?.cancel();
@@ -119,7 +197,18 @@ async function startCelld(
     await copied;
     log.close();
   };
-  return { sipPort, httpPort, stop };
+  const cells = () => {
+    const store = path.join(project, ".celld/dev/objects.sqlite3");
+    const db = new DatabaseSync(store, { readOnly: true });
+    try {
+      return db.prepare(
+        "SELECT key FROM objects WHERE key LIKE 'cells/%/own.json' ORDER BY key",
+      ).all().map((row) => String(row.key));
+    } finally {
+      db.close();
+    }
+  };
+  return { sipPort, httpPort, forwardPort, cells, stop };
 }
 
 // ---------------------------------------------------------------------------
@@ -157,8 +246,12 @@ const sdpLines = [
   "a=rtpmap:0 PCMU/8000",
 ];
 
-/** The caller side of a call: every request shares these headers. */
-function caller(user: string, branch: string) {
+/**
+ * The caller side of a call: every request shares these headers. `first` is the
+ * CSeq of the INVITE.
+ */
+function caller(user: string, branch: string, first = 1) {
+  const [invited, reinvited, ended] = [first, first + 1, first + 2].map(String);
   const request = (
     method: string,
     cseq: string,
@@ -184,34 +277,52 @@ function caller(user: string, branch: string) {
   return {
     invite: (extra: string[] = []) =>
       send(
-        request("INVITE", "1", branch, firstTo, [
+        request("INVITE", invited, branch, firstTo, [
           ...extra,
           "Content-Type: application/sdp",
         ], sdpLines),
         'retrans="500"',
       ),
     /** The ACK for a 2xx is its own transaction. */
-    ack: () => send(request("ACK", "1", `${branch}ack`, "[last_To:]", [])),
+    ack: () => send(request("ACK", invited, `${branch}ack`, "[last_To:]", [])),
     /** Another INVITE and its ACK, inside the call. */
     reinvite: () =>
       send(
-        request("INVITE", "2", `${branch}re`, "[last_To:]", [
+        request("INVITE", reinvited, `${branch}re`, "[last_To:]", [
           "Content-Type: application/sdp",
         ], sdpLines),
         'retrans="500"',
       ),
     ackReinvite: () =>
-      send(request("ACK", "2", `${branch}reack`, "[last_To:]", [])),
+      send(request("ACK", reinvited, `${branch}reack`, "[last_To:]", [])),
     /** The ACK for a non-2xx belongs to the INVITE transaction. */
-    ackFailure: () => send(request("ACK", "1", branch, "[last_To:]", [])),
+    ackFailure: () => send(request("ACK", invited, branch, "[last_To:]", [])),
     cancel: () =>
-      send(request("CANCEL", "1", branch, firstTo, []), 'retrans="500"'),
+      send(request("CANCEL", invited, branch, firstTo, []), 'retrans="500"'),
     bye: () =>
       send(
-        request("BYE", "3", `${branch}bye`, "[last_To:]", []),
+        request("BYE", ended, `${branch}bye`, "[last_To:]", []),
         'retrans="500"',
       ),
   };
+}
+
+/**
+ * Call `user` and log in when asked. Gives the steps up to the second INVITE,
+ * and the caller that goes on from there.
+ */
+function login(ctx: Context, user: string, name: string, password: string) {
+  const stranger = caller(user, `z9hG4bK${ctx.callId}`);
+  const known = caller(user, `z9hG4bK${ctx.callId}in`, 2);
+  const steps = [
+    stranger.invite(),
+    recvOptional(100),
+    receive('response="401" auth="true"'),
+    stranger.ackFailure(),
+    known.invite([`[authentication username=${name} password=${password}]`]),
+  ];
+  const authUri = `${user}@${HOST}:${ctx.sipPort}`;
+  return { steps, known, options: { authUri } };
 }
 
 /** Answer the last request received, from either side of a call. */
@@ -242,10 +353,12 @@ async function sipp(
   ctx: Context,
   role: string,
   steps: string[],
-  { port, transport = "u1", server = false }: {
+  { port, transport = "u1", server = false, authUri }: {
     port?: number;
     transport?: "u1" | "t1";
     server?: boolean;
+    /** The target of the login. SIPp leaves out the user otherwise. */
+    authUri?: string;
   } = {},
 ) {
   const base = path.join(ctx.dir, `${ctx.name}-${role}`);
@@ -272,6 +385,7 @@ async function sipp(
       "1",
       "-cid_str",
       ctx.callId,
+      ...(authUri ? ["-auth_uri", authUri] : []),
       "-nostdin",
       "-timeout",
       "60s",
@@ -367,8 +481,38 @@ function rtp(seq: number, ssrc: number): Buffer {
   return packet;
 }
 
+type Account = { username: string; password: string };
+const ALICE = { username: "alice", password: "alice-dev-only" };
+const BOB = { username: "bob", password: "bob-dev-only" };
+
+/** The Authorization line that answers the first challenge of a 401. */
+function authorization(
+  refused: string,
+  { username, password }: Account,
+  method: string,
+  uri: string,
+): string {
+  const challenge = /^WWW-Authenticate: Digest (.*)$/mi.exec(refused)?.[1];
+  check(challenge, `no challenge in ${refused}`);
+  const value = (name: string) =>
+    new RegExp(`${name}="?([^",]+)`).exec(challenge)?.[1] ?? "";
+  const [realm, nonce] = [value("realm"), value("nonce")];
+  check(value("algorithm") === "SHA-256", "SHA-256 is not offered first");
+  const hash = (text: string) =>
+    createHash("sha256").update(text).digest("hex");
+  const secrets = hash(`${username}:${realm}:${password}`);
+  const response = hash(
+    `${secrets}:${nonce}:00000001:probe:auth:${hash(`${method}:${uri}`)}`,
+  );
+  return `Authorization: Digest username="${username}", realm="${realm}", ` +
+    `nonce="${nonce}", uri="${uri}", response="${response}", ` +
+    `algorithm=SHA-256, qop=auth, nc=00000001, cnonce="probe"`;
+}
+
 class MediaCaller {
   cseq = 0;
+  /** Who to log in as, when the server asks. */
+  account?: Account;
   to: string;
   remoteRtp = 0;
   seq = 1000;
@@ -383,7 +527,7 @@ class MediaCaller {
     return new MediaCaller(ctx, await Udp.open(), await Udp.open());
   }
 
-  private request(method: string, cseq: number, body = "") {
+  private request(method: string, cseq: number, body = "", extra = "") {
     return [
       `${method} sip:media@${HOST}:${this.ctx.sipPort} SIP/2.0`,
       `Via: SIP/2.0/UDP ${HOST}:${this.sip.port};branch=z9hG4bK${this.ctx.callId}${method}${cseq};rport`,
@@ -394,6 +538,7 @@ class MediaCaller {
       `Contact: <sip:probe@${HOST}:${this.sip.port}>`,
       "Max-Forwards: 70",
       `X-Idle-Ms: ${this.idleMs}`,
+      ...(extra ? [extra] : []),
       ...(body ? ["Content-Type: application/sdp"] : []),
       `Content-Length: ${body.length}`,
       "",
@@ -414,7 +559,10 @@ class MediaCaller {
   }
 
   /** Send an INVITE or re-INVITE and return its status and SDP answer. */
-  async invite(mediaLines: string[]): Promise<{ status: number; sdp: string }> {
+  async invite(
+    mediaLines: string[],
+    credentials = "",
+  ): Promise<{ status: number; sdp: string }> {
     const cseq = ++this.cseq;
     const sdp = [
       "v=0",
@@ -425,11 +573,23 @@ class MediaCaller {
       ...mediaLines,
       "",
     ].join("\r\n");
-    this.sip.send(this.request("INVITE", cseq, sdp), this.ctx.sipPort);
+    this.sip.send(
+      this.request("INVITE", cseq, sdp, credentials),
+      this.ctx.sipPort,
+    );
     const response = await this.final(`${cseq} INVITE`);
     const status = Number(response.slice(8, 11));
+    const before = this.to;
     this.to = /^To: (.*)$/mi.exec(response)?.[1].trim() ?? this.to;
     this.sip.send(this.request("ACK", cseq), this.ctx.sipPort);
+    if (status === 401 && this.account && !credentials) {
+      this.to = before;
+      const uri = `sip:media@${HOST}:${this.ctx.sipPort}`;
+      return await this.invite(
+        mediaLines,
+        authorization(response, this.account, "INVITE", uri),
+      );
+    }
     const answer = response.split("\r\n\r\n")[1] ?? "";
     const port = Number(/^m=audio (\d+)/m.exec(answer)?.[1] ?? 0);
     if (status === 200 && port) this.remoteRtp = port;
@@ -490,12 +650,66 @@ async function answeredMediaCall(call: MediaCaller) {
 
 const RING_MS = 40_000;
 
+/** Send one request to celld and wait for its final response, if any. */
+async function exchange(
+  ctx: Context,
+  udp: Udp,
+  { method, uri, to, id, call = id, headers = [] }: {
+    method: string;
+    uri: string;
+    to: string;
+    /** Tells the transaction from the others and, without `call`, the call too. */
+    id: string;
+    call?: string;
+    headers?: string[];
+  },
+): Promise<string> {
+  udp.send(
+    [
+      `${method} ${uri} SIP/2.0`,
+      `Via: SIP/2.0/UDP ${HOST}:${udp.port};branch=z9hG4bK${id};rport`,
+      `From: <sip:probe@${HOST}>;tag=probe`,
+      `To: ${to}`,
+      `Call-ID: ${ctx.callId}-${call}`,
+      `CSeq: 1 ${method}`,
+      `Contact: <sip:probe@${HOST}:${udp.port}>`,
+      ...headers,
+      "Content-Length: 0",
+      "",
+      "",
+    ].join("\r\n"),
+    ctx.sipPort,
+  );
+  const deadline = Date.now() + (method === "ACK" ? 0 : 5_000);
+  while (Date.now() < deadline) {
+    const hit = udp.received.map((d) => d.data.toString()).find((m) =>
+      /^SIP\/2\.0 [2-6]/.test(m) && m.includes(`branch=z9hG4bK${id};`) &&
+      m.includes(`CSeq: 1 ${method}`)
+    );
+    if (hit) return hit;
+    await sleep(10);
+  }
+  return "";
+}
+
+/** What sip-call-state has stored for this call. */
+async function storedCall(ctx: Context): Promise<{ status?: string }> {
+  const url = `http://${HOST}:${ctx.httpPort}/calls/${ctx.callId}`;
+  return (await (await fetch(url)).json()).session ?? {};
+}
+
 /** Run the caller and the callee of a bridged call side by side. */
-async function bridged(ctx: Context, a: string[], b: string[], port: number) {
+async function bridged(
+  ctx: Context,
+  a: string[],
+  b: string[],
+  port: number,
+  options: { authUri?: string } = {},
+) {
   const results = await Promise.allSettled([
     sipp(ctx, "callee", b, { server: true, port }),
     // Let the callee bind before the caller's INVITE is forwarded to it.
-    sleep(500).then(() => sipp(ctx, "caller", a)),
+    sleep(500).then(() => sipp(ctx, "caller", a, options)),
   ]);
   const errors = results.flatMap((r) =>
     r.status === "rejected" ? [String(r.reason?.message ?? r.reason)] : []
@@ -717,7 +931,7 @@ const cases: Case[] = [
   },
   {
     name: "forward-call",
-    worker: "../sip-call-forward",
+    server: "forward-open",
     run: async (ctx) => {
       const port = await freePort();
       const a = caller("601", `z9hG4bK${ctx.callId}`);
@@ -742,7 +956,7 @@ const cases: Case[] = [
   },
   {
     name: "forward-reinvite",
-    worker: "../sip-call-forward",
+    server: "forward-open",
     run: async (ctx) => {
       const port = await freePort();
       const a = caller("601", `z9hG4bK${ctx.callId}`);
@@ -773,7 +987,7 @@ const cases: Case[] = [
   },
   {
     name: "forward-cancel",
-    worker: "../sip-call-forward",
+    server: "forward-open",
     run: async (ctx) => {
       const port = await freePort();
       const a = caller("601", `z9hG4bK${ctx.callId}`);
@@ -796,7 +1010,7 @@ const cases: Case[] = [
   },
   {
     name: "forward-busy",
-    worker: "../sip-call-forward",
+    server: "forward-open",
     run: async (ctx) => {
       const port = await freePort();
       const a = caller("601", `z9hG4bK${ctx.callId}`);
@@ -811,6 +1025,243 @@ const cases: Case[] = [
         recvRequest("ACK"),
       ], port);
       await forwarded(ctx, "FAILED_486");
+    },
+  },
+  {
+    // Nobody may leave anything in the bucket without logging in.
+    name: "login-refused-leaves-no-trace",
+    server: "state-counted",
+    run: async (ctx) => {
+      const before = ctx.cells();
+      const uri = `sip:601@${HOST}:${ctx.sipPort}`;
+      const wrong = login(ctx, "601", "alice", "wrong");
+      await sipp({ ...ctx, name: `${ctx.name}-wrong` }, "caller", [
+        ...wrong.steps,
+        recvOptional(100),
+        recv(401),
+        wrong.known.ackFailure(),
+      ], wrong.options);
+      const outside = login(ctx, "+15551234567", "bob", "bob-dev-only");
+      await sipp({ ...ctx, name: `${ctx.name}-outside` }, "caller", [
+        ...outside.steps,
+        recvOptional(100),
+        recv(403),
+        outside.known.ackFailure(),
+      ], outside.options);
+
+      const udp = await Udp.open();
+      const to = `<${uri}>`;
+      const forged = `${to};tag=${"0123456789abcdef".repeat(3)}`;
+      try {
+        for (const method of ["BYE", "INFO", "INVITE"]) {
+          const id = `forged${method}`;
+          const reply = await exchange(ctx, udp, { method, uri, to: forged, id });
+          check(reply.startsWith("SIP/2.0 481"), `forged ${method}: ${reply}`);
+        }
+        for (const [id, tagged] of [["ack", forged], ["ack2", to]]) {
+          await exchange(ctx, udp, { method: "ACK", uri, to: tagged, id });
+        }
+        // The CANCEL reaches the Worker while it still looks at the INVITE.
+        await Promise.all(Array.from({ length: 50 }, async (_, i) => {
+          const call = { uri, to, id: `race${i}` };
+          await Promise.all([
+            exchange(ctx, udp, { ...call, method: "INVITE" }),
+            exchange(ctx, udp, { ...call, method: "CANCEL" }),
+          ]);
+        }));
+      } finally {
+        udp.close();
+      }
+      await sleep(500);
+      const after = ctx.cells();
+      check(
+        after.join() === before.join(),
+        `Durable Objects appeared: ${after.join()}`,
+      );
+
+      const right = login(ctx, "601", "alice", "alice-dev-only");
+      await sipp(ctx, "caller", [
+        ...right.steps,
+        recvOptional(100),
+        recv(200),
+        right.known.ack(),
+        right.known.bye(),
+        recv(200),
+      ], right.options);
+      check(
+        ctx.cells().length > before.length,
+        "the count of Durable Objects shows nothing",
+      );
+    },
+  },
+  {
+    name: "login-call",
+    server: "state-login",
+    run: async (ctx) => {
+      const { steps, known, options } = login(
+        ctx,
+        "601",
+        "alice",
+        "alice-dev-only",
+      );
+      await sipp(ctx, "caller", [
+        ...steps,
+        recvOptional(100),
+        recv(200),
+        known.ack(),
+        pause(200),
+        // Inside the call, our tag is enough.
+        known.reinvite(),
+        recvOptional(100),
+        recv(200),
+        known.ackReinvite(),
+        known.bye(),
+        recv(200),
+      ], options);
+      const { status } = await storedCall(ctx);
+      check(status === "TERMINATED", `the call is ${status}`);
+    },
+  },
+  {
+    // The runtime ends the call with a BYE of its own.
+    name: "login-lost-ack",
+    server: "state-login",
+    run: async (ctx) => {
+      const { steps, options } = login(ctx, "601", "alice", "alice-dev-only");
+      await sipp(ctx, "caller", [
+        ...steps,
+        recvOptional(100),
+        recv(200),
+        recvRequest("BYE", 38_000),
+        respond("200 OK"),
+      ], options);
+      await sleep(500);
+      const { status } = await storedCall(ctx);
+      check(status === "TERMINATED", `the call is ${status}`);
+    },
+  },
+  {
+    name: "login-forward-cancel",
+    server: "forward-login",
+    run: async (ctx) => {
+      const { steps, known, options } = login(
+        ctx,
+        "601",
+        "alice",
+        "alice-dev-only",
+      );
+      await bridged(ctx, [
+        ...steps,
+        // The runtime's 100, and the one that claims the call. Hanging up before
+        // the first ringing has to work too.
+        recv(100),
+        recv(100, "To: <[^>]*>;tag="),
+        pause(300),
+        known.cancel(),
+        recvOptional(200),
+        recv(487),
+        known.ackFailure(),
+      ], [
+        // The caller's credentials are for us alone.
+        `<recv request="INVITE" timeout="15000"><action>
+          <ereg regexp="Authorization" search_in="msg" check_it_inverse="true" assign_to="leak" />
+        </action></recv>
+        <Reference variables="leak" />`,
+        pause(600),
+        respond("180 Ringing", { tag: "callee" }),
+        recvRequest("CANCEL", 5_000),
+        respond("200 OK", { tag: "callee" }),
+      ], ctx.forwardPort, options);
+      await forwarded(ctx, "CANCELLED");
+    },
+  },
+  {
+    name: "login-media-echo",
+    server: "echo-login",
+    run: withMediaCall(async (call) => {
+      const { status } = await call.invite(call.audio());
+      check(status === 401, `INVITE without a login got ${status}`);
+      // A new call, because the refusal ended the first.
+      call.to = call.to.replace(/;tag=.*/, "");
+      call.account = BOB;
+      await answeredMediaCall(call);
+    }),
+  },
+  {
+    name: "login-unset-refuses",
+    server: "state-unset",
+    run: async (ctx) => {
+      const before = ctx.cells();
+      const a = caller("601", `z9hG4bK${ctx.callId}`);
+      await sipp(ctx, "caller", [
+        a.invite(),
+        recvOptional(100),
+        recv(503),
+        a.ackFailure(),
+      ]);
+      check(ctx.cells().join() === before.join(), "a Durable Object appeared");
+    },
+  },
+  {
+    name: "register-and-call",
+    server: "registrar",
+    run: async (ctx) => {
+      const uri = `sip:${HOST}:${ctx.sipPort}`;
+      const udp = await Udp.open();
+      const loggedIn = async (
+        account: Account,
+        id: string,
+        request: { method: string; uri: string; to: string },
+      ) => {
+        const first = await exchange(ctx, udp, { ...request, id: `${id}a` });
+        check(first.startsWith("SIP/2.0 401"), `no login asked: ${first}`);
+        const { method, uri } = request;
+        const headers = [authorization(first, account, method, uri)];
+        const reply = await exchange(ctx, udp, { ...request, id, headers });
+        return { reply, headers, request };
+      };
+      const register = (user: string) => ({
+        method: "REGISTER",
+        uri,
+        to: `<sip:${user}@${HOST}>`,
+      });
+      const bob = `sip:bob@${HOST}:${ctx.sipPort}`;
+      const invite = { method: "INVITE", uri: bob, to: `<${bob}>` };
+      try {
+        const other = await loggedIn(ALICE, "other", register("bob"));
+        check(other.reply.startsWith("SIP/2.0 403"), `other: ${other.reply}`);
+        const early = await loggedIn(ALICE, "early", invite);
+        check(early.reply.startsWith("SIP/2.0 404"), `early: ${early.reply}`);
+        const own = await loggedIn(BOB, "own", register("bob"));
+        check(own.reply.startsWith("SIP/2.0 200"), `own: ${own.reply}`);
+
+        const { reply } = await loggedIn(ALICE, "call", invite);
+        check(reply.startsWith("SIP/2.0 200"), `call: ${reply}`);
+        const to = /^To: (.*)$/mi.exec(reply)![1].trim();
+        const inCall = { uri: bob, to, call: "call" };
+        await exchange(ctx, udp, { ...inCall, method: "ACK", id: "ack" });
+        const bye = await exchange(ctx, udp, {
+          ...inCall,
+          method: "BYE",
+          id: "bye",
+        });
+        check(bye.startsWith("SIP/2.0 200"), `bye: ${bye}`);
+
+        // Somebody on the path sends the same login again.
+        const { request, headers } = own;
+        const again = await exchange(ctx, udp, {
+          ...request,
+          headers,
+          id: "again",
+        });
+        check(/^SIP\/2\.0 401[^]*stale=true/.test(again), `replay: ${again}`);
+      } finally {
+        udp.close();
+      }
+      const { registrations } =
+        await (await fetch(`http://${HOST}:${ctx.httpPort}/`)).json();
+      const users = Object.keys(registrations).join();
+      check(users === "user:bob", `registered: ${users}`);
     },
   },
   {
@@ -950,12 +1401,11 @@ async function main(): Promise<number> {
   console.log(
     `celld ${path.relative(REPO_ROOT, bin)}, ${selected.length} cases`,
   );
-  const workers = [...new Set(selected.map((c) => c.worker ?? "conformance"))];
+  const names = [...new Set(selected.map((c) => c.server ?? "conformance"))];
   const servers = new Map(
-    await Promise.all(workers.map(async (worker) => {
-      const log = path.join(dir, `celld-${path.basename(worker)}.log`);
-      return [worker, await startCelld(bin, worker, log)] as const;
-    })),
+    await Promise.all(names.map(async (name) =>
+      [name, await startCelld(bin, name, dir)] as const
+    )),
   );
 
   let bad = 0;
@@ -964,9 +1414,9 @@ async function main(): Promise<number> {
       const started = Date.now();
       let error: string | undefined;
       try {
-        const { sipPort, httpPort } = servers.get(c.worker ?? "conformance")!;
+        const server = servers.get(c.server ?? "conformance")!;
         const callId = `${c.name}-${started}`;
-        await c.run({ name: c.name, callId, dir, sipPort, httpPort });
+        await c.run({ ...server, name: c.name, callId, dir });
       } catch (e) {
         error = e instanceof Error ? e.message : String(e);
       }

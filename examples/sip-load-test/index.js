@@ -559,6 +559,13 @@ async function handleStatelessB2bua(request, env) {
 export default {
   async sip(request, env, ctx) {
     const method = request.method;
+    // This Worker takes calls from anyone and sends them where the caller says.
+    // SIPp needs that, and nobody else must get it.
+    if (env.SIP_OPEN_FOR_TESTING !== "true") {
+      console.error("[sip-load-test] refused: SIP_OPEN_FOR_TESTING is not \"true\"");
+      if (method === "ACK" || method === "CANCEL" || request.synthetic) return;
+      return request.createResponse(403, "Forbidden");
+    }
     const targetUser =
       extractUser(request.uri) ||
       extractUser(request.headers.get("To")) ||
