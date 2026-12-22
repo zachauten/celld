@@ -1,0 +1,278 @@
+use celld_logic::sip::*;
+
+const INVITE: &[u8] = b"INVITE";
+
+fn client_target() -> RequestTarget {
+    RequestTarget {
+        host: "10.0.0.1".into(),
+        port: 5060,
+        transport: SipTransport::Udp,
+    }
+}
+
+/// Start transaction 7 at t=0.
+fn started(method: &str, ring_timeout_ms: Option<u64>) -> ClientTransactions {
+    let mut ctx = ClientTransactions::new(100);
+    let request = ClientRequest {
+        branch: "z9hG4bK-c".into(),
+        method: method.into(),
+        call_id: "call".into(),
+        cseq: 1,
+        target: client_target(),
+        bytes: method.as_bytes().to_vec(),
+        ring_timeout_ms,
+    };
+    ctx.start(7, request, 0).unwrap();
+    ctx
+}
+
+fn receive(
+    ctx: &mut ClientTransactions,
+    method: &str,
+    status: u16,
+    to_tag: &str,
+    now_ms: u64,
+) -> (ClientTxResponseOutcome, Option<ClientTxEffect>) {
+    let response = format!("{status}/{to_tag}").into_bytes();
+    ctx.on_response("z9hG4bK-c", method, status, to_tag, response, now_ms)
+}
+
+fn invite_cancel() -> ClientTxEffect {
+    ClientTxEffect::SendCancel {
+        target: client_target(),
+        invite: INVITE.to_vec(),
+    }
+}
+
+fn discard(response: &str, bye: bool) -> ClientTxEffect {
+    ClientTxEffect::DiscardAnswer {
+        tx_id: 7,
+        target: client_target(),
+        invite: INVITE.to_vec(),
+        response: response.as_bytes().to_vec(),
+        bye,
+    }
+}
+
+const TIMEOUT: ClientTxEffect = ClientTxEffect::Timeout { tx_id: 7 };
+const TERMINATED: ClientTxEffect = ClientTxEffect::Terminated { tx_id: 7 };
+
+fn without_retransmits(effects: Vec<ClientTxEffect>) -> Vec<ClientTxEffect> {
+    effects
+        .into_iter()
+        .filter(|e| !matches!(e, ClientTxEffect::SendRequest { .. }))
+        .collect()
+}
+
+#[test]
+fn a_non_invite_gets_its_final_response() {
+    let mut ctx = started("OPTIONS", None);
+    assert_eq!(
+        receive(&mut ctx, "OPTIONS", 200, "t", 100),
+        (
+            ClientTxResponseOutcome::Final {
+                tx_id: 7,
+                response: b"200/t".to_vec()
+            },
+            None
+        )
+    );
+}
+
+#[test]
+fn a_branch_in_use_is_refused() {
+    let mut ctx = started("OPTIONS", None);
+    let request = ClientRequest {
+        branch: "z9hG4bK-c".into(),
+        method: "OPTIONS".into(),
+        call_id: "other".into(),
+        cseq: 1,
+        target: client_target(),
+        bytes: Vec::new(),
+        ring_timeout_ms: None,
+    };
+    assert!(ctx.start(8, request, 0).is_err());
+    assert_eq!(ctx.len(), 1);
+}
+
+#[test]
+fn outbound_invite_can_be_answered_after_35s_of_ringing() {
+    let mut ctx = started("INVITE", None);
+    receive(&mut ctx, "INVITE", 180, "t", 1_000);
+    assert!(ctx.on_tick(35_000).is_empty());
+    let (outcome, effect) = receive(&mut ctx, "INVITE", 200, "t", 35_000);
+    assert!(matches!(outcome, ClientTxResponseOutcome::Final { tx_id: 7, .. }));
+    assert_eq!(effect, None);
+}
+
+#[test]
+fn outbound_invite_without_any_response_times_out_after_32s() {
+    let mut ctx = started("INVITE", None);
+    assert_eq!(without_retransmits(ctx.on_tick(31_999)), []);
+    assert_eq!(without_retransmits(ctx.on_tick(32_000)), [TIMEOUT]);
+    // Nothing answered, so there is nothing to CANCEL, and the INVITE is not resent.
+    assert!(ctx.on_tick(40_000).is_empty());
+    assert_eq!(ctx.on_tick(64_000), [TERMINATED]);
+}
+
+#[test]
+fn each_outbound_ringing_response_restarts_the_180s_limit() {
+    let mut ctx = started("INVITE", None);
+    receive(&mut ctx, "INVITE", 100, "", 1_000);
+    receive(&mut ctx, "INVITE", 180, "t", 100_000);
+    // A 100 only says a proxy is there, so it does not restart the limit.
+    receive(&mut ctx, "INVITE", 100, "", 200_000);
+    assert!(ctx.on_tick(279_999).is_empty());
+    // Expiry reports the timeout and also stops the far end ringing.
+    assert_eq!(ctx.on_tick(280_000), [TIMEOUT, invite_cancel()]);
+    assert_eq!(ctx.on_tick(312_000), [TERMINATED]);
+}
+
+#[test]
+fn ring_timeout_overrides_the_limit_and_is_not_restarted() {
+    let mut ctx = started("INVITE", Some(20_000));
+    receive(&mut ctx, "INVITE", 180, "t", 15_000);
+    assert!(ctx.on_tick(19_999).is_empty());
+    assert_eq!(ctx.on_tick(20_000), [TIMEOUT, invite_cancel()]);
+
+    let mut ctx = started("INVITE", Some(400_000));
+    receive(&mut ctx, "INVITE", 180, "t", 1_000);
+    assert!(ctx.on_tick(399_999).is_empty());
+
+    // It never extends the wait for a first response.
+    let mut ctx = started("INVITE", Some(400_000));
+    assert_eq!(without_retransmits(ctx.on_tick(32_000)), [TIMEOUT]);
+}
+
+#[test]
+fn cancel_waits_for_the_first_provisional() {
+    let mut ctx = started("INVITE", None);
+    assert_eq!(ctx.cancel(7, 100), None);
+    // The INVITE may have been lost, so it is still retransmitted.
+    assert_eq!(ctx.on_tick(500).len(), 1);
+    assert_eq!(
+        receive(&mut ctx, "INVITE", 180, "t", 600),
+        (ClientTxResponseOutcome::Absorbed, Some(invite_cancel()))
+    );
+    // Only once.
+    assert_eq!(receive(&mut ctx, "INVITE", 180, "t", 700).1, None);
+    assert_eq!(ctx.cancel(7, 800), None);
+}
+
+#[test]
+fn cancel_after_a_provisional_is_immediate_and_waits_32s_for_the_487() {
+    let mut ctx = started("INVITE", None);
+    receive(&mut ctx, "INVITE", 180, "t", 1_000);
+    assert_eq!(ctx.cancel(7, 2_000), Some(invite_cancel()));
+    // Further ringing does not extend it.
+    receive(&mut ctx, "INVITE", 180, "t", 3_000);
+    assert!(ctx.on_tick(33_999).is_empty());
+    // The caller already knows, so there is no timeout to report.
+    assert_eq!(ctx.on_tick(34_000), [TERMINATED]);
+}
+
+#[test]
+fn a_487_after_cancel_is_acked_but_not_delivered() {
+    let mut ctx = started("INVITE", None);
+    receive(&mut ctx, "INVITE", 180, "t", 1_000);
+    ctx.cancel(7, 2_000);
+    let (outcome, effect) = receive(&mut ctx, "INVITE", 487, "t", 2_100);
+    assert_eq!(outcome, ClientTxResponseOutcome::Absorbed);
+    assert!(matches!(effect, Some(ClientTxEffect::SendAck { .. })));
+}
+
+#[test]
+fn a_200_after_cancel_is_discarded_with_a_bye() {
+    let mut ctx = started("INVITE", None);
+    receive(&mut ctx, "INVITE", 180, "t", 1_000);
+    ctx.cancel(7, 2_000);
+    assert_eq!(
+        receive(&mut ctx, "INVITE", 200, "t", 2_100),
+        (ClientTxResponseOutcome::Absorbed, Some(discard("200/t", true)))
+    );
+    // The peer repeats the 200 until it sees the ACK. One BYE is enough.
+    assert_eq!(receive(&mut ctx, "INVITE", 200, "t", 2_600).1, Some(discard("200/t", false)));
+}
+
+#[test]
+fn a_200_after_a_timeout_is_discarded_with_a_bye() {
+    let mut ctx = started("INVITE", None);
+    assert_eq!(without_retransmits(ctx.on_tick(32_000)), [TIMEOUT]);
+    assert_eq!(
+        receive(&mut ctx, "INVITE", 200, "t", 40_000),
+        (ClientTxResponseOutcome::Absorbed, Some(discard("200/t", true)))
+    );
+}
+
+#[test]
+fn a_200_from_a_second_fork_is_discarded_with_a_bye() {
+    let mut ctx = started("INVITE", None);
+    let (first, _) = receive(&mut ctx, "INVITE", 200, "one", 1_000);
+    assert!(matches!(first, ClientTxResponseOutcome::Final { .. }));
+    assert_eq!(
+        receive(&mut ctx, "INVITE", 200, "two", 1_100),
+        (ClientTxResponseOutcome::Absorbed, Some(discard("200/two", true)))
+    );
+}
+
+#[test]
+fn a_repeated_200_resends_the_stored_ack() {
+    let mut ctx = started("INVITE", None);
+    receive(&mut ctx, "INVITE", 200, "t", 1_000);
+    // Not acknowledged by the application yet: nothing to resend.
+    assert_eq!(
+        receive(&mut ctx, "INVITE", 200, "t", 1_500),
+        (ClientTxResponseOutcome::Absorbed, None)
+    );
+    // An ACK for another call or another fork does not match.
+    ctx.on_app_ack("other", 1, "t", client_target(), b"no".to_vec());
+    ctx.on_app_ack("call", 2, "t", client_target(), b"no".to_vec());
+    ctx.on_app_ack("call", 1, "x", client_target(), b"no".to_vec());
+    ctx.on_app_ack("call", 1, "t", client_target(), b"ACK".to_vec());
+    assert_eq!(
+        receive(&mut ctx, "INVITE", 200, "t", 2_500),
+        (
+            ClientTxResponseOutcome::Absorbed,
+            Some(ClientTxEffect::SendRequest {
+                target: client_target(),
+                request: b"ACK".to_vec()
+            })
+        )
+    );
+    assert!(ctx.on_tick(32_999).is_empty());
+    assert_eq!(ctx.on_tick(33_000), [TERMINATED]);
+}
+
+#[test]
+fn an_answer_nobody_collected_is_discarded_on_cancel() {
+    // The 200 raced the caller going away.
+    let mut ctx = started("INVITE", None);
+    receive(&mut ctx, "INVITE", 200, "t", 1_000);
+    assert_eq!(ctx.cancel(7, 1_100), Some(discard("200/t", true)));
+    assert_eq!(ctx.cancel(7, 1_200), None);
+
+    // Once the application has sent its ACK, the call is its own to end.
+    let mut ctx = started("INVITE", None);
+    receive(&mut ctx, "INVITE", 200, "t", 1_000);
+    ctx.on_app_ack("call", 1, "t", client_target(), b"ACK".to_vec());
+    assert_eq!(ctx.cancel(7, 1_100), None);
+}
+
+#[test]
+fn a_late_provisional_does_not_reopen_an_answered_call() {
+    let mut ctx = started("INVITE", None);
+    receive(&mut ctx, "INVITE", 200, "t", 1_000);
+    assert_eq!(
+        receive(&mut ctx, "INVITE", 180, "t", 1_100),
+        (ClientTxResponseOutcome::Absorbed, None)
+    );
+    assert_eq!(ctx.on_tick(33_000), [TERMINATED]);
+}
+
+#[test]
+fn a_non_invite_cannot_be_cancelled_and_reports_its_timeout() {
+    let mut ctx = started("OPTIONS", None);
+    assert_eq!(ctx.cancel(7, 100), None);
+    assert_eq!(without_retransmits(ctx.on_tick(32_000)), [TIMEOUT, TERMINATED]);
+    assert!(ctx.is_empty());
+}
