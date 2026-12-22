@@ -207,6 +207,21 @@ Parses an SDP offer/answer string into `{ origin, sessionName, connection, audio
 - **Stateless Workers:** Sessions opened in a Worker `fetch` / `sip` handler are bound to the request `IoContext` and closed automatically when the request and its `waitUntil` work finish.
 - **Durable Objects:** Sessions opened inside a Durable Object persist across requests (`INVITE` → `ACK` → `BYE`), pin the cell from idle eviction while active, and are closed cleanly if the cell resets, drains, or is evicted. Like outbound WebSockets, active RTP sessions do not migrate across nodes mid-call.
 
+## Metrics
+
+`GET /metrics` on the internal listener has these numbers for Prometheus, next to those of [SIP](./sip.md#metrics):
+
+| Metric | Meaning |
+| --- | --- |
+| `celld_media_sessions`, `celld_media_sessions_limit` | Open sessions, and `CELLD_MAX_MEDIA_SESSIONS_PER_NODE` |
+| `celld_media_ports_in_use`, `celld_media_ports` | How much of `CELLD_MEDIA_PORT_RANGE` is taken. Missing without a range |
+| `celld_media_packets_sent_total`, `celld_media_packets_received_total` | RTP packets |
+| `celld_media_sessions_closed_total{reason}` | `local` means that the application closed it |
+| `celld_media_session_loss_ratio` | Histogram of the part of the inbound packets that was lost, `0` to `1`, one value for each closed session that heard something |
+| `celld_media_session_jitter_seconds` | Histogram of the inbound jitter at the end of those sessions |
+
+celld also logs one `media_session_closed` line for each session, with its cell, duration, codec, packets, loss and jitter.
+
 ## Configuration
 
 | CLI Flag | Environment Variable | Purpose |

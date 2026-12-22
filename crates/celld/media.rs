@@ -6,6 +6,7 @@
 //! threads or C dependencies). Exposes per-session `ArrayBuffer`-friendly PCM/encoded
 //! streams and a Rust-level B2BUA `MediaBridge` fast path.
 
+use crate::metrics::{Histogram, Text};
 use base64::Engine as _;
 use celld_logic::media::{
     Answering, MediaCodec, MediaDirection, OfferError, PortPoolState, ReplayWindow, RtcpArrival,
@@ -17,11 +18,11 @@ use rtp_engine::codec::{AudioDecoder, AudioEncoder, CodecType, create_decoder, c
 use rtp_engine::jitter::{JitterBuffer, JitterConfig, JitterMode};
 use rtp_engine::resample::{f32_to_i16, i16_to_f32, resample_linear_i16};
 use rtp_engine::rtp::{
-    RtpCounters, RtpHeader, RtpPacket, build_rtcp_bye, build_rtcp_rr, build_rtcp_sr,
+    RtpCounters, RtpHeader, RtpPacket, RtpStats, build_rtcp_bye, build_rtcp_rr, build_rtcp_sr,
     parse_rtp,
 };
 use rtp_engine::srtp::{KEYING_MATERIAL_LEN, SrtpContext};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -68,6 +69,91 @@ struct MediaRuntimeState {
     sessions: HashMap<u64, Arc<MediaSessionHandle>>,
     bridges: HashMap<u64, Arc<MediaBridgeHandle>>,
     scope_sessions: HashMap<String, Vec<u64>>,
+    totals: ClosedSessions,
+}
+
+/// What the sessions that are over add to the metrics.
+struct ClosedSessions {
+    by_reason: BTreeMap<&'static str, u64>,
+    packets_sent: u64,
+    packets_received: u64,
+    /// Of those that heard anything: the part of the packets that was lost.
+    loss: Histogram,
+    jitter_s: Histogram,
+}
+
+impl Default for ClosedSessions {
+    fn default() -> Self {
+        Self {
+            by_reason: BTreeMap::new(),
+            packets_sent: 0,
+            packets_received: 0,
+            // Speech suffers from about 1% on, and is hard to follow beyond 5%.
+            loss: Histogram::new(&[0.0, 0.001, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25]),
+            jitter_s: Histogram::new(&[0.001, 0.005, 0.01, 0.02, 0.03, 0.05, 0.1]),
+        }
+    }
+}
+
+impl ClosedSessions {
+    fn add(&mut self, reason: &'static str, stats: &RtpStats) {
+        *self.by_reason.entry(reason).or_default() += 1;
+        self.packets_sent += stats.packets_sent;
+        self.packets_received += stats.packets_received;
+        if stats.packets_received > 0 {
+            self.loss.observe(loss_ratio(stats));
+            self.jitter_s.observe(stats.jitter_ms / 1000.0);
+        }
+    }
+}
+
+fn loss_ratio(stats: &RtpStats) -> f64 {
+    let expected = stats.packets_received + stats.packets_lost;
+    stats.packets_lost as f64 / expected.max(1) as f64
+}
+
+pub(crate) fn write_metrics(text: &mut Text) {
+    // Under one lock, or a session that closes meanwhile would be missing from a
+    // counter, which must never go down.
+    let state = registry().read().unwrap();
+    let totals = &state.totals;
+    text.gauge("celld_media_sessions", "Open media sessions.", state.sessions.len());
+    text.gauge(
+        "celld_media_sessions_limit",
+        "How many media sessions may be open at once.",
+        state.config.max_sessions_per_node,
+    );
+    if let (Some(pool), Some((start, end))) = (&state.port_pool, state.config.port_range) {
+        text.gauge("celld_media_ports_in_use", "Ports of the range in use.", pool.in_use_count());
+        let size = u32::from(end - start) + 1;
+        text.gauge("celld_media_ports", "Size of CELLD_MEDIA_PORT_RANGE.", size);
+    }
+    let (mut sent, mut received) = (totals.packets_sent, totals.packets_received);
+    for session in state.sessions.values() {
+        let stats = session.counters.snapshot();
+        sent += stats.packets_sent;
+        received += stats.packets_received;
+    }
+    let one = |value: u64| [(&[][..], value)];
+    text.counter("celld_media_packets_sent_total", "RTP packets sent.", one(sent));
+    text.counter("celld_media_packets_received_total", "RTP packets received.", one(received));
+    let closed: Vec<_> =
+        totals.by_reason.iter().map(|(reason, count)| ([("reason", *reason)], *count)).collect();
+    text.counter(
+        "celld_media_sessions_closed_total",
+        "Media sessions by why they closed.",
+        closed.iter().map(|(labels, count)| (&labels[..], count)),
+    );
+    text.histogram(
+        "celld_media_session_loss_ratio",
+        "Part of the inbound packets that was lost, for each session that closed.",
+        [(&[][..], &totals.loss)],
+    );
+    text.histogram(
+        "celld_media_session_jitter_seconds",
+        "Inbound jitter at the end of each session.",
+        [(&[][..], &totals.jitter_s)],
+    );
 }
 
 fn registry() -> &'static RwLock<MediaRuntimeState> {
@@ -505,6 +591,7 @@ enum OutboundQueue {
 pub struct MediaSessionHandle {
     pub id: u64,
     pub scope: Option<String>,
+    opened_mono_ms: u64,
     listen_addr: IpAddr,
     explicit_advertise_addr: Option<IpAddr>,
     local_port: u16,
@@ -917,6 +1004,30 @@ impl MediaSessionHandle {
             rtcp_mux: state.rtcp_mux,
             dtmf_payload_type: state.dtmf_pt,
         }
+    }
+
+    /// One line for each call leg, to look into complaints about its audio.
+    fn log_summary(&self, reason: &str, rtp: &RtpStats) {
+        let (codec, srtp) = {
+            let state = self.state.lock().unwrap();
+            (state.codec.as_str(), state.srtp_active())
+        };
+        tracing::info!(
+            event = "media_session_closed",
+            session = self.id,
+            cell = self.scope.as_deref().unwrap_or_default(),
+            reason,
+            duration_ms = crate::asyncrt::mono_ms().saturating_sub(self.opened_mono_ms),
+            codec,
+            srtp,
+            packets_sent = rtp.packets_sent,
+            packets_received = rtp.packets_received,
+            packets_lost = rtp.packets_lost,
+            loss_percent = (loss_ratio(rtp) * 1000.0).round() / 10.0,
+            jitter_ms = rtp.jitter_ms,
+            frames_dropped = self.inbound.lock().unwrap().dropped,
+            "media session closed"
+        );
     }
 
     pub fn stats(&self) -> MediaStats {
@@ -2516,6 +2627,7 @@ pub async fn create_session_with_id(
     let handle = Arc::new(MediaSessionHandle {
         id,
         scope: scope.clone(),
+        opened_mono_ms: crate::asyncrt::mono_ms(),
         listen_addr,
         explicit_advertise_addr,
         local_port,
@@ -2635,12 +2747,14 @@ pub fn announce_draining() {
     }
 }
 
-pub fn close_session(id: u64, reason: &str) -> bool {
-    let (handle, attached_bridges) = {
+pub fn close_session(id: u64, reason: &'static str) -> bool {
+    let (handle, rtp, attached_bridges) = {
         let mut guard = registry().write().unwrap();
         let Some(handle) = guard.sessions.remove(&id) else {
             return false;
         };
+        let rtp = handle.counters.snapshot();
+        guard.totals.add(reason, &rtp);
         if let Some(ref cell) = handle.scope {
             if let Some(list) = guard.scope_sessions.get_mut(cell) {
                 list.retain(|sid| *sid != id);
@@ -2659,8 +2773,9 @@ pub fn close_session(id: u64, reason: &str) -> bool {
             .iter()
             .filter_map(|(bid, b)| (b.leg_a.id == id || b.leg_b.id == id).then_some(*bid))
             .collect();
-        (handle, bridge_ids)
+        (handle, rtp, bridge_ids)
     };
+    handle.log_summary(reason, &rtp);
 
     for bid in attached_bridges {
         close_bridge(bid);
@@ -2696,7 +2811,7 @@ pub fn close_session(id: u64, reason: &str) -> bool {
 
 /// Close all media sessions owned by `cell` (on eviction, reset, fence, or drain) and
 /// return the closed session IDs.
-pub fn close_scope(cell: &str, reason: &str) -> Vec<u64> {
+pub fn close_scope(cell: &str, reason: &'static str) -> Vec<u64> {
     let ids = {
         let guard = registry().read().unwrap();
         guard
@@ -2978,6 +3093,28 @@ mod tests {
                 assert_eq!(frame.unwrap(), None);
             }
         });
+    }
+
+    #[test]
+    fn closed_sessions_stay_in_the_metrics() {
+        crate::asyncrt::test_runtime().block_on(async {
+            let session = plain_session().await;
+            for sequence in [1, 2, 5] {
+                session.counters.record_received(160, sequence);
+            }
+            close_session(session.id, "metrics_test");
+        });
+        let mut totals = ClosedSessions::default();
+        totals.add("local", &RtpStats { packets_sent: 7, ..RtpStats::default() });
+        totals.add("local", &RtpStats { packets_received: 95, packets_lost: 5, ..RtpStats::default() });
+        assert_eq!((totals.packets_sent, totals.packets_received), (7, 95));
+        let mut text = Text::default();
+        text.histogram("loss", "", [(&[][..], &totals.loss)]);
+        let text = format!("{text:?}{}", crate::metrics::render());
+        // Silence says nothing about loss.
+        for expected in ["loss_count 1", "loss_sum 0.05", "_closed_total{reason=\"metrics_test\"} 1"] {
+            assert!(text.contains(expected), "no {expected} in\n{text}");
+        }
     }
 
     const PEER_SSRC: u32 = 0x1111_1111;

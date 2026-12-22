@@ -458,6 +458,10 @@ a node. Scale down only when every remaining node reports
 fleet leaves the cells dormant on the survivors, and each later activation
 must shed a resident cell.
 
+`GET /metrics` on the internal listener reports the
+[SIP](services/sip.md#metrics) and
+[audio](services/media.md#metrics) numbers for Prometheus.
+
 `/.well-known/celld/health` on the public listener is a boolean. It
 reports 503 during a drain and before a joining node settles.
 

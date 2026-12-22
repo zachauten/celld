@@ -57,6 +57,8 @@ The operator API is an alpha interface. A release can change its paths or
 response formats. These routes do not authenticate the caller:
 
 - `/state` reports node state.
+- `/metrics` reports the SIP and audio numbers in the text format of
+  Prometheus. It names no caller and no call.
 - `/cell/<SCOPE>` resolves or activates a cell.
 - `/evict/<SCOPE>` tries to evict a resident cell and reports the result.
 - `/do/<ID>` sends a direct request to an ordinary Durable Object.

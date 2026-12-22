@@ -77,6 +77,7 @@ pub mod ltx_replication;
 pub mod machine;
 pub mod media;
 pub mod memory;
+pub mod metrics;
 pub mod node_log;
 pub(crate) mod operator_cell;
 #[doc(hidden)]
