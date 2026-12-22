@@ -1,0 +1,19 @@
+{
+  "name": "sip-pbx",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "vars": {
+    "SIP_DOMAIN": "pbx.test",
+    "SIP_CONTACT_HOST": "127.0.0.1"
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "CALLS", "class_name": "Call" },
+      { "name": "REGISTRAR", "class_name": "Registrar" },
+      { "name": "TRUNKS", "class_name": "Trunk" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Call", "Registrar", "Trunk"] }
+  ]
+}
