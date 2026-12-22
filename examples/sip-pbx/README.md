@@ -4,6 +4,10 @@ An example of the SIP Durable Object library in `packages/sip`. Phones can
 register as `alice` or `bob`. Calls are not done yet: the Call object gives a
 stub 200 response.
 
+A Cron Trigger starts each trunk in `config.js` once a minute. The trunk then
+sends OPTIONS to its gateways every 30 seconds, and registers if it has a
+`register` setting.
+
 ```sh
 celld dev --logs examples/sip-pbx
 ```

@@ -1,6 +1,7 @@
-// The Worker's sip() handler. Only the Worker answers: transaction ids are local
-// to the node that received the request, so a Durable Object never calls
-// respond(). This module imports only core/, so that plain Node can test it.
+// The Worker's sip() and scheduled() handlers. Only the Worker answers:
+// transaction ids are local to the node that received the request, so a Durable
+// Object never calls respond(). This module imports only core/, so that plain
+// Node can test it.
 import { callKey, MAX_KEY_BYTES, utf8Length } from "./core/callid.js";
 import { aorOf, tagOf } from "./core/headers.js";
 
@@ -39,5 +40,24 @@ export function createRouter(configFn) {
       // The caller never got our 2xx to a new call, so take the call down.
       if (method === "INVITE" && !toTag && response.ok) await call.abandon();
     }
+  };
+}
+
+/**
+ * For a Cron Trigger: keeps each trunk's probes and registration running, so
+ * that they start before the first call.
+ */
+export function createScheduled(configFn) {
+  return async function scheduled(controller, env) {
+    const names = (configFn(env).trunks ?? []).map((trunk) => trunk.name);
+    const results = await Promise.allSettled(
+      names.map(async (name) => env.TRUNKS.getByName(name).ensureStarted()),
+    );
+    const failed = names.filter((name, i) => results[i].status === "rejected");
+    for (const { status, reason } of results) {
+      if (status === "rejected") console.error(`sip: trunk start failed: ${reason?.message}`);
+    }
+    // A failed handler is run again.
+    if (failed.length) throw new Error(`sip: could not start trunk ${failed.join(", ")}`);
   };
 }

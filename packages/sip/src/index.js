@@ -1,10 +1,10 @@
-// The SIP Durable Object library. Call and Trunk are still stubs: Call answers
-// 200 and names the object, so that the end-to-end tests can see which path a
-// request took.
+// The SIP Durable Object library. Call is still a stub: it answers 200 and names
+// the object, so that the end-to-end tests can see which path a request took.
 import { DurableObject } from "cloudflare:workers";
 import { SipUri } from "celld:sip";
 import { createRegistrar } from "./registrar.js";
-import { createRouter } from "./router.js";
+import { createRouter, createScheduled } from "./router.js";
+import { createTrunk } from "./trunk.js";
 
 export function defineSip(configFn) {
   // The exported name, not the class name, registers a Durable Object class,
@@ -23,16 +23,12 @@ export function defineSip(configFn) {
     }
   }
 
-  class SipTrunk extends DurableObject {}
-
-  async function scheduled() {}
-
   return {
     Call: SipCall,
     Registrar: createRegistrar(configFn),
-    Trunk: SipTrunk,
+    Trunk: createTrunk(configFn),
     router: createRouter(configFn),
-    scheduled,
+    scheduled: createScheduled(configFn),
   };
 }
 

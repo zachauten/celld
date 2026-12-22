@@ -6,6 +6,8 @@
     "SIP_DOMAIN": "pbx.test",
     "SIP_CONTACT_HOST": "127.0.0.1"
   },
+  // Keeps each trunk's probes and registration running before any call.
+  "triggers": { "crons": ["* * * * *"] },
   "durable_objects": {
     "bindings": [
       { "name": "CALLS", "class_name": "Call" },

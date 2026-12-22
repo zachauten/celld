@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { beforeEach, describe, mock, test } from "node:test";
-import { createRouter } from "../src/router.js";
+import { createRouter, createScheduled } from "../src/router.js";
 
 const route = createRouter((env) => env.config);
 
@@ -188,5 +188,43 @@ describe("abandon", () => {
     assert.deepEqual(await methods("INVITE", { ...rejected, to: inDialog }), ["sip"]);
     assert.deepEqual(await methods("INVITE", rejected, 486), ["sip"]);
     assert.deepEqual(await methods("BYE", { ...rejected, to: inDialog }), ["sip"]);
+  });
+});
+
+describe("scheduled", () => {
+  const scheduled = createScheduled((env) => env.config);
+
+  function trunkEnv(trunks, failing) {
+    const started = [];
+    return {
+      started,
+      config: { trunks },
+      TRUNKS: {
+        getByName: (name) => ({
+          async ensureStarted() {
+            if (name === failing) throw new Error("unreachable");
+            started.push(name);
+          },
+        }),
+      },
+    };
+  }
+
+  test("starts every configured trunk", async () => {
+    const env = trunkEnv([{ name: "a" }, { name: "b" }]);
+    await scheduled({}, env);
+    assert.deepEqual(env.started, ["a", "b"]);
+  });
+
+  test("does nothing without trunks", async () => {
+    await scheduled({}, { config: {} });
+  });
+
+  test("starts the others when one fails, then fails for a retry", async () => {
+    const env = trunkEnv([{ name: "a" }, { name: "b" }, { name: "c" }], "b");
+    mock.method(console, "error", () => {});
+    await assert.rejects(scheduled({}, env), /trunk/);
+    assert.deepEqual(env.started, ["a", "c"]);
+    assert.equal(console.error.mock.callCount(), 1);
   });
 });

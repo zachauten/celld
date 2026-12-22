@@ -1,9 +1,12 @@
-// examples/sip-pbx, plus a user from outside the config and an HTTP handler
-// that lets a test call the Registrar as the Call object will.
+// examples/sip-pbx, plus a user from outside the config, trunks that a test can
+// supply, and an HTTP handler that lets a test call the Registrar and a Trunk
+// as the Call object will.
 import { buildDigestAuthHeader } from "celld:sip";
-import example, { Call, Registrar as Base, Trunk } from "../../../../examples/sip-pbx/index.js";
+import { config } from "../../../../examples/sip-pbx/config.js";
+import example, { Call, Registrar as Base } from "../../../../examples/sip-pbx/index.js";
+import { defineSip } from "../../src/index.js";
 
-export { Call, Trunk };
+export { Call };
 
 export class Registrar extends Base {
   async getPassword(aor) {
@@ -11,10 +14,23 @@ export class Registrar extends Base {
   }
 }
 
+// A test knows the ports of its fake gateways only when it runs, so it puts its
+// trunks in .dev.vars.
+const trunkSip = defineSip((env) => ({
+  ...config(env),
+  ...(env.E2E_TRUNKS && { trunks: JSON.parse(env.E2E_TRUNKS) }),
+}));
+
+export class Trunk extends trunkSip.Trunk {}
+
 export default {
   ...example,
+  scheduled: trunkSip.scheduled,
   async fetch(request, env) {
-    const { aor, method, ...rest } = await request.json();
+    const { aor, trunk, method, args = [], ...rest } = await request.json();
+    if (trunk) {
+      return Response.json(await env.TRUNKS.getByName(trunk)[method](...args) ?? null);
+    }
     const registrar = env.REGISTRAR.getByName(aor);
     if (method === "lookup") return Response.json(await registrar.lookup());
     // Answer a challenge with celld's own client, then check it.
