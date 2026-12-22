@@ -19,7 +19,7 @@ Variables can be set in `wrangler.jsonc` or in a local `.dev.vars` file for `cel
 - `FORWARD_TARGET` (default: `127.0.0.1:5060`): Host/port (preserves the dialed user, e.g. `sip:601@127.0.0.1:5062` forwards to `sip:601@127.0.0.1:5060`) or full SIP URI (`sip:echo@127.0.0.1:5060`) to rewrite the target user. With `SIP_OPEN_FOR_TESTING=true`, a caller can choose another one in the `X-Forward-Target` SIP header.
 - `FORWARD_TRANSPORT` (optional): Force `"udp"` or `"tcp"` for the outbound B-leg. When empty, `celld:sip` follows RFC 3261 §18.1.1 (UDP up to 1300 bytes, TCP above).
 - `FORWARD_USER` / `FORWARD_PASSWORD` (optional): Credentials used for outbound B-leg `From` identity and automatic SIP Digest (`MD5` / `SHA-256`) authentication if the downstream server replies with `401` or `407`.
-- `SIP_CONTACT_HOST` (optional): Overrides the host/port advertised in `Contact` headers (defaults to the local SIP listener address).
+- `SIP_CONTACT_HOST` (optional): Overrides the host/port advertised in `Contact` headers (defaults to the listener that the caller used). Set it when the caller and the target use different transports, because their ports differ.
 
 ## Running Locally Alongside a Port-5060 Echo Server
 

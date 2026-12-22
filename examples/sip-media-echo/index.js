@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { createMediaSession } from "celld:media";
 import { SipUri } from "celld:sip";
 import { admitCall } from "../sip-common/auth.js";
+import { contactFor } from "../sip-common/contact.js";
 
 const ALLOW = "INVITE, ACK, CANCEL, BYE, OPTIONS, REGISTER";
 
@@ -71,10 +72,9 @@ export class MediaCall extends DurableObject {
           srtpActive: this.media.srtpActive,
         });
 
-        const contactHost = request.peer?.localAddress || "127.0.0.1:5060";
         return request.createResponse(200, "OK", {
           "Content-Type": "application/sdp",
-          "Contact": `<sip:echo@${contactHost}>`,
+          "Contact": contactFor(request, "echo"),
           "Allow": ALLOW,
         }, answerSdp);
       }

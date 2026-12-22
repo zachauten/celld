@@ -7,6 +7,7 @@ import {
   isOwnAddress,
   mayDial,
 } from "../sip-common/auth.js";
+import { contactFor } from "../sip-common/contact.js";
 
 const ALLOW = "INVITE, ACK, CANCEL, OPTIONS, BYE, REGISTER";
 const MAX_EXPIRES_S = 3600;
@@ -100,7 +101,7 @@ export default {
         // So that the BYE is known to belong to this call.
         if (!caller.inCall && !await claimCall(request, env)) return;
         return request.createResponse(200, "OK", {
-          Contact: `<sip:${callee}@${request.peer.localAddress}>`,
+          Contact: contactFor(request, callee),
           "Content-Type": "application/sdp",
         }, SDP);
       }

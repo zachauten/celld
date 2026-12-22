@@ -4,6 +4,7 @@ import { createMediaSession, bridge } from "celld:media";
 import { SpritesClient } from "./sprites.js";
 import { normalizeDid } from "./tenant_registry.js";
 import { callTag, dialled } from "../../sip-common/auth.js";
+import { contactFor } from "../../sip-common/contact.js";
 
 const ALLOW = "INVITE, ACK, CANCEL, BYE, OPTIONS, REGISTER";
 const DEFAULT_GEMINI_WS_ENDPOINT =
@@ -234,10 +235,9 @@ export class FrontDeskCall extends DurableObject {
             : request.createResponse(500, "Server Internal Error");
         }
 
-        const contactHost = request.peer?.localAddress || "127.0.0.1:5060";
         const okHeaders = {
           "Content-Type": "application/sdp",
-          Contact: `<sip:${tenant.did}@${contactHost}>`,
+          Contact: contactFor(request, tenant.did),
           Allow: ALLOW,
         };
         const okRes = request.createResponse(200, "OK", okHeaders, answerSdp);

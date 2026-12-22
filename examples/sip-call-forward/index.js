@@ -6,6 +6,7 @@ import {
   dialled,
   isOpenForTesting,
 } from "../sip-common/auth.js";
+import { contact, contactFor } from "../sip-common/contact.js";
 
 const MAX_CALL_DURATION_MS = 3600 * 1000; // 1 hour watchdog
 const MAX_CALL_LOG_ENTRIES = 50;
@@ -163,10 +164,13 @@ export class CallForwarder extends DurableObject {
   async forward(request, signal) {
     const target = resolveForwardTarget(request, this.env);
     if (!target) return request.createResponse(500, "Bad Forward Target");
-    const contact = `<sip:b2bua@${contactHost(request, this.env)}>`;
+    const host = contactHost(request, this.env);
+    const contacts = {
+      a: contactFor(request, "b2bua", host),
+      b: contact("b2bua", host, this.env.FORWARD_TRANSPORT || undefined),
+    };
     const from = SipUri.parse(request.headers.get("From"));
     const user = this.env.FORWARD_USER || from?.user || "caller";
-    const { host } = new SipUri(`sip:${contactHost(request, this.env)}`);
     const callId = `${B_PREFIX}${request.callId}`;
     // The front door knows the target's requests by this tag.
     const tag = await callTag(this.env, callId);
@@ -176,7 +180,7 @@ export class CallForwarder extends DurableObject {
       callId: request.callId,
       from: request.headers.get("From"),
       targetUri: target.uri,
-      contact,
+      contacts,
       status: "RINGING",
       createdAt: Date.now(),
       answeredAt: null,
@@ -188,12 +192,12 @@ export class CallForwarder extends DurableObject {
 
     const invite = new SipRequest("INVITE", target.uri, {
       headers: {
-        From: `<sip:${user}@${host}>;tag=${tag}`,
+        From: `<sip:${user}@${new SipUri(`sip:${host}`).host}>;tag=${tag}`,
         To: `<${target.uri}>`,
         "Call-ID": callId,
         CSeq: "1 INVITE",
         "Max-Forwards": "70",
-        Contact: contact,
+        Contact: contacts.b,
         "User-Agent": "celld-sip-call-forward/1.0",
         ...bodyHeaders(request),
       },
@@ -213,7 +217,7 @@ export class CallForwarder extends DurableObject {
         // 180 Ringing, or 183 with the SDP for the target's own ringback tone.
         onProvisional: (r) =>
           request.reply(r.status, r.reason, {
-            Contact: contact,
+            Contact: contacts.a,
             ...bodyHeaders(r),
           }, r.body),
       });
@@ -236,7 +240,7 @@ export class CallForwarder extends DurableObject {
     }
 
     const response = request.createResponse(answer.status, answer.reason, {
-      Contact: contact,
+      Contact: contacts.a,
       Allow: ALLOW,
       ...bodyHeaders(answer),
     }, answer.body);
@@ -262,12 +266,12 @@ export class CallForwarder extends DurableObject {
     if (request.method === "INVITE" && this.unconfirmed) {
       return request.createResponse(491, "Request Pending");
     }
-    const other = this.dialogs[from === "a" ? "b" : "a"];
-    const contact = { Contact: this.call.contact };
+    const to = from === "a" ? "b" : "a";
+    const { contacts } = this.call;
     let answer;
     try {
-      answer = await other.send(request.method, {
-        headers: { ...contact, ...bodyHeaders(request) },
+      answer = await this.dialogs[to].send(request.method, {
+        headers: { Contact: contacts[to], ...bodyHeaders(request) },
         body: request.body,
       }, { auth: from === "a" ? this.auth() : undefined, signal });
       if (request.method === "INVITE" && answer.ok) this.unconfirmed = from;
@@ -282,7 +286,7 @@ export class CallForwarder extends DurableObject {
       await this.save();
     }
     return request.createResponse(...relayed(answer), {
-      ...contact,
+      Contact: contacts[from],
       ...bodyHeaders(answer),
     }, answer.body);
   }
