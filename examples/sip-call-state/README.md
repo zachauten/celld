@@ -34,8 +34,8 @@ Aggregated metrics across all calls are tracked via a singleton `CallRegistry` D
 ### Call Lifecycle & State Machine
 
 1. **`INVITE`**:
-   - The Worker extracts `Call-ID` and routes to `env.CALL_SESSION.idFromName(callId)`.
-   - `CallSession` creates session state in SQLite: assigns local dialog tag, stores caller info, parses SDP offer, and prepares negotiated SDP answer (`PCMU/8000`).
+   - The Worker checks the login and what the caller may dial, gives the call a signed tag, and routes it to `env.CALL_SESSION.idFromName(callId)`. A refused call leaves nothing in the bucket.
+   - `CallSession` creates session state in SQLite: stores caller info, parses SDP offer, and prepares negotiated SDP answer (`PCMU/8000`).
    - Sets a watchdog alarm (`ctx.storage.setAlarm()`) for maximum call holding duration (e.g. 1 hour) to ensure abandoned calls don't leak state.
    - Responds `200 OK` with SDP answer and Contact URI.
 2. **`ACK`**:
@@ -43,6 +43,7 @@ Aggregated metrics across all calls are tracked via a singleton `CallRegistry` D
    - Transitions state to `ACTIVE` and records `connectedAt` timestamp.
    - RFC 3261 2xx ACKs require no response.
 3. **`BYE`**:
+   - The Worker passes on only a `BYE` with the tag of the call.
    - Verifies the dialog exists and is active (returns `481 Call/Transaction Does Not Exist` otherwise).
    - Computes exact call duration (`endedAt - connectedAt`).
    - Transitions state to `TERMINATED`, deletes the watchdog alarm, and persists the permanent Call Detail Record (CDR).
@@ -56,7 +57,13 @@ Aggregated metrics across all calls are tracked via a singleton `CallRegistry` D
 
 ## 1. Start the Server
 
-Run `celld dev` from this directory:
+Callers have to log in. For local use, copy the public development accounts (see [Logins](../sip-common/README.md)):
+
+```sh
+cp ../sip-common/.dev.vars.example .dev.vars
+```
+
+Set `SIP_OPEN_FOR_TESTING=true` in `.dev.vars` for the SIPp tests below, because SIPp's built-in scenario cannot log in. Then run `celld dev` from this directory:
 
 ```sh
 celld dev .
@@ -178,8 +185,8 @@ Output:
   "session": {
     "callId": "200-1467362@127.0.0.1",
     "from": "sipp <sip:sipp@127.0.0.1:5061>;tag=1467362SIPpTag0200",
-    "to": "service <sip:service@127.0.0.1:5060>;tag=celld-a81e3d74",
-    "localTag": "celld-a81e3d74",
+    "to": "service <sip:service@127.0.0.1:5060>;tag=f81de6c6d08af55fbecb203becd3797ba88dd238d61fd866",
+    "localTag": "f81de6c6d08af55fbecb203becd3797ba88dd238d61fd866",
     "contact": "sip:sipp@127.0.0.1:5061",
     "cseq": "1 INVITE",
     "status": "TERMINATED",

@@ -10,15 +10,20 @@ A carrier-sellable, multi-tenant VoIP product running on `celld` that attaches a
 
 ## Configuration
 
+Callers have to log in. The first command copies public development accounts, such as `alice` with the password `alice-dev-only` (see [Logins](../sip-common/README.md)).
+
 Create `.dev.vars` inside `examples/sip-front-desk/`:
 
 ```sh
-cat <<'EOF' > examples/sip-front-desk/.dev.vars
+cp examples/sip-common/.dev.vars.example examples/sip-front-desk/.dev.vars
+cat <<'EOF' >> examples/sip-front-desk/.dev.vars
 GEMINI_API_KEY=AIza...
 # Optional: omit to use the built-in local SQLite Sprite simulator
 SPRITES_TOKEN=your-fly-sprites-token
 EOF
 ```
+
+For calls from a carrier trunk, list its addresses as trusted sources of the node and its DIDs in `SIP_TRUNK_DIAL`. The dashboard and its API have no login, and can change where calls are transferred, so keep the HTTP port private.
 
 ## Running Locally
 
@@ -41,7 +46,7 @@ CELLD_MEDIA_PORT_RANGE=20000-20100 \
 
 ### Testing Warm SIP Transfer Locally
 
-To test the human handoff leg locally, start `examples/sip-media-echo` on port `5070` in a second terminal:
+To test the human handoff leg locally, start `examples/sip-media-echo` on port `5070` in a second terminal, with `SIP_OPEN_FOR_TESTING=true` in its `.dev.vars` or with `transferUser` and `transferPassword` set for the tenant:
 
 ```sh
 CELLD_SIP_ADDR=127.0.0.1:5070 \

@@ -221,10 +221,11 @@ Parses an SDP offer/answer string into `{ origin, sessionName, connection, audio
 Start the SIP + media echo example with `celld dev`:
 
 ```sh
+cp examples/sip-common/.dev.vars.example examples/sip-media-echo/.dev.vars
 CELLD_SIP_ADDR=127.0.0.1:5060 \
 CELLD_MEDIA_LISTEN_ADDR=0.0.0.0 \
 CELLD_MEDIA_PORT_RANGE=20000-20100 \
 celld dev --logs examples/sip-media-echo
 ```
 
-Then dial `sip:echo@127.0.0.1:5060` from a SIP client and inspect live session stats at `http://127.0.0.1:9876/?callId=<Call-ID>`.
+Then dial `sip:echo@127.0.0.1:5060` from a SIP client with the user `alice` and the password `alice-dev-only` and inspect live session stats at `http://127.0.0.1:9876/?callId=<Call-ID>`.

@@ -6,3 +6,4 @@ node_modules/
 package-lock.json
 deploy/fly/.env.fly
 deploy/fly/results/
+wrangler.production.jsonc

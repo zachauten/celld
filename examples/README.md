@@ -40,7 +40,9 @@ supports, one service or API at a time:
   `connect(socket, env, ctx)` handler
 - `udp-dgram/` — a UDP server virtualized over inbound listeners with
   `node:dgram` and `cloudflare:node`'s `connectHandler`
-- `sip-registrar/` — an inbound and outbound SIP registrar/proxy using `celld:sip`,
+- `sip-common/` — not an example, but the login that the SIP examples share; see its
+  [README](sip-common/README.md) for the accounts they need
+- `sip-registrar/` — a SIP registrar using `celld:sip`, digest logins,
   `sip(request, env, ctx)` handler, and Durable Object `stub.sip(request)`
 - `sip-server/` — a simple SIP UAS server that handles calls (`INVITE` -> `200 OK` -> `ACK` -> `BYE`), tested with SIPp
 - `sip-call-forward/` — a stateful SIP B2BUA call forwarder that relays calls, SDP media descriptions, and Digest auth to a downstream SIP server

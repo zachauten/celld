@@ -43,9 +43,10 @@ deno run -A benchmark.ts --flow b2bua --rate 50 --calls 200
 
 ## 2. Running Individual SIPp Scenarios Manually
 
-Start `celld dev` in this directory:
+This Worker takes calls from anyone and sends them where the caller says, so it refuses every call until `SIP_OPEN_FOR_TESTING` is `true`. `benchmark.ts` sets it. By hand, do it on a private address only:
 
 ```sh
+echo 'SIP_OPEN_FOR_TESTING=true' > .dev.vars
 celld dev .
 ```
 
@@ -91,7 +92,7 @@ sipp 127.0.0.1:5060 -sf scenarios/uac_b2bua.xml -s stateful-b2bua -r 50 -m 200 -
 
 ## 3. Conformance Suite
 
-[`conformance.ts`](conformance.ts) starts `celld dev` on the Worker in [`conformance/`](conformance) and runs every case at the same time: long ringing, CANCEL, ringback relay, lost ACK, `Record-Route`, and hostile RTP. It takes about a minute, because several cases wait on real SIP timers. It needs `sipp` and `esbuild` on `PATH`, and uses the newest `celld` under `target/`.
+[`conformance.ts`](conformance.ts) starts `celld dev` on the Worker in [`conformance/`](conformance) and runs every case at the same time: long ringing, CANCEL, ringback relay, lost ACK, `Record-Route`, hostile RTP, and logins to the examples. Each example runs from a temporary copy with its own variables. It takes about a minute, because several cases wait on real SIP timers. It needs `sipp` and `esbuild` on `PATH`, and uses the newest `celld` under `target/`.
 
 ```sh
 cargo build -p celld
