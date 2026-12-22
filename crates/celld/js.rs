@@ -5148,6 +5148,8 @@ fn begin_sip(
             version: &'a str,
             headers: &'a [(String, String)],
             tx_id: u64,
+            to_tag: Option<&'a str>,
+            synthetic: bool,
         }
         let dispatch = internal_function(tc, "__dispatchEntrypointSip")?;
         let entrypoint = v8::String::new(tc, entrypoint.unwrap_or("default")).unwrap();
@@ -5157,6 +5159,8 @@ fn begin_sip(
             version: &request.version,
             headers: &request.headers,
             tx_id: request.tx_id,
+            to_tag: request.to_tag.as_deref(),
+            synthetic: request.synthetic,
         };
         let req_json = serde_json::to_string(&req_meta)?;
         let req_str = v8::String::new(tc, &req_json).unwrap();
@@ -7162,7 +7166,11 @@ ops! { OP_NAMES, install_op_functions,
         "__zlib_stream_push" => zlib::op_zlib_stream_push,
         "__zlib_stream_end" => zlib::op_zlib_stream_end,
         "__zlib_stream_drop" => zlib::op_zlib_stream_drop,
-        "__sip_send" => op_sip_send,
+        "__sip_send_open" => op_sip_send_open,
+        "__sip_send_start" => op_sip_send_start,
+        "__sip_send_next" => op_sip_send_next,
+        "__sip_send_finish" => op_sip_send_finish,
+        "__sip_send_cancel" => op_sip_send_cancel,
         "__sip_respond" => op_sip_respond,
         "__media_create" => media::op_media_create,
         "__media_create_offer" => media::op_media_create_offer,
@@ -7315,9 +7323,11 @@ fn op_sip_respond(
     rv.set(promise_for(scope, async_id));
 }
 
-fn op_sip_send(
+/// Reserve an outbound SIP request and tie it to the current event. The id is
+/// returned at once, so that an abort can cancel the request before it is sent.
+fn op_sip_send_open(
     scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
+    _args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     match &actor_runtime_state(scope).egress {
@@ -7335,23 +7345,31 @@ fn op_sip_send(
             );
         }
     }
-    let raw = args.get(0).to_rust_string_lossy(scope);
+    let guard = crate::sip::OutboundGuard::new();
+    rv.set(v8::Number::new(scope, guard.id() as f64).into());
+    event_context(scope).sip_requests.lock().unwrap().push(guard);
+}
+
+fn op_sip_send_start(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    let raw = args.get(1).to_rust_string_lossy(scope);
     let mut request: crate::sip::SipRequestWire = match serde_json::from_str(&raw) {
         Ok(r) => r,
-        Err(err) => return loader_throw(scope, &format!("op_sip_send invalid json: {err}")),
+        Err(err) => return loader_throw(scope, &format!("invalid SIP request: {err}")),
     };
-    if args.length() > 3 {
-        if let Some(body) = view_bytes(args.get(3)) {
-            request.body = body;
-        }
+    if let Some(body) = view_bytes(args.get(2)) {
+        request.body = body;
     }
-    let destination = if args.get(1).is_string() {
-        Some(args.get(1).to_rust_string_lossy(scope))
-    } else {
-        None
-    };
-    let forced_transport = if args.get(2).is_string() {
-        match args.get(2).to_rust_string_lossy(scope).to_lowercase().as_str() {
+    let destination = args
+        .get(3)
+        .is_string()
+        .then(|| args.get(3).to_rust_string_lossy(scope));
+    let forced_transport = if args.get(4).is_string() {
+        match args.get(4).to_rust_string_lossy(scope).to_lowercase().as_str() {
             "tcp" => Some(celld_logic::sip::SipTransport::Tcp),
             "udp" => Some(celld_logic::sip::SipTransport::Udp),
             _ => None,
@@ -7359,7 +7377,34 @@ fn op_sip_send(
     } else {
         None
     };
+    let ring_timeout_ms = args
+        .get(5)
+        .is_number()
+        .then(|| args.get(5).integer_value(scope).unwrap_or(0).max(0) as u64);
+    let start = crate::sip::OutboundStart {
+        id,
+        request,
+        destination,
+        forced_transport,
+        ring_timeout_ms,
+    };
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Sip);
+    let async_id = asyncrt::enqueue(async move {
+        await_egress_gate(gate).await?;
+        crate::sip::start_outbound(start).map_err(|e| e.to_string())?;
+        Ok::<String, String>(String::new())
+    });
+    rv.set(promise_for(scope, async_id));
+}
+
+/// Wait for the next response. The bytes are a little-endian `u32` length, that
+/// many bytes of JSON status and headers, then the body.
+fn op_sip_send_next(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
     let async_id = asyncrt::enqueue(async move {
         #[derive(serde::Serialize)]
         struct SipResponseMeta<'a> {
@@ -7367,8 +7412,7 @@ fn op_sip_send(
             reason: &'a str,
             headers: &'a [(String, String)],
         }
-        await_egress_gate(gate).await?;
-        let resp = crate::sip::send_outbound_request(request, destination, forced_transport)
+        let resp = crate::sip::next_outbound_response(id)
             .await
             .map_err(|e| e.to_string())?;
         let meta_bytes = serde_json::to_vec(&SipResponseMeta {
@@ -7386,6 +7430,22 @@ fn op_sip_send(
         Ok::<asyncrt::OpOut, String>(asyncrt::OpOut::Bytes(framed))
     });
     rv.set(promise_for(scope, async_id));
+}
+
+fn op_sip_send_finish(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    crate::sip::finish_outbound(args.get(0).integer_value(scope).unwrap_or(0) as u64);
+}
+
+fn op_sip_send_cancel(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    crate::sip::cancel_outbound(args.get(0).integer_value(scope).unwrap_or(0) as u64);
 }
 
 fn op_queue_dispatch(
@@ -11400,6 +11460,9 @@ pub struct IoContext {
     udp_sockets: Mutex<Vec<u64>>,
     /// Worker-scoped RTP/SRTP media sessions this request owns.
     media_sessions: Mutex<Vec<u64>>,
+    /// SIP requests this event sent. Dropping a guard cancels an INVITE that is
+    /// still ringing, so a cell that is reset does not leave a phone ringing.
+    sip_requests: Mutex<Vec<crate::sip::OutboundGuard>>,
     /// Input-gate holds and pending acquisitions for this event.
     ///
     /// The event owns the cell and host id together, and retirement wakes a
@@ -11634,6 +11697,7 @@ impl IoContext {
             tcp_sockets: Mutex::new(Vec::new()),
             udp_sockets: Mutex::new(Vec::new()),
             media_sessions: Mutex::new(Vec::new()),
+            sip_requests: Mutex::new(Vec::new()),
             input_gates: Mutex::new(InputGateClaims::default()),
             cross_entry_gates: CrossEntryGateClaims::default(),
             body_streams: Mutex::new(HashMap::new()),
@@ -11668,6 +11732,7 @@ impl IoContext {
             tcp_sockets: Mutex::new(Vec::new()),
             udp_sockets: Mutex::new(Vec::new()),
             media_sessions: Mutex::new(Vec::new()),
+            sip_requests: Mutex::new(Vec::new()),
             input_gates: Mutex::new(InputGateClaims::default()),
             cross_entry_gates: CrossEntryGateClaims::default(),
             body_streams: Mutex::new(HashMap::new()),
@@ -11937,6 +12002,9 @@ impl IoContext {
         for id in media_ids {
             crate::media::close_session(id, "request_ended");
         }
+        let sip_requests = std::mem::take(&mut *self.sip_requests.lock().unwrap());
+        // Dropping a guard takes the SIP registry's lock, so do it outside ours.
+        drop(sip_requests);
     }
 
     #[doc(hidden)]

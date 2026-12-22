@@ -650,6 +650,8 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `AZURE_STORAGE_USE_EMULATOR` | Set to `true` to develop against Azurite |
 | `CELLD_ADDR` | The public Worker listener. The same as `--listen` |
 | `CELLD_SIP_ADDR` | The SIP listener address for TCP and UDP (default: `0.0.0.0:5060`). The same as `--sip-listen` |
+| `CELLD_SIP_ADVERTISE_ADDR` | The `HOST[:PORT]` given to SIP peers when it is not the bound address. The same as `--sip-advertise` |
+| `CELLD_SIP_MAX_RING_S` | The longest time an inbound SIP call may ring, in seconds (default: `600`) |
 | `CELLD_NO_SIP` | Set to `1` to disable the SIP listener entirely. The same as `--no-sip` |
 | `CELLD_INTERNAL_ADDR` | The peer and operator listener. The same as `--internal-listen` |
 | `CELLD_ADVERTISE` | The internal address that peers can reach. The same as `--advertise` |

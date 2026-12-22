@@ -133,7 +133,8 @@ pub fn frame(buf: &[u8], max_bytes: usize) -> FrameDecision {
         Err(err) => return FrameDecision::Reject(err),
     };
 
-    let total_len = header_end + 4 + content_length;
+    // A length near `usize::MAX` must not wrap around to a small one.
+    let total_len = (header_end + 4).saturating_add(content_length);
     if total_len > max_bytes {
         return FrameDecision::Reject(FrameError::Oversize {
             max: max_bytes,
@@ -237,7 +238,8 @@ pub fn via_fixup(
         .parse::<IpAddr>()
         .is_ok_and(|ip| ip == source.ip())
         || unbracketed.eq_ignore_ascii_case(&source.ip().to_string());
-    let received = if !matches_source {
+    // RFC 3581 §4: a client that asked for `rport` always gets `received` too.
+    let received = if !matches_source || has_rport_param {
         Some(source.ip())
     } else {
         None
@@ -395,12 +397,124 @@ fn parse_sip_uri_target(uri: &str) -> (String, Option<u16>, Option<String>) {
     (host, port, transport)
 }
 
+/// Split a comma-joined header value into its entries (RFC 3261 §7.3.1).
+///
+/// Commas inside a quoted string or `<...>` belong to the entry.
+pub fn split_header_list(value: &str) -> Vec<&str> {
+    let mut entries = Vec::new();
+    let (mut start, mut quoted, mut escaped, mut bracketed) = (0, false, false, false);
+    for (at, byte) in value.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+        } else if quoted {
+            match byte {
+                b'\\' => escaped = true,
+                b'"' => quoted = false,
+                _ => {}
+            }
+        } else {
+            match byte {
+                b'"' => quoted = true,
+                b'<' => bracketed = true,
+                b'>' => bracketed = false,
+                b',' if !bracketed => {
+                    entries.push(&value[start..at]);
+                    start = at + 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    entries.push(&value[start..]);
+    entries
+        .into_iter()
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .collect()
+}
+
+/// Extensions this stack implements. A request that requires any other is refused.
+const SUPPORTED_EXTENSIONS: &[&str] = &[];
+
+/// The option tags in `Require` values that this stack lacks (RFC 3261 §8.2.2.3).
+pub fn unsupported_extensions<'a>(require: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    require
+        .into_iter()
+        .flat_map(split_header_list)
+        .filter(|tag| !SUPPORTED_EXTENSIONS.iter().any(|s| s.eq_ignore_ascii_case(tag)))
+        .collect()
+}
+
+/// A request inside a dialog, routed through the dialog's route set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoutedRequest {
+    pub request_uri: String,
+    pub routes: Vec<String>,
+    /// Where to send it. `None` means the request URI.
+    pub next_hop: Option<String>,
+}
+
+/// Apply a route set to a request for `remote_target` (RFC 3261 §12.2.1.1).
+///
+/// The same rules are in `SipDialog.createRequest()` in `js/sip.js`.
+pub fn route_request(route_set: &[String], remote_target: &str) -> RoutedRequest {
+    let Some((first, rest)) = route_set.split_first() else {
+        return RoutedRequest {
+            request_uri: remote_target.to_string(),
+            routes: Vec::new(),
+            next_hop: None,
+        };
+    };
+    let first_uri = match first.split_once('<') {
+        Some((_, tail)) => tail.split('>').next().unwrap_or(tail),
+        None => first.as_str(),
+    };
+    let is_loose = first_uri.split(';').skip(1).any(|param| {
+        param
+            .split('=')
+            .next()
+            .is_some_and(|name| name.trim().eq_ignore_ascii_case("lr"))
+    });
+    let (request_uri, routes) = if is_loose {
+        (remote_target.to_string(), route_set.to_vec())
+    } else {
+        // A strict router expects itself in the request URI and the target last.
+        let mut routes = rest.to_vec();
+        routes.push(format!("<{remote_target}>"));
+        (first_uri.to_string(), routes)
+    };
+    RoutedRequest {
+        request_uri,
+        routes,
+        next_hop: Some(first.clone()),
+    }
+}
+
 /// The RFC 3261 branch identifier prefix (RFC 3261 §8.1.1.7).
 pub const RFC3261_BRANCH_PREFIX: &str = "z9hG4bK";
 
 #[inline]
 pub fn is_rfc3261_branch(branch: &str) -> bool {
     branch.starts_with(RFC3261_BRANCH_PREFIX)
+}
+
+/// The branch that identifies a request's server transaction.
+///
+/// RFC 2543 clients send no branch, or one that is not unique, so their requests
+/// are matched on other fields (RFC 3261 §17.2.3). The method and the To tag are
+/// left out, because an ACK or CANCEL differs from its INVITE in both.
+pub fn transaction_branch(
+    branch: &str,
+    request_uri: &str,
+    call_id: &str,
+    from_tag: &str,
+    cseq: u32,
+) -> String {
+    if is_rfc3261_branch(branch) {
+        return branch.to_string();
+    }
+    // A header value never contains a line break, so the parts cannot run together.
+    format!("{branch}\n{request_uri}\n{call_id}\n{from_tag}\n{cseq}")
 }
 
 /// Format an RFC 3261 branch parameter using 16 bytes of entropy.
@@ -436,6 +550,13 @@ pub const DEFAULT_TIMER_J_MS: u64 = 64 * DEFAULT_T1_MS; // 32s
 pub const DEFAULT_TIMER_L_MS: u64 = 64 * DEFAULT_T1_MS; // 32s (RFC 6026)
 pub const DEFAULT_AUTO_100_TRYING_MS: u64 = 200;
 pub const DEFAULT_MAX_SERVER_TRANSACTIONS: usize = 10_000;
+/// How long an INVITE may ring after its last 101-199 response (RFC 3261 Timer C).
+pub const RING_EXTENSION_MS: u64 = 180_000;
+/// How long an inbound INVITE may ring in total.
+pub const DEFAULT_MAX_RING_MS: u64 = 600_000;
+/// How often a ringing response is repeated, so that upstream proxies do not
+/// give up on the call (RFC 3261 §13.3.1.1).
+pub const RING_REFRESH_MS: u64 = 60_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServerTxKind {
@@ -486,7 +607,11 @@ pub enum ServerTxEffect {
         response: Vec<u8>,
     },
     SendAuto100Trying { tx_id: u64, target: ResponseTarget },
-    SendTimeoutResponse { tx_id: u64, target: ResponseTarget },
+    /// No final response in time. The executor submits a 408 through
+    /// `on_response`, so it is retransmitted and its ACK absorbed as usual.
+    TimedOut { tx_id: u64 },
+    /// The 2xx to an INVITE was never acknowledged.
+    AckTimeout { tx_id: u64 },
     Terminated { tx_id: u64 },
 }
 
@@ -498,12 +623,17 @@ struct ServerTx {
     transport: SipTransport,
     target: ResponseTarget,
     last_response: Option<(u16, Vec<u8>)>,
-    #[allow(dead_code)]
     created_at_ms: u64,
     timer_deadline_ms: u64,
     timer_g_interval_ms: u64,
     next_timer_g_ms: Option<u64>,
     auto_100_deadline_ms: Option<u64>,
+    /// When to repeat the last ringing response.
+    next_refresh_ms: Option<u64>,
+    /// `TimedOut` was already reported.
+    timed_out: bool,
+    /// The ACK for a 2xx arrived.
+    acked: bool,
 }
 
 pub struct ServerTransactions {
@@ -512,6 +642,7 @@ pub struct ServerTransactions {
     by_id: BTreeMap<u64, ServerTxKey>,
     max_entries: usize,
     timeout_ms: u64,
+    max_ring_ms: u64,
 }
 
 impl ServerTransactions {
@@ -530,7 +661,14 @@ impl ServerTransactions {
             } else {
                 timeout_ms
             },
+            max_ring_ms: DEFAULT_MAX_RING_MS,
         }
+    }
+
+    /// Limit how long an INVITE may go without a final response.
+    pub fn with_max_ring_ms(mut self, max_ring_ms: u64) -> Self {
+        self.max_ring_ms = max_ring_ms;
+        self
     }
 
     #[inline]
@@ -579,6 +717,7 @@ impl ServerTransactions {
                     ServerTxState::Accepted => {
                         // 2xx response ACK: RFC 6026 Accepted state absorbs retransmits
                         tx.next_timer_g_ms = None;
+                        tx.acked = true;
                         return ServerTxRequestOutcome::AckToCore;
                     }
                     _ => return ServerTxRequestOutcome::AckAbsorbed,
@@ -654,10 +793,13 @@ impl ServerTransactions {
             target,
             last_response: None,
             created_at_ms: now_ms,
-            timer_deadline_ms: now_ms + self.timeout_ms,
+            timer_deadline_ms: now_ms + self.timeout_ms.min(self.max_ring_ms),
             timer_g_interval_ms: DEFAULT_T1_MS,
             next_timer_g_ms: None,
             auto_100_deadline_ms,
+            next_refresh_ms: None,
+            timed_out: false,
+            acked: false,
         };
 
         self.table.insert(key.clone(), tx);
@@ -689,7 +831,13 @@ impl ServerTransactions {
         }
 
         let target = tx.target.clone();
-        tx.last_response = Some((status_code, response_bytes.clone()));
+        // A 100 sent after ringing started must not replace the ringing response.
+        if status_code > 100 || tx.last_response.is_none() {
+            tx.last_response = Some((status_code, response_bytes.clone()));
+        }
+        if status_code != 100 {
+            tx.next_refresh_ms = None;
+        }
 
         match tx.kind {
             ServerTxKind::Invite => {
@@ -697,6 +845,11 @@ impl ServerTransactions {
                     // Provisional response
                     tx.state = ServerTxState::Proceeding;
                     tx.auto_100_deadline_ms = None;
+                    if status_code > 100 {
+                        tx.timer_deadline_ms = (now_ms + RING_EXTENSION_MS)
+                            .min(tx.created_at_ms + self.max_ring_ms);
+                        tx.next_refresh_ms = Some(now_ms + RING_REFRESH_MS);
+                    }
                 } else if (200..300).contains(&status_code) {
                     // RFC 6026 + RFC 3261 §13.3.1.4: Accepted absorbs INVITE retransmits
                     // for Timer L, while unreliable transports (UDP) keep Timer G
@@ -716,12 +869,12 @@ impl ServerTransactions {
                     tx.auto_100_deadline_ms = None;
                     if tx.transport.is_reliable() {
                         tx.next_timer_g_ms = None;
-                        tx.timer_deadline_ms = now_ms; // Terminate immediately on TCP
                     } else {
                         tx.timer_g_interval_ms = DEFAULT_T1_MS;
                         tx.next_timer_g_ms = Some(now_ms + DEFAULT_T1_MS);
-                        tx.timer_deadline_ms = now_ms + DEFAULT_TIMER_H_MS;
                     }
+                    // Timer H runs on every transport: the ACK is still to come.
+                    tx.timer_deadline_ms = now_ms + DEFAULT_TIMER_H_MS;
                 }
             }
             ServerTxKind::NonInvite => {
@@ -744,16 +897,16 @@ impl ServerTransactions {
         }
     }
 
-    /// Stop Timer G retransmissions for an accepted 2xx INVITE transaction
-    /// once its end-to-end ACK has arrived. Keeps `Accepted` state until Timer L
-    /// expires so late retransmitted INVITEs still replay the cached response.
-    pub fn stop_retransmit(&mut self, tx_id: u64) {
+    /// The end-to-end ACK for a 2xx arrived. Stops its retransmission but keeps
+    /// `Accepted` until Timer L, so a late INVITE still replays the response.
+    pub fn on_ack(&mut self, tx_id: u64) {
         let Some(key) = self.by_id.get(&tx_id) else {
             return;
         };
         if let Some(tx) = self.table.get_mut(key) {
             if tx.state == ServerTxState::Accepted {
                 tx.next_timer_g_ms = None;
+                tx.acked = true;
             }
         }
     }
@@ -772,6 +925,19 @@ impl ServerTransactions {
                         tx_id: tx.id,
                         target: tx.target.clone(),
                     });
+                }
+            }
+
+            if let Some(refresh) = tx.next_refresh_ms {
+                if now_ms >= refresh && now_ms < tx.timer_deadline_ms {
+                    tx.next_refresh_ms = Some(now_ms + RING_REFRESH_MS);
+                    if let Some((_, response)) = &tx.last_response {
+                        effects.push(ServerTxEffect::SendResponse {
+                            tx_id: tx.id,
+                            target: tx.target.clone(),
+                            response: response.clone(),
+                        });
+                    }
                 }
             }
 
@@ -800,12 +966,19 @@ impl ServerTransactions {
 
             // Expiration / timeout
             if now_ms >= tx.timer_deadline_ms {
-                if tx.state == ServerTxState::Trying || tx.state == ServerTxState::Proceeding {
-                    // Timed out with no final response
-                    effects.push(ServerTxEffect::SendTimeoutResponse {
-                        tx_id: tx.id,
-                        target: tx.target.clone(),
-                    });
+                let unanswered =
+                    matches!(tx.state, ServerTxState::Trying | ServerTxState::Proceeding);
+                if unanswered && !tx.timed_out {
+                    // The executor answers with a 408. If it does not, the
+                    // transaction still ends at the next deadline.
+                    tx.timed_out = true;
+                    tx.next_refresh_ms = None;
+                    tx.timer_deadline_ms = now_ms + DEFAULT_TIMER_H_MS;
+                    effects.push(ServerTxEffect::TimedOut { tx_id: tx.id });
+                    continue;
+                }
+                if tx.state == ServerTxState::Accepted && !tx.acked {
+                    effects.push(ServerTxEffect::AckTimeout { tx_id: tx.id });
                 }
                 effects.push(ServerTxEffect::Terminated { tx_id: tx.id });
                 terminated_ids.push((tx.id, tx.key.clone()));
@@ -822,7 +995,7 @@ impl ServerTransactions {
 }
 
 // ---------------------------------------------------------------------------
-// Client Transactions (RFC 3261 §17.1)
+// Client Transactions (RFC 3261 §17.1, RFC 6026)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -837,7 +1010,9 @@ pub enum ClientTxState {
     Trying,
     Proceeding,
     Completed,
-    Terminated,
+    /// An INVITE got a 2xx. The transaction stays to match repeats of it and
+    /// answers from other forks (RFC 6026).
+    Accepted,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -846,10 +1021,27 @@ pub struct ClientTxKey {
     pub method: String,
 }
 
+/// An outbound request to run as a client transaction.
+#[derive(Clone, Debug)]
+pub struct ClientRequest {
+    pub branch: String,
+    pub method: String,
+    pub call_id: String,
+    pub cseq: u32,
+    pub target: RequestTarget,
+    pub bytes: Vec<u8>,
+    /// How long an INVITE may ring, counted from the start.
+    pub ring_timeout_ms: Option<u64>,
+    /// The request belongs to an existing call. Giving up a re-INVITE must not
+    /// end that call.
+    pub in_dialog: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClientTxResponseOutcome {
     Provisional { tx_id: u64, response: Vec<u8> },
     Final { tx_id: u64, response: Vec<u8> },
+    /// Nothing for the caller to see.
     Absorbed,
 }
 
@@ -864,6 +1056,20 @@ pub enum ClientTxEffect {
         request: Vec<u8>,
         response: Vec<u8>,
     },
+    /// Send a CANCEL for this INVITE, as a transaction of its own.
+    SendCancel {
+        target: RequestTarget,
+        invite: Vec<u8>,
+    },
+    /// A 2xx that nobody wants: ACK it and, if `bye`, hang up, so that the far
+    /// end is not left in a call with no one.
+    DiscardAnswer {
+        tx_id: u64,
+        target: RequestTarget,
+        invite: Vec<u8>,
+        response: Vec<u8>,
+        bye: bool,
+    },
     Timeout {
         tx_id: u64,
     },
@@ -872,31 +1078,168 @@ pub enum ClientTxEffect {
     },
 }
 
+/// Whether the caller still wants an INVITE.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cancel {
+    No,
+    /// Given up, but a CANCEL must wait for a provisional response (RFC 3261 §9.1).
+    Wanted,
+    Sent,
+}
+
+/// One 2xx to an INVITE. Each fork that answers has its own To tag.
+struct Answer {
+    to_tag: String,
+    response: Vec<u8>,
+    ack: Option<(RequestTarget, Vec<u8>)>,
+    discarded: bool,
+}
+
+/// Answers handled per INVITE. Later forks are ignored.
+const MAX_ANSWERS: usize = 16;
+
 struct ClientTx {
     id: u64,
-    key: ClientTxKey,
     kind: ClientTxKind,
     state: ClientTxState,
     target: RequestTarget,
     request_bytes: Vec<u8>,
+    dialog: (String, u32),
+    in_dialog: bool,
+    started_ms: u64,
+    ring_timeout_ms: Option<u64>,
+    cancel: Cancel,
+    answers: Vec<Answer>,
     retransmit_interval_ms: u64,
     next_retransmit_ms: Option<u64>,
     deadline_ms: u64,
 }
 
+impl ClientTx {
+    fn send_cancel(&mut self, now_ms: u64) -> ClientTxEffect {
+        self.cancel = Cancel::Sent;
+        // Time for the 487 to arrive.
+        self.deadline_ms = now_ms + DEFAULT_TIMER_H_MS;
+        ClientTxEffect::SendCancel {
+            target: self.target.clone(),
+            invite: self.request_bytes.clone(),
+        }
+    }
+
+    fn discard(&self, response: Vec<u8>, bye: bool) -> ClientTxEffect {
+        ClientTxEffect::DiscardAnswer {
+            tx_id: self.id,
+            target: self.target.clone(),
+            invite: self.request_bytes.clone(),
+            response,
+            bye: bye && !self.in_dialog,
+        }
+    }
+
+    fn on_provisional(
+        &mut self,
+        status_code: u16,
+        response: Vec<u8>,
+        now_ms: u64,
+    ) -> (ClientTxResponseOutcome, Option<ClientTxEffect>) {
+        let first = match self.state {
+            ClientTxState::Calling | ClientTxState::Trying => true,
+            ClientTxState::Proceeding => false,
+            ClientTxState::Completed | ClientTxState::Accepted => {
+                return (ClientTxResponseOutcome::Absorbed, None);
+            }
+        };
+        self.state = ClientTxState::Proceeding;
+        // An INVITE is no longer repeated. Other requests go on at a slower pace,
+        // because only a repeat recovers a lost final response (RFC 3261 §17.1.2.2).
+        if self.kind == ClientTxKind::NonInvite && self.next_retransmit_ms.is_some() {
+            self.retransmit_interval_ms = DEFAULT_T2_MS;
+            self.next_retransmit_ms = Some(now_ms + DEFAULT_T2_MS);
+        } else {
+            self.next_retransmit_ms = None;
+        }
+        match self.cancel {
+            Cancel::Wanted => {
+                return (ClientTxResponseOutcome::Absorbed, Some(self.send_cancel(now_ms)));
+            }
+            Cancel::Sent => return (ClientTxResponseOutcome::Absorbed, None),
+            Cancel::No => {}
+        }
+        if self.kind == ClientTxKind::Invite {
+            if let Some(ring_ms) = self.ring_timeout_ms {
+                self.deadline_ms = self.started_ms + ring_ms;
+            } else if first || status_code > 100 {
+                self.deadline_ms = now_ms + RING_EXTENSION_MS;
+            }
+        }
+        (
+            ClientTxResponseOutcome::Provisional {
+                tx_id: self.id,
+                response,
+            },
+            None,
+        )
+    }
+
+    fn on_answer(
+        &mut self,
+        to_tag: &str,
+        response: Vec<u8>,
+        now_ms: u64,
+    ) -> (ClientTxResponseOutcome, Option<ClientTxEffect>) {
+        if let Some(known) = self.answers.iter().find(|a| a.to_tag == to_tag) {
+            let effect = if known.discarded {
+                Some(self.discard(response, false))
+            } else {
+                known
+                    .ack
+                    .clone()
+                    .map(|(target, request)| ClientTxEffect::SendRequest { target, request })
+            };
+            return (ClientTxResponseOutcome::Absorbed, effect);
+        }
+        let wanted = self.cancel == Cancel::No
+            && matches!(self.state, ClientTxState::Calling | ClientTxState::Proceeding);
+        if self.state != ClientTxState::Accepted {
+            self.state = ClientTxState::Accepted;
+            self.next_retransmit_ms = None;
+            self.deadline_ms = now_ms + DEFAULT_TIMER_L_MS;
+        }
+        // Every answer costs an ACK and a BYE to an address the peer picks.
+        if self.answers.len() >= MAX_ANSWERS {
+            return (ClientTxResponseOutcome::Absorbed, None);
+        }
+        self.answers.push(Answer {
+            to_tag: to_tag.to_string(),
+            response: response.clone(),
+            ack: None,
+            discarded: !wanted,
+        });
+        if wanted {
+            let tx_id = self.id;
+            (ClientTxResponseOutcome::Final { tx_id, response }, None)
+        } else {
+            (
+                ClientTxResponseOutcome::Absorbed,
+                Some(self.discard(response, true)),
+            )
+        }
+    }
+}
+
 pub struct ClientTransactions {
-    next_id: u64,
     table: BTreeMap<ClientTxKey, ClientTx>,
     by_id: BTreeMap<u64, ClientTxKey>,
+    invite_by_dialog: BTreeMap<(String, u32), u64>,
     max_entries: usize,
 }
 
 impl ClientTransactions {
     pub fn new(max_entries: usize) -> Self {
         Self {
-            next_id: 1,
             table: BTreeMap::new(),
             by_id: BTreeMap::new(),
+            invite_by_dialog: BTreeMap::new(),
             max_entries: if max_entries == 0 {
                 DEFAULT_MAX_SERVER_TRANSACTIONS
             } else {
@@ -915,62 +1258,120 @@ impl ClientTransactions {
         self.table.is_empty()
     }
 
-    /// Start a new client transaction for an outbound request.
+    fn get_mut(&mut self, tx_id: u64) -> Option<&mut ClientTx> {
+        self.table.get_mut(self.by_id.get(&tx_id)?)
+    }
+
+    /// Start a new client transaction for an outbound request. The caller picks
+    /// `tx_id` and must not reuse it.
     pub fn start(
         &mut self,
-        branch: &str,
-        method: &str,
-        target: RequestTarget,
-        request_bytes: Vec<u8>,
+        tx_id: u64,
+        request: ClientRequest,
         now_ms: u64,
-    ) -> Result<u64, &'static str> {
+    ) -> Result<(), &'static str> {
         if self.table.len() >= self.max_entries {
             return Err("client transaction table full");
         }
-
-        let is_invite = method.eq_ignore_ascii_case("INVITE");
-        let kind = if is_invite {
-            ClientTxKind::Invite
-        } else {
-            ClientTxKind::NonInvite
-        };
-
-        let state = if is_invite {
-            ClientTxState::Calling
-        } else {
-            ClientTxState::Trying
-        };
-
-        let (retransmit_interval_ms, next_retransmit_ms) = if target.transport.is_reliable() {
-            (0, None)
-        } else {
-            (DEFAULT_T1_MS, Some(now_ms + DEFAULT_T1_MS))
-        };
-
-        let tx_id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-
         let key = ClientTxKey {
-            branch: branch.to_string(),
-            method: method.to_ascii_uppercase(),
+            branch: request.branch,
+            method: request.method.to_ascii_uppercase(),
         };
+        if self.table.contains_key(&key) {
+            return Err("Via branch is already in use");
+        }
+
+        let (kind, state) = if key.method == "INVITE" {
+            (ClientTxKind::Invite, ClientTxState::Calling)
+        } else {
+            (ClientTxKind::NonInvite, ClientTxState::Trying)
+        };
+        let (retransmit_interval_ms, next_retransmit_ms) =
+            if request.target.transport.is_reliable() {
+                (0, None)
+            } else {
+                (DEFAULT_T1_MS, Some(now_ms + DEFAULT_T1_MS))
+            };
+        let ring_timeout_ms = request.ring_timeout_ms;
+        let dialog = (request.call_id, request.cseq);
+        if kind == ClientTxKind::Invite {
+            self.invite_by_dialog.insert(dialog.clone(), tx_id);
+        }
 
         let tx = ClientTx {
             id: tx_id,
-            key: key.clone(),
             kind,
             state,
-            target,
-            request_bytes,
+            target: request.target,
+            request_bytes: request.bytes,
+            dialog,
+            in_dialog: request.in_dialog,
+            started_ms: now_ms,
+            ring_timeout_ms,
+            cancel: Cancel::No,
+            answers: Vec::new(),
             retransmit_interval_ms,
             next_retransmit_ms,
-            deadline_ms: now_ms + DEFAULT_TIMER_H_MS,
+            deadline_ms: now_ms
+                + ring_timeout_ms.unwrap_or(u64::MAX).min(DEFAULT_TIMER_H_MS),
         };
-
         self.table.insert(key.clone(), tx);
         self.by_id.insert(tx_id, key);
+        Ok(())
+    }
 
-        Ok(tx_id)
+    /// Stop wanting an INVITE. The CANCEL goes out now, or with the first
+    /// provisional response if there has been none. Other methods cannot be
+    /// cancelled (RFC 3261 §9.1).
+    pub fn cancel(&mut self, tx_id: u64, now_ms: u64) -> Option<ClientTxEffect> {
+        let tx = self.get_mut(tx_id)?;
+        if tx.kind != ClientTxKind::Invite {
+            return None;
+        }
+        match tx.state {
+            ClientTxState::Calling if tx.cancel == Cancel::No => {
+                tx.cancel = Cancel::Wanted;
+                // However short the ring limit was, a phone that reacts late must
+                // still find the transaction and be told to stop.
+                tx.deadline_ms = tx.deadline_ms.max(now_ms + DEFAULT_TIMER_H_MS);
+                None
+            }
+            ClientTxState::Proceeding if tx.cancel == Cancel::No => Some(tx.send_cancel(now_ms)),
+            ClientTxState::Accepted => {
+                // The answer raced this call. Unless the caller took it up with an
+                // ACK, nobody will.
+                let answer = tx.answers.first_mut()?;
+                if answer.discarded || answer.ack.is_some() {
+                    return None;
+                }
+                answer.discarded = true;
+                let response = answer.response.clone();
+                Some(tx.discard(response, true))
+            }
+            _ => None,
+        }
+    }
+
+    /// Remember the application's ACK for a 2xx, to resend if the 2xx repeats.
+    /// It has a branch of its own, so it is matched by dialog.
+    pub fn on_app_ack(
+        &mut self,
+        call_id: &str,
+        cseq: u32,
+        to_tag: &str,
+        target: RequestTarget,
+        bytes: Vec<u8>,
+    ) {
+        let dialog = (call_id.to_string(), cseq);
+        let Some(&tx_id) = self.invite_by_dialog.get(&dialog) else {
+            return;
+        };
+        let Some(tx) = self.get_mut(tx_id) else {
+            return;
+        };
+        if let Some(answer) = tx.answers.iter_mut().find(|a| a.to_tag == to_tag) {
+            answer.ack = Some((target, bytes));
+        }
     }
 
     /// Process an inbound response to an outstanding client transaction.
@@ -979,6 +1380,7 @@ impl ClientTransactions {
         branch: &str,
         method: &str,
         status_code: u16,
+        to_tag: &str,
         response_bytes: Vec<u8>,
         now_ms: u64,
     ) -> (ClientTxResponseOutcome, Option<ClientTxEffect>) {
@@ -986,361 +1388,108 @@ impl ClientTransactions {
             branch: branch.to_string(),
             method: method.to_ascii_uppercase(),
         };
-
         let Some(tx) = self.table.get_mut(&key) else {
             return (ClientTxResponseOutcome::Absorbed, None);
         };
-
-        if tx.state == ClientTxState::Terminated {
+        if status_code < 200 {
+            return tx.on_provisional(status_code, response_bytes, now_ms);
+        }
+        if tx.kind == ClientTxKind::Invite && status_code < 300 {
+            return tx.on_answer(to_tag, response_bytes, now_ms);
+        }
+        if tx.state == ClientTxState::Accepted {
             return (ClientTxResponseOutcome::Absorbed, None);
         }
 
-        let tx_id = tx.id;
-        let mut ack_effect = None;
-
-        if (100..200).contains(&status_code) {
-            // Provisional response
-            tx.state = ClientTxState::Proceeding;
-            tx.next_retransmit_ms = None; // Stop retransmitting request
-            return (
-                ClientTxResponseOutcome::Provisional {
-                    tx_id,
-                    response: response_bytes,
-                },
-                None,
-            );
-        }
-
-        // Final response (>= 200)
-        match tx.kind {
+        let first = tx.state != ClientTxState::Completed;
+        tx.state = ClientTxState::Completed;
+        let mut effect = None;
+        let linger_ms = match tx.kind {
             ClientTxKind::Invite => {
-                if (200..300).contains(&status_code) {
-                    // 2xx response: RFC 3261 §17.1.1.2: transaction terminates immediately
-                    tx.state = ClientTxState::Terminated;
-                    tx.deadline_ms = now_ms;
-                } else {
-                    // 3xx - 6xx response: RFC 3261 §17.1.1.3: client transaction generates ACK!
-                    tx.state = ClientTxState::Completed;
-                    let target = tx.target.clone();
-                    ack_effect = Some(ClientTxEffect::SendAck {
-                        target,
-                        request: tx.request_bytes.clone(),
-                        response: response_bytes.clone(),
-                    });
-
-                    if tx.target.transport.is_reliable() {
-                        tx.deadline_ms = now_ms;
-                    } else {
-                        tx.deadline_ms = now_ms + DEFAULT_TIMER_H_MS; // Timer D
-                    }
-                }
+                // RFC 3261 §17.1.1.3: the transaction acknowledges a non-2xx itself.
+                effect = Some(ClientTxEffect::SendAck {
+                    target: tx.target.clone(),
+                    request: tx.request_bytes.clone(),
+                    response: response_bytes.clone(),
+                });
+                DEFAULT_TIMER_H_MS // Timer D
             }
-            ClientTxKind::NonInvite => {
-                tx.state = ClientTxState::Completed;
-                if tx.target.transport.is_reliable() {
-                    tx.deadline_ms = now_ms;
-                } else {
-                    tx.deadline_ms = now_ms + DEFAULT_T4_MS; // Timer K
-                }
-            }
+            ClientTxKind::NonInvite => DEFAULT_T4_MS, // Timer K
+        };
+        if first {
+            tx.deadline_ms = if tx.target.transport.is_reliable() {
+                now_ms
+            } else {
+                now_ms + linger_ms
+            };
         }
-
-        (
+        let outcome = if first && tx.cancel == Cancel::No {
             ClientTxResponseOutcome::Final {
-                tx_id,
+                tx_id: tx.id,
                 response: response_bytes,
-            },
-            ack_effect,
-        )
+            }
+        } else {
+            ClientTxResponseOutcome::Absorbed
+        };
+        (outcome, effect)
     }
 
     /// Advance time, running request retransmissions and timeout checks.
     pub fn on_tick(&mut self, now_ms: u64) -> Vec<ClientTxEffect> {
         let mut effects = Vec::new();
-        let mut terminated_ids = Vec::new();
+        let mut terminated = Vec::new();
 
         for tx in self.table.values_mut() {
+            let waiting = matches!(
+                tx.state,
+                ClientTxState::Calling | ClientTxState::Trying | ClientTxState::Proceeding
+            );
             // Retransmit request if scheduled
             if let Some(next) = tx.next_retransmit_ms {
-                if now_ms >= next && (tx.state == ClientTxState::Calling || tx.state == ClientTxState::Trying) {
+                if waiting && now_ms >= next && now_ms < tx.deadline_ms {
                     effects.push(ClientTxEffect::SendRequest {
                         target: tx.target.clone(),
                         request: tx.request_bytes.clone(),
                     });
-                    let new_interval = (tx.retransmit_interval_ms * 2).min(DEFAULT_T2_MS);
-                    tx.retransmit_interval_ms = new_interval;
-                    tx.next_retransmit_ms = Some(now_ms + new_interval);
+                    let interval = (tx.retransmit_interval_ms * 2).min(DEFAULT_T2_MS);
+                    tx.retransmit_interval_ms = interval;
+                    tx.next_retransmit_ms = Some(now_ms + interval);
                 }
             }
 
-            // Expiration / timeout
-            if now_ms >= tx.deadline_ms {
-                if matches!(
-                    tx.state,
-                    ClientTxState::Calling | ClientTxState::Trying | ClientTxState::Proceeding
-                ) {
-                    effects.push(ClientTxEffect::Timeout { tx_id: tx.id });
-                }
-                effects.push(ClientTxEffect::Terminated { tx_id: tx.id });
-                terminated_ids.push((tx.id, tx.key.clone()));
+            if now_ms < tx.deadline_ms {
+                continue;
             }
+            if waiting && tx.cancel == Cancel::No {
+                effects.push(ClientTxEffect::Timeout { tx_id: tx.id });
+                if tx.kind == ClientTxKind::Invite {
+                    // Keep the transaction, so an answer that is already on its
+                    // way finds it and is hung up.
+                    tx.next_retransmit_ms = None;
+                    if tx.state == ClientTxState::Proceeding {
+                        effects.push(tx.send_cancel(now_ms));
+                    } else {
+                        tx.cancel = Cancel::Wanted;
+                        tx.deadline_ms = now_ms + DEFAULT_TIMER_H_MS;
+                    }
+                    continue;
+                }
+            }
+            effects.push(ClientTxEffect::Terminated { tx_id: tx.id });
+            terminated.push(tx.id);
         }
 
-        for (id, key) in terminated_ids {
-            self.table.remove(&key);
-            self.by_id.remove(&id);
+        for tx_id in terminated {
+            let Some(tx) = self.by_id.remove(&tx_id).and_then(|key| self.table.remove(&key))
+            else {
+                continue;
+            };
+            // A later INVITE may have taken over the same dialog key.
+            if self.invite_by_dialog.get(&tx.dialog) == Some(&tx_id) {
+                self.invite_by_dialog.remove(&tx.dialog);
+            }
         }
 
         effects
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_framing_crlf_keepalives() {
-        assert_eq!(
-            frame(b"\r\n\r\n", 1024),
-            FrameDecision::KeepAlive { len: 4 }
-        );
-        assert_eq!(
-            frame(b"\r\nREST", 1024),
-            FrameDecision::KeepAlive { len: 2 }
-        );
-    }
-
-    #[test]
-    fn test_framing_partial_and_oversize() {
-        assert_eq!(frame(b"", 1024), FrameDecision::NeedMore);
-        assert_eq!(
-            frame(b"INVITE sip:alice@example.com SIP/2.0\r\n", 1024),
-            FrameDecision::NeedMore
-        );
-        // Header without boundary exceeding max_bytes
-        let big = vec![b'A'; 200];
-        assert_eq!(
-            frame(&big, 100),
-            FrameDecision::Reject(FrameError::Oversize {
-                max: 100,
-                actual: 200
-            })
-        );
-    }
-
-    #[test]
-    fn test_framing_content_length_parsing() {
-        let req = b"INVITE sip:bob@example.com SIP/2.0\r\nContent-Length: 10\r\n\r\n0123456789";
-        assert_eq!(
-            frame(req, 1024),
-            FrameDecision::Message { len: req.len() }
-        );
-
-        // Missing last 2 bytes
-        let partial = &req[..req.len() - 2];
-        assert_eq!(frame(partial, 1024), FrameDecision::NeedMore);
-
-        // Compact header 'l:'
-        let compact = b"OPTIONS sip:bob@example.com SIP/2.0\r\nl: 0\r\n\r\n";
-        assert_eq!(
-            frame(compact, 1024),
-            FrameDecision::Message { len: compact.len() }
-        );
-
-        // Conflicting Content-Length
-        let conflict = b"INVITE sip:bob@example.com SIP/2.0\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n";
-        assert_eq!(
-            frame(conflict, 1024),
-            FrameDecision::Reject(FrameError::ConflictingContentLength)
-        );
-
-        // Missing Content-Length on stream
-        let missing = b"INVITE sip:bob@example.com SIP/2.0\r\nFrom: <sip:a@b>\r\n\r\n";
-        assert_eq!(
-            frame(missing, 1024),
-            FrameDecision::Reject(FrameError::MissingContentLength)
-        );
-    }
-
-    #[test]
-    fn test_via_fixup() {
-        let src: SocketAddr = "192.168.1.50:5060".parse().unwrap();
-
-        // Host matches -> no received
-        let fix = via_fixup("192.168.1.50", false, src);
-        assert_eq!(fix.received, None);
-        assert_eq!(fix.rport, None);
-
-        // Host does not match -> received added
-        let fix2 = via_fixup("client.internal", true, src);
-        assert_eq!(fix2.received, Some("192.168.1.50".parse().unwrap()));
-        assert_eq!(fix2.rport, Some(5060));
-    }
-
-    #[test]
-    fn test_response_target() {
-        let src: SocketAddr = "192.168.1.100:5060".parse().unwrap();
-
-        // TCP uses connection id
-        assert_eq!(
-            response_target(SipTransport::Tcp, Some(42), None, None, None, None, src),
-            ResponseTarget::SameConnection(42)
-        );
-
-        // UDP uses rport if present
-        let rec: IpAddr = "10.0.0.1".parse().unwrap();
-        assert_eq!(
-            response_target(SipTransport::Udp, None, None, Some(rec), Some(5070), None, src),
-            ResponseTarget::Datagram("10.0.0.1:5070".parse().unwrap())
-        );
-
-        // UDP fallback to source
-        assert_eq!(
-            response_target(SipTransport::Udp, None, None, None, None, None, src),
-            ResponseTarget::Datagram(src)
-        );
-    }
-
-    #[test]
-    fn test_request_target_auto_tcp_switch() {
-        // Small message uses UDP
-        let target = request_target(None, None, "sip:bob@example.com", None, 500);
-        assert_eq!(target.transport, SipTransport::Udp);
-        assert_eq!(target.host, "example.com");
-        assert_eq!(target.port, 5060);
-
-        // Message > 1300 switches to TCP
-        let big_target = request_target(None, None, "sip:bob@example.com:5080", None, 1400);
-        assert_eq!(big_target.transport, SipTransport::Tcp);
-        assert_eq!(big_target.port, 5080);
-    }
-
-    #[test]
-    fn test_server_transaction_invite_lifecycle_and_retransmits() {
-        let mut stx = ServerTransactions::new(100, 32000);
-        let target = ResponseTarget::Datagram("192.168.1.1:5060".parse().unwrap());
-
-        // 1. New INVITE
-        let outcome = stx.on_request(
-            "z9hG4bK-branch1",
-            "192.168.1.1:5060",
-            "INVITE",
-            SipTransport::Udp,
-            target.clone(),
-            1000,
-        );
-        let tx_id = match outcome {
-            ServerTxRequestOutcome::New { tx_id, kind } => {
-                assert_eq!(kind, ServerTxKind::Invite);
-                tx_id
-            }
-            _ => panic!("expected new transaction"),
-        };
-
-        // 2. Submit provisional 180 Ringing
-        let resp_180 = b"SIP/2.0 180 Ringing\r\n\r\n".to_vec();
-        let resp_outcome = stx.on_response(tx_id, 180, resp_180.clone(), 1100);
-        assert_eq!(
-            resp_outcome,
-            ServerTxResponseOutcome::Send {
-                target: target.clone(),
-                response: resp_180.clone()
-            }
-        );
-
-        // 3. Retransmitted INVITE returns last response
-        let retx = stx.on_request(
-            "z9hG4bK-branch1",
-            "192.168.1.1:5060",
-            "INVITE",
-            SipTransport::Udp,
-            target.clone(),
-            1200,
-        );
-        assert_eq!(retx, ServerTxRequestOutcome::Replay(resp_180));
-
-        // 4. Submit 200 OK
-        let resp_200 = b"SIP/2.0 200 OK\r\n\r\n".to_vec();
-        let _ = stx.on_response(tx_id, 200, resp_200, 1300);
-
-        // 5. ACK for 2xx passes to core
-        let ack = stx.on_request(
-            "z9hG4bK-branch1",
-            "192.168.1.1:5060",
-            "ACK",
-            SipTransport::Udp,
-            target,
-            1400,
-        );
-        assert_eq!(ack, ServerTxRequestOutcome::AckToCore);
-    }
-
-    #[test]
-    fn test_server_transaction_non_2xx_ack_absorbed() {
-        let mut stx = ServerTransactions::new(100, 32000);
-        let target = ResponseTarget::Datagram("192.168.1.1:5060".parse().unwrap());
-
-        let outcome = stx.on_request(
-            "z9hG4bK-b2",
-            "192.168.1.1",
-            "INVITE",
-            SipTransport::Udp,
-            target.clone(),
-            1000,
-        );
-        let tx_id = match outcome {
-            ServerTxRequestOutcome::New { tx_id, .. } => tx_id,
-            _ => panic!("expected new"),
-        };
-
-        // Send 486 Busy Here
-        let resp_486 = b"SIP/2.0 486 Busy Here\r\n\r\n".to_vec();
-        let _ = stx.on_response(tx_id, 486, resp_486, 1050);
-
-        // ACK arrives -> absorbed by transaction layer
-        let ack = stx.on_request(
-            "z9hG4bK-b2",
-            "192.168.1.1",
-            "ACK",
-            SipTransport::Udp,
-            target,
-            1100,
-        );
-        assert_eq!(ack, ServerTxRequestOutcome::AckAbsorbed);
-    }
-
-    #[test]
-    fn test_client_transaction_lifecycle() {
-        let mut ctx = ClientTransactions::new(100);
-        let target = RequestTarget {
-            host: "10.0.0.1".into(),
-            port: 5060,
-            transport: SipTransport::Udp,
-        };
-
-        let req = b"OPTIONS sip:10.0.0.1 SIP/2.0\r\n\r\n".to_vec();
-        let tx_id = ctx.start("z9hG4bK-c1", "OPTIONS", target, req, 1000).unwrap();
-        assert_eq!(tx_id, 1);
-
-        // Response arrives
-        let (outcome, _) = ctx.on_response(
-            "z9hG4bK-c1",
-            "OPTIONS",
-            200,
-            b"SIP/2.0 200 OK\r\n\r\n".to_vec(),
-            1100,
-        );
-        match outcome {
-            ClientTxResponseOutcome::Final { tx_id: id, response: bytes } => {
-                assert_eq!(id, tx_id);
-                assert!(bytes.starts_with(b"SIP/2.0 200"));
-            }
-            _ => panic!("expected final"),
-        }
     }
 }

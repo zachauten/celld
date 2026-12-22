@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { createMediaSession } from "celld:media";
+import { SipUri } from "celld:sip";
 
 const ALLOW = "INVITE, ACK, CANCEL, BYE, OPTIONS, REGISTER";
 const DEFAULT_GEMINI_WS_ENDPOINT =
@@ -162,6 +163,14 @@ export class GeminiVoiceCall extends DurableObject {
       }
 
       if (request.method === "ACK") {
+        return;
+      }
+
+      // A CANCEL with a To tag ends a re-INVITE. The call goes on.
+      if (
+        request.method === "CANCEL" &&
+        SipUri.parse(request.headers.get("To"))?.tag
+      ) {
         return;
       }
 

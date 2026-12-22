@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { SipResponse } from "celld:sip";
+import { SipResponse, SipUri } from "celld:sip";
 
 const SDP_ANSWER = [
   "v=0",
@@ -179,6 +179,8 @@ export class CallSession extends DurableObject {
         if (!session || session.status === "TERMINATED") {
           return request.createResponse(481, "Call/Transaction Does Not Exist");
         }
+        // A CANCEL with a To tag ends a re-INVITE. The call goes on.
+        if (SipUri.parse(request.headers.get("To"))?.tag) return;
 
         session.status = "CANCELLED";
         session.endedAt = Date.now();

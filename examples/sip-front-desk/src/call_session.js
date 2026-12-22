@@ -271,6 +271,11 @@ export class FrontDeskCall extends DurableObject {
         return;
       }
 
+      // A CANCEL with a To tag ends a re-INVITE. The call goes on.
+      if (method === "CANCEL" && SipUri.parse(request.headers.get("To"))?.tag) {
+        return;
+      }
+
       if (method === "BYE" || method === "CANCEL") {
         if (isBLeg && this.aDialog) {
           // Human agent hung up -> send BYE to caller A-leg

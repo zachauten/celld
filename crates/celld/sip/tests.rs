@@ -5,13 +5,13 @@ use crate::js::{Compat, RequestBody, WorkerConfig, WorkerConfigOptions};
 use crate::runtime::StatelessRuntime;
 use tokio::io::AsyncWriteExt;
 
-fn test_runtime() -> &'static tokio::runtime::Runtime {
+pub(super) fn test_runtime() -> &'static tokio::runtime::Runtime {
     crate::asyncrt::test_runtime()
 }
 
-static TEST_SIP_SERVER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static TEST_SIP_SERVER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn start_stateless_worker(src: &str) -> StatelessRuntime {
+pub(super) fn start_stateless_worker(src: &str) -> StatelessRuntime {
     let config = WorkerConfig::new(WorkerConfigOptions {
         src: src.to_string(),
         script_name: "sip-test".to_string(),
@@ -289,6 +289,7 @@ fn test_stateless_runtime_sip_direct() {
             headers: vec![("X-Foo".to_string(), "BarValue".to_string())],
             body: b"ping-payload".to_vec(),
             tx_id: 999,
+            ..Default::default()
         };
         let peer = SipPeerWire {
             transport: "udp".to_string(),
@@ -332,6 +333,7 @@ fn test_named_entrypoint_sip() {
             headers: Vec::new(),
             body: Vec::new(),
             tx_id: 1,
+            ..Default::default()
         };
         let peer = SipPeerWire {
             transport: "tcp".to_string(),
@@ -369,7 +371,6 @@ fn test_sip_b2bua_invite_ack_bye_forwarding() {
                     let resp_bytes = build_synthetic_response(
                         &req,
                         200,
-                        true,
                         &[("Contact", "<sip:uas@127.0.0.1:5070>")],
                     );
                     let _ = b_leg.send_to(&resp_bytes, source).await;
@@ -478,6 +479,7 @@ fn test_estimate_wire_request_len_and_wire_via_branch() {
         ],
         body: b"v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n".to_vec(),
         tx_id: 0,
+        ..Default::default()
     };
     assert_eq!(
         extract_wire_via_branch(&with_via.headers).as_deref(),
@@ -526,6 +528,7 @@ fn test_sip_binary_non_utf8_dispatch_roundtrip() {
             headers: vec![("Call-ID".to_string(), "bin-dispatch-1".to_string())],
             body: payload.clone(),
             tx_id: 42,
+            ..Default::default()
         };
         let peer = SipPeerWire {
             transport: "udp".to_string(),
@@ -745,6 +748,7 @@ fn test_sip_multi_udp_replies_use_originating_socket_and_split_tcp() {
             vec![udp_a.clone(), udp_b.clone()],
             tcp,
             tcp_addr,
+            SipConfig::default(),
             runtime_provider,
         )
         .await
@@ -818,7 +822,7 @@ fn test_sip_ipv6_wire_codec_and_b2bua_roundtrip() {
     };
     assert_eq!(parsed.method, "REGISTER");
     assert_eq!(parsed.uri, "sip:[fdaa:0:4693:a7b:82e:aa6c:99a7:2]:5060");
-    let (host, port, has_rport, branch) = extract_wire_via_details(&parsed.headers);
+    let TopVia { host, port, has_rport, branch } = top_via(&parsed.headers);
     assert_eq!(host, "[fdaa:0:4693:a7b:823:8417:e945:2]");
     assert_eq!(port, Some(16999));
     assert!(has_rport);
@@ -838,7 +842,6 @@ fn test_sip_ipv6_wire_codec_and_b2bua_roundtrip() {
                     let resp = build_wire_synthetic_response(
                         &req,
                         200,
-                        true,
                         &[("Contact", &format!("<sip:uas@{b_leg_addr}>"))],
                     );
                     let _ = b_leg.send_to(&resp, source).await;
@@ -878,7 +881,7 @@ fn test_sip_ipv6_wire_codec_and_b2bua_roundtrip() {
         let udp = Arc::new(tokio::net::UdpSocket::bind("[::1]:0").await.unwrap());
         let listen_addr = udp.local_addr().unwrap();
         let tcp = tokio::net::TcpListener::bind(listen_addr).await.unwrap();
-        start_sip_server_multi(vec![udp], tcp, listen_addr, runtime_provider)
+        start_sip_server_multi(vec![udp], tcp, listen_addr, SipConfig::default(), runtime_provider)
             .await
             .unwrap();
 
@@ -1111,9 +1114,15 @@ fn test_sip_udp_200_ok_retransmits_until_ack_with_different_branch() {
         let ok2 = String::from_utf8_lossy(&buf[..n]);
         assert!(ok2.starts_with("SIP/2.0 200"), "expected retransmitted 200 OK, got: {ok2}");
 
+        // The Worker returned a bare `SipResponse`. The runtime adds what a peer
+        // needs to match it, including our tag.
+        let to = ok1.lines().find_map(|line| line.strip_prefix("To: ")).expect("a To header");
+        assert!(to.starts_with("<sip:uas@test>;tag="), "{to}");
+        assert!(ok1.contains("branch=z9hG4bK-retx-inv"), "{ok1}");
+
         // Send end-to-end 2xx ACK with a NEW Via branch (RFC 3261 §13.2.2.4).
         let ack = format!(
-            "ACK sip:uas@{listen_addr} SIP/2.0\r\nVia: SIP/2.0/UDP {uac_addr};branch=z9hG4bK-retx-ack;rport\r\nFrom: <sip:uac@test>;tag=uac1\r\nTo: <sip:uas@test>;tag=uas1\r\nCall-ID: call-retx-200\r\nCSeq: 1 ACK\r\nContent-Length: 0\r\n\r\n"
+            "ACK sip:uas@{listen_addr} SIP/2.0\r\nVia: SIP/2.0/UDP {uac_addr};branch=z9hG4bK-retx-ack;rport\r\nFrom: <sip:uac@test>;tag=uac1\r\nTo: {to}\r\nCall-ID: call-retx-200\r\nCSeq: 1 ACK\r\nContent-Length: 0\r\n\r\n"
         );
         uac.send_to(ack.as_bytes(), listen_addr).await.unwrap();
 

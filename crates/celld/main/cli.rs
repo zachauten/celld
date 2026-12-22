@@ -19,6 +19,7 @@ pub(crate) struct Settings {
     pub(crate) sip_listen_configured: bool,
     pub(crate) sip_udp_listen: Vec<String>,
     pub(crate) sip_tcp_listen: Option<String>,
+    pub(crate) sip_advertise: Option<celld::sip::SipAdvertise>,
     pub(crate) media_listen: Option<std::net::IpAddr>,
     pub(crate) media_advertise: Option<std::net::IpAddr>,
     pub(crate) media_port_range: Option<(u16, u16)>,
@@ -145,6 +146,9 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
     if let Some(spec) = &configured_sip_listen {
         celld::startup::validate_sip_listen_spec(spec)?;
     }
+    let sip_advertise = env("CELLD_SIP_ADVERTISE_ADDR")
+        .map(|value| value.parse())
+        .transpose()?;
     let no_sip = celld::env_vars::flag("CELLD_NO_SIP", false)?;
     let configured_advertise = env("CELLD_ADVERTISE");
     if !diagnose
@@ -205,6 +209,7 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
         } else {
             configured_sip_tcp_listen
         },
+        sip_advertise,
         media_listen: celld::env_vars::media_listen_addr()?,
         media_advertise: celld::env_vars::media_advertise_addr()?,
         media_port_range: celld::env_vars::media_port_range()?,
@@ -290,6 +295,12 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
                     settings.sip_listen = Some("127.0.0.1:5060".to_string());
                 }
                 settings.sip_listen_configured = true;
+            }
+            "--sip-advertise" => {
+                let addr = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--sip-advertise requires a value"))?;
+                settings.sip_advertise = Some(addr.parse()?);
             }
             "--no-sip" => {
                 settings.sip_listen = None;
@@ -430,6 +441,9 @@ OPTIONS:
                          Additional or override SIP UDP listener (repeatable)
   --sip-tcp-listen ADDR:PORT
                          Override SIP TCP listener
+  --sip-advertise HOST[:PORT]
+                         Address peers use to reach the SIP listener, when it is not
+                         the bound one (default: found per peer)
   --no-sip               Disable the SIP listener
   --internal-listen IP:PORT
                          Peer and unauthenticated operator listener
@@ -465,6 +479,8 @@ ENVIRONMENT:
   CELLD_SIP_ADDR                  SIP listener address; same as --sip-listen
   CELLD_SIP_UDP_ADDR              Comma-separated SIP UDP listeners; same as --sip-udp-listen
   CELLD_SIP_TCP_ADDR              SIP TCP listener override; same as --sip-tcp-listen
+  CELLD_SIP_ADVERTISE_ADDR        SIP address given to peers; same as --sip-advertise
+  CELLD_SIP_MAX_RING_S            Longest time an inbound call may ring (default: 600)
   CELLD_NO_SIP                    `1` disables the SIP listener; same as --no-sip
   CELLD_MEDIA_LISTEN_ADDR         RTP/RTCP bind IP; same as --media-listen
   CELLD_MEDIA_ADVERTISE_ADDR      Advertised SDP IP; same as --media-advertise

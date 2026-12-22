@@ -5,7 +5,6 @@
 use super::{SipRequestWire, SipResponseWire};
 use anyhow::{anyhow, Context, Result};
 use celld_logic::sip;
-use rand::RngCore;
 use std::convert::TryInto;
 
 // ---------------------------------------------------------------------------
@@ -31,6 +30,7 @@ pub fn request_to_wire(req: &rsip::Request, tx_id: u64) -> SipRequestWire {
         headers,
         body: req.body.clone(),
         tx_id,
+        ..Default::default()
     }
 }
 
@@ -190,6 +190,7 @@ pub(super) fn default_reason_phrase(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         408 => "Request Timeout",
         415 => "Unsupported Media Type",
+        420 => "Bad Extension",
         480 => "Temporarily Unavailable",
         481 => "Call/Transaction Does Not Exist",
         486 => "Busy Here",
@@ -228,7 +229,77 @@ pub(super) fn parse_wire_headers<'a>(lines: impl Iterator<Item = &'a str>) -> Re
         anyhow::ensure!(!name.is_empty(), "empty SIP header name");
         headers.push((name.to_string(), val.trim().to_string()));
     }
+    // One entry per hop, so everything downstream can take the first or reverse
+    // the order without parsing lists again.
+    if headers.iter().any(|(name, val)| is_hop_list(name) && val.contains(',')) {
+        headers = headers
+            .into_iter()
+            .flat_map(|(name, val)| {
+                let values = if is_hop_list(&name) {
+                    sip::split_header_list(&val).into_iter().map(str::to_string).collect()
+                } else {
+                    vec![val]
+                };
+                values.into_iter().map(move |val| (name.clone(), val))
+            })
+            .collect();
+    }
     Ok(headers)
+}
+
+fn is_hop_list(name: &str) -> bool {
+    ["via", "route", "record-route"].iter().any(|full| is_header(name, full))
+}
+
+/// Whether `name` is the header `full`, written out or in compact form (RFC 3261 §7.3.3).
+fn is_header(name: &str, full: &str) -> bool {
+    let compact = match full {
+        "via" => "v",
+        "from" => "f",
+        "to" => "t",
+        "call-id" => "i",
+        "contact" => "m",
+        "content-length" => "l",
+        _ => full,
+    };
+    let name = name.trim();
+    name.eq_ignore_ascii_case(full) || name.eq_ignore_ascii_case(compact)
+}
+
+/// Every value of the header `full`, which is lowercase and not compact.
+pub(super) fn header_values<'a>(
+    headers: &'a [(String, String)],
+    full: &'a str,
+) -> impl DoubleEndedIterator<Item = &'a str> {
+    headers
+        .iter()
+        .filter(move |(name, _)| is_header(name, full))
+        .map(|(_, val)| val.trim())
+}
+
+pub(super) fn header<'a>(headers: &'a [(String, String)], full: &'a str) -> Option<&'a str> {
+    header_values(headers, full).next()
+}
+
+/// The `tag` parameter of a From or To value.
+pub(super) fn tag_param(value: &str) -> Option<&str> {
+    let params = match value.rfind('>') {
+        Some(end) => &value[end + 1..],
+        None => value,
+    };
+    params.split(';').skip(1).find_map(|param| {
+        let (name, tag) = param.split_once('=')?;
+        name.trim().eq_ignore_ascii_case("tag").then_some(tag.trim())
+    })
+}
+
+/// The URI inside a name-addr such as `"Bob" <sip:bob@host>;tag=1`.
+fn header_uri(value: &str) -> &str {
+    match value.split_once('<') {
+        Some((_, tail)) => tail.split('>').next().unwrap_or(tail),
+        None => value.split(';').next().unwrap_or(value),
+    }
+    .trim()
 }
 
 /// RFC 3261 + RFC 5118 wire parser supporting bracketed IPv6 SIP URIs and Via
@@ -304,7 +375,7 @@ pub(super) fn parse_wire_message(bytes: &[u8]) -> Result<ParsedSipMessage> {
         version: "SIP/2.0".to_string(),
         headers,
         body,
-        tx_id: 0,
+        ..Default::default()
     }))
 }
 
@@ -396,126 +467,278 @@ pub(super) fn serialize_wire_response(wire: &SipResponseWire) -> Result<Vec<u8>>
 }
 
 // ---------------------------------------------------------------------------
-// Header & RFC 3261 message synthesis helpers
+// Messages the runtime makes itself
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 pub(super) fn build_synthetic_response(
     req: &rsip::Request,
     status: u16,
-    add_to_tag: bool,
     extra_headers: &[(&str, &str)],
 ) -> Vec<u8> {
-    build_wire_synthetic_response(&request_to_wire(req, 0), status, add_to_tag, extra_headers)
+    let mut wire = request_to_wire(req, 0);
+    wire.to_tag = Some("test".to_string());
+    build_wire_synthetic_response(&wire, status, extra_headers)
 }
 
+/// A response to `req` with no body. Its To tag is `req.to_tag`, so that every
+/// response the runtime makes for one request belongs to the same dialog.
 pub(super) fn build_wire_synthetic_response_wire(
     req: &SipRequestWire,
     status: u16,
-    reason: &str,
-    add_to_tag: bool,
     extra_headers: &[(&str, &str)],
 ) -> SipResponseWire {
-    let mut headers = Vec::new();
-    for (name, val) in &req.headers {
-        let name_trim = name.trim();
-        let val_trim = val.trim();
-        if name_trim.eq_ignore_ascii_case("Via")
-            || name_trim.eq_ignore_ascii_case("v")
-            || name_trim.eq_ignore_ascii_case("From")
-            || name_trim.eq_ignore_ascii_case("f")
-            || name_trim.eq_ignore_ascii_case("Call-ID")
-            || name_trim.eq_ignore_ascii_case("i")
-            || name_trim.eq_ignore_ascii_case("CSeq")
-        {
-            headers.push((name_trim.to_string(), val_trim.to_string()));
-        } else if name_trim.eq_ignore_ascii_case("To") || name_trim.eq_ignore_ascii_case("t") {
-            let to_val = if add_to_tag && !val_trim.to_ascii_lowercase().contains(";tag=") {
-                let tag_rand = crate::asyncrt::rng("sip.totag").next_u64();
-                format!("{val_trim};tag={tag_rand:08x}")
-            } else {
-                val_trim.to_string()
+    let mut response = SipResponseWire {
+        status,
+        reason: String::new(),
+        headers: extra_headers
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect(),
+        body: Vec::new(),
+    };
+    complete_response(&mut response, req);
+    response
+}
+
+/// Add what every response must repeat from its request (RFC 3261 §8.2.6.2) and
+/// `response` does not have. `new SipResponse(200)` starts without any of it.
+pub(super) fn complete_response(response: &mut SipResponseWire, req: &SipRequestWire) {
+    let mut repeated = Vec::new();
+    for (full, name) in [
+        ("via", "Via"),
+        ("from", "From"),
+        ("to", "To"),
+        ("call-id", "Call-ID"),
+        ("cseq", "CSeq"),
+    ] {
+        if header(&response.headers, full).is_some() {
+            continue;
+        }
+        for value in header_values(&req.headers, full) {
+            let value = match &req.to_tag {
+                Some(tag) if full == "to" && response.status > 100 => with_tag(value, tag),
+                _ => value.to_string(),
             };
-            headers.push(("To".to_string(), to_val));
+            repeated.push((name.to_string(), value));
+            if full != "via" {
+                break;
+            }
         }
     }
-    for (k, v) in extra_headers {
-        headers.push(((*k).to_string(), (*v).to_string()));
-    }
-    SipResponseWire {
-        status,
-        reason: reason.to_string(),
-        headers,
-        body: Vec::new(),
+    response.headers.splice(0..0, repeated);
+}
+
+fn with_tag(value: &str, tag: &str) -> String {
+    match tag_param(value) {
+        Some(_) => value.to_string(),
+        None => format!("{value};tag={tag}"),
     }
 }
 
 pub(super) fn build_wire_synthetic_response(
     req: &SipRequestWire,
     status: u16,
-    add_to_tag: bool,
     extra_headers: &[(&str, &str)],
 ) -> Vec<u8> {
-    let wire = build_wire_synthetic_response_wire(req, status, "", add_to_tag, extra_headers);
+    let wire = build_wire_synthetic_response_wire(req, status, extra_headers);
     serialize_wire_response(&wire)
         .unwrap_or_else(|_| format!("SIP/2.0 {status}\r\nContent-Length: 0\r\n\r\n").into_bytes())
 }
 
-pub(super) fn build_ack_for_non_2xx(invite_bytes: &[u8], resp_bytes: &[u8]) -> Option<Vec<u8>> {
-    let Ok(ParsedSipMessage::Request(inv_req)) = parse_wire_message(invite_bytes) else {
-        return None;
-    };
-    let resp_to = if let Ok(ParsedSipMessage::Response(res)) = parse_wire_message(resp_bytes) {
-        res.headers.iter().find_map(|(name, val)| {
-            let trimmed = name.trim();
-            if trimmed.eq_ignore_ascii_case("To") || trimmed.eq_ignore_ascii_case("t") {
-                Some(val.trim().to_string())
-            } else {
-                None
-            }
-        })
-    } else {
-        None
-    };
-
-    let mut headers = Vec::new();
-    let mut took_first_via = false;
-    for (name, val) in &inv_req.headers {
-        let name_trim = name.trim();
-        let val_trim = val.trim();
-        if name_trim.eq_ignore_ascii_case("Via") || name_trim.eq_ignore_ascii_case("v") {
-            if !took_first_via {
-                headers.push(("Via".to_string(), val_trim.to_string()));
-                took_first_via = true;
-            }
-        } else if name_trim.eq_ignore_ascii_case("From") || name_trim.eq_ignore_ascii_case("f") {
-            headers.push(("From".to_string(), val_trim.to_string()));
-        } else if name_trim.eq_ignore_ascii_case("To") || name_trim.eq_ignore_ascii_case("t") {
-            headers.push((
-                "To".to_string(),
-                resp_to.clone().unwrap_or_else(|| val_trim.to_string()),
-            ));
-        } else if name_trim.eq_ignore_ascii_case("Call-ID") || name_trim.eq_ignore_ascii_case("i") {
-            headers.push(("Call-ID".to_string(), val_trim.to_string()));
-        } else if name_trim.eq_ignore_ascii_case("CSeq") {
-            let seq_num = val_trim.split_whitespace().next().unwrap_or("1");
-            headers.push(("CSeq".to_string(), format!("{seq_num} ACK")));
-        } else if name_trim.eq_ignore_ascii_case("Route") {
-            headers.push(("Route".to_string(), val_trim.to_string()));
-        }
-    }
-    headers.push(("Max-Forwards".to_string(), "70".to_string()));
-
-    let ack_wire = SipRequestWire {
-        method: "ACK".to_string(),
-        uri: inv_req.uri,
+fn runtime_request(method: &str, uri: &str, headers: Vec<(&str, String)>) -> SipRequestWire {
+    SipRequestWire {
+        method: method.to_string(),
+        uri: uri.to_string(),
         version: "SIP/2.0".to_string(),
-        headers,
-        body: Vec::new(),
-        tx_id: 0,
-    };
-    serialize_wire_request(&ack_wire).ok()
+        headers: headers
+            .into_iter()
+            .map(|(name, val)| (name.to_string(), val))
+            .collect(),
+        ..Default::default()
+    }
 }
+
+/// A request that shares the INVITE's Via branch: its CANCEL, or the ACK for a
+/// non-2xx (RFC 3261 §9.1, §17.1.1.3). It follows the INVITE's Route headers.
+fn build_invite_companion(invite: &SipRequestWire, method: &str, to: &str) -> SipRequestWire {
+    let from_invite = |full| header(&invite.headers, full).unwrap_or_default().to_string();
+    let cseq = extract_wire_call_id_and_cseq_num(&invite.headers).map_or(1, |(_, cseq)| cseq);
+    let mut headers = vec![
+        ("Via", from_invite("via")),
+        ("From", from_invite("from")),
+        ("To", to.to_string()),
+        ("Call-ID", from_invite("call-id")),
+        ("CSeq", format!("{cseq} {method}")),
+        ("Max-Forwards", "70".to_string()),
+    ];
+    for route in header_values(&invite.headers, "route") {
+        headers.push(("Route", route.to_string()));
+    }
+    runtime_request(method, &invite.uri, headers)
+}
+
+pub(super) fn build_ack_for_non_2xx(invite: &[u8], response: &[u8]) -> Option<Vec<u8>> {
+    let invite = parse_request(invite)?;
+    let response = parse_response(response)?;
+    let to = header(&response.headers, "to")?;
+    serialize_wire_request(&build_invite_companion(&invite, "ACK", to)).ok()
+}
+
+pub(super) fn build_cancel(invite: &[u8]) -> Option<SipRequestWire> {
+    let invite = parse_request(invite)?;
+    let to = header(&invite.headers, "to")?;
+    Some(build_invite_companion(&invite, "CANCEL", to))
+}
+
+/// One side of a call, enough to send a request inside it.
+struct Dialog<'a> {
+    call_id: &'a str,
+    local: String,
+    remote: &'a str,
+    remote_target: &'a str,
+    route_set: Vec<String>,
+}
+
+impl Dialog<'_> {
+    /// Returns the request, and where to send it when a route decides that.
+    fn request(
+        &self,
+        method: &str,
+        cseq: u32,
+        reason: Option<&str>,
+    ) -> (SipRequestWire, Option<String>) {
+        let routed = sip::route_request(&self.route_set, self.remote_target);
+        let mut headers = vec![
+            ("From", self.local.clone()),
+            ("To", self.remote.to_string()),
+            ("Call-ID", self.call_id.to_string()),
+            ("CSeq", format!("{cseq} {method}")),
+            ("Max-Forwards", "70".to_string()),
+        ];
+        headers.extend(routed.routes.into_iter().map(|route| ("Route", route)));
+        headers.extend(reason.map(|reason| ("Reason", reason.to_string())));
+        (
+            runtime_request(method, &routed.request_uri, headers),
+            routed.next_hop,
+        )
+    }
+}
+
+/// The ACK and BYE that end a call which was answered but is not wanted.
+pub(super) struct Hangup {
+    pub(super) ack: SipRequestWire,
+    pub(super) bye: SipRequestWire,
+    pub(super) next_hop: Option<String>,
+}
+
+/// Hang up on the 2xx `response` to our own `invite`.
+pub(super) fn build_answer_hangup(invite: &[u8], response: &[u8]) -> Option<Hangup> {
+    let invite = parse_request(invite)?;
+    let response = parse_response(response)?;
+    let (call_id, cseq) = extract_wire_call_id_and_cseq_num(&invite.headers)?;
+    let dialog = Dialog {
+        call_id: &call_id,
+        local: header(&invite.headers, "from")?.to_string(),
+        remote: header(&response.headers, "to")?,
+        remote_target: header(&response.headers, "contact").map_or(&*invite.uri, header_uri),
+        // The caller sees the recorded route in reverse (RFC 3261 §12.1.2).
+        route_set: header_values(&response.headers, "record-route")
+            .rev()
+            .map(str::to_string)
+            .collect(),
+    };
+    let (ack, next_hop) = dialog.request("ACK", cseq, None);
+    let (bye, _) = dialog.request("BYE", cseq.saturating_add(1), Some(CALL_NOT_WANTED));
+    Some(Hangup { ack, bye, next_hop })
+}
+
+const CALL_NOT_WANTED: &str = "SIP ;cause=487 ;text=\"Call no longer wanted\"";
+const RING_TIMEOUT: &str = "SIP ;cause=408 ;text=\"Ring timeout\"";
+const ACK_TIMEOUT: &str = "SIP ;cause=408 ;text=\"ACK timeout\"";
+const ANSWERED_TOO_LATE: &str = "SIP ;cause=487 ;text=\"Answered after the caller gave up\"";
+
+/// Why the runtime reports the end of a call to the Worker.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ending {
+    RingTimeout,
+    AckTimeout,
+    /// The Worker returned a 2xx that could not be sent any more.
+    AnsweredTooLate,
+}
+
+/// Our CSeq space in a call we answered is separate from the peer's, and the
+/// application may have used some of it. This is above anything it plausibly sent.
+const ACK_TIMEOUT_CSEQ: u32 = 1_000_000;
+
+/// The BYE to a caller who never acknowledged our 2xx to `invite`, and where a
+/// route says to send it.
+pub(super) fn build_ack_timeout_bye(
+    invite: &SipRequestWire,
+) -> Option<(SipRequestWire, Option<String>)> {
+    let to = header(&invite.headers, "to")?;
+    let from = header(&invite.headers, "from")?;
+    let dialog = Dialog {
+        call_id: header(&invite.headers, "call-id")?,
+        // A re-INVITE already has our tag.
+        local: invite.to_tag.as_ref().map_or(to.to_string(), |tag| with_tag(to, tag)),
+        remote: from,
+        remote_target: header_uri(header(&invite.headers, "contact").unwrap_or(from)),
+        route_set: header_values(&invite.headers, "record-route")
+            .map(str::to_string)
+            .collect(),
+    };
+    Some(dialog.request("BYE", ACK_TIMEOUT_CSEQ, Some(ACK_TIMEOUT)))
+}
+
+/// What the Worker sees when the runtime ends a call: the CANCEL or BYE that the
+/// caller would have sent.
+pub(super) fn build_synthetic_ending(invite: &SipRequestWire, ending: Ending) -> SipRequestWire {
+    let from_invite = |full| header(&invite.headers, full).unwrap_or_default().to_string();
+    let cseq = extract_wire_call_id_and_cseq_num(&invite.headers).map_or(1, |(_, cseq)| cseq);
+    let answered = ending != Ending::RingTimeout;
+    let (method, cseq, reason) = match ending {
+        Ending::RingTimeout => ("CANCEL", cseq, RING_TIMEOUT),
+        Ending::AckTimeout => ("BYE", cseq.saturating_add(1), ACK_TIMEOUT),
+        Ending::AnsweredTooLate => ("BYE", cseq.saturating_add(1), ANSWERED_TOO_LATE),
+    };
+    let to = match &invite.to_tag {
+        Some(tag) if answered => with_tag(&from_invite("to"), tag),
+        _ => from_invite("to"),
+    };
+    let mut request = runtime_request(
+        method,
+        &invite.uri,
+        vec![
+            ("Via", from_invite("via")),
+            ("From", from_invite("from")),
+            ("To", to),
+            ("Call-ID", from_invite("call-id")),
+            ("CSeq", format!("{cseq} {method}")),
+            ("Reason", reason.to_string()),
+        ],
+    );
+    request.synthetic = true;
+    request
+}
+
+fn parse_request(bytes: &[u8]) -> Option<SipRequestWire> {
+    match parse_wire_message(bytes) {
+        Ok(ParsedSipMessage::Request(request)) => Some(request),
+        _ => None,
+    }
+}
+
+fn parse_response(bytes: &[u8]) -> Option<SipResponseWire> {
+    match parse_wire_message(bytes) {
+        Ok(ParsedSipMessage::Response(response)) => Some(response),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Header helpers
+// ---------------------------------------------------------------------------
 
 pub(super) fn parse_via_host_port(hp: &str) -> (String, Option<u16>) {
     if let Some(rest) = hp.strip_prefix('[') {
@@ -532,72 +755,53 @@ pub(super) fn parse_via_host_port(hp: &str) -> (String, Option<u16>) {
     }
 }
 
-pub(super) fn extract_wire_via_details(headers: &[(String, String)]) -> (String, Option<u16>, bool, String) {
-    let mut sent_by_host = "127.0.0.1".to_string();
-    let mut sent_by_port = None;
-    let mut has_rport = false;
-    let mut branch = String::new();
-
-    for (name, val) in headers {
-        let trimmed = name.trim();
-        if trimmed.eq_ignore_ascii_case("via") || trimmed.eq_ignore_ascii_case("v") {
-            // Multiple Via values may be comma-separated; inspect the top-most Via entry.
-            let first = val.split(',').next().unwrap_or(val).trim();
-            if let Some(semi) = first.find(';') {
-                let params = &first[semi..];
-                has_rport = params.split(';').any(|p| {
-                    let t = p.trim();
-                    t.eq_ignore_ascii_case("rport")
-                        || t.to_ascii_lowercase().starts_with("rport=")
-                });
-                for param in params.split(';') {
-                    if let Some((k, v)) = param.split_once('=') {
-                        if k.trim().eq_ignore_ascii_case("branch") {
-                            branch = v.trim().to_string();
-                        }
-                    }
-                }
-                let host_port_part = &first[..semi];
-                if let Some(last_space) = host_port_part.rfind(' ') {
-                    let hp = host_port_part[last_space + 1..].trim();
-                    (sent_by_host, sent_by_port) = parse_via_host_port(hp);
-                }
-            } else if let Some(last_space) = first.rfind(' ') {
-                let hp = first[last_space + 1..].trim();
-                (sent_by_host, sent_by_port) = parse_via_host_port(hp);
-            }
-            break;
-        }
-    }
-
-    if branch.is_empty() {
-        branch = "default-branch".to_string();
-    }
-
-    (sent_by_host, sent_by_port, has_rport, branch)
+/// The parts of a request's top Via that decide its transaction and response path.
+pub(super) struct TopVia {
+    pub(super) host: String,
+    pub(super) port: Option<u16>,
+    pub(super) has_rport: bool,
+    /// Empty when the sender gave none, as RFC 2543 clients may.
+    pub(super) branch: String,
 }
 
-pub(super) fn apply_wire_via_fixup(headers: &mut [(String, String)], fixup: &sip::ViaFixup) {
-    for (name, val) in headers.iter_mut() {
-        let trimmed = name.trim();
-        if trimmed.eq_ignore_ascii_case("via") || trimmed.eq_ignore_ascii_case("v") {
-            let mut s = val.trim().to_string();
-            if let Some(rec) = fixup.received {
-                s.push_str(&format!(";received={rec}"));
-            }
-            if let Some(rp) = fixup.rport {
-                if s.contains(";rport=") {
-                    // already has value
-                } else if s.contains(";rport") {
-                    s = s.replace(";rport", &format!(";rport={rp}"));
-                } else {
-                    s.push_str(&format!(";rport={rp}"));
-                }
-            }
-            *val = s;
-            break;
-        }
+pub(super) fn top_via(headers: &[(String, String)]) -> TopVia {
+    let via = header(headers, "via").unwrap_or_default();
+    let mut parts = via.split(';');
+    let sent_by = parts.next().unwrap_or_default().trim();
+    let (host, port) = parse_via_host_port(sent_by.rsplit(char::is_whitespace).next().unwrap_or_default());
+    TopVia {
+        host,
+        port,
+        has_rport: parts.any(|param| is_param(param, "rport")),
+        branch: extract_branch_param(via).unwrap_or_default(),
     }
+}
+
+fn is_param(param: &str, name: &str) -> bool {
+    param
+        .split('=')
+        .next()
+        .is_some_and(|found| found.trim().eq_ignore_ascii_case(name))
+}
+
+/// Record where the request really came from in its top Via. Values the sender
+/// wrote are dropped, because responses are routed by them.
+pub(super) fn apply_wire_via_fixup(headers: &mut [(String, String)], fixup: &sip::ViaFixup) {
+    let Some((_, via)) = headers.iter_mut().find(|(name, _)| is_header(name, "via")) else {
+        return;
+    };
+    let mut fixed: Vec<String> = via
+        .split(';')
+        .filter(|param| !is_param(param, "received") && !is_param(param, "rport"))
+        .map(|param| param.trim().to_string())
+        .collect();
+    if let Some(received) = fixup.received {
+        fixed.push(format!("received={received}"));
+    }
+    if let Some(rport) = fixup.rport {
+        fixed.push(format!("rport={rport}"));
+    }
+    *via = fixed.join(";");
 }
 
 pub(super) fn extract_branch_param(via_value: &str) -> Option<String> {
@@ -615,15 +819,7 @@ pub(super) fn extract_branch_param(via_value: &str) -> Option<String> {
 }
 
 pub(super) fn extract_wire_via_branch(headers: &[(String, String)]) -> Option<String> {
-    for (name, value) in headers {
-        let trimmed = name.trim();
-        if trimmed.eq_ignore_ascii_case("via") || trimmed.eq_ignore_ascii_case("v") {
-            if let Some(b) = extract_branch_param(value) {
-                return Some(b);
-            }
-        }
-    }
-    None
+    header(headers, "via").and_then(extract_branch_param)
 }
 
 pub(super) fn decimal_digits(mut n: usize) -> usize {
@@ -655,42 +851,19 @@ pub(super) fn estimate_wire_request_len(wire: &SipRequestWire) -> usize {
     len + 2 + wire.body.len()
 }
 
+/// The branch and CSeq method that match a response to its transaction.
 pub(super) fn extract_wire_response_keys(headers: &[(String, String)]) -> (String, String) {
-    let mut branch = String::new();
-    let mut cseq_method = String::new();
-
-    for (name, val) in headers {
-        let trimmed = name.trim();
-        if trimmed.eq_ignore_ascii_case("via") || trimmed.eq_ignore_ascii_case("v") {
-            if branch.is_empty() {
-                if let Some(b) = extract_branch_param(val) {
-                    branch = b;
-                }
-            }
-        } else if trimmed.eq_ignore_ascii_case("cseq") {
-            if let Some(last_space) = val.trim().rfind(char::is_whitespace) {
-                cseq_method = val.trim()[last_space + 1..].trim().to_ascii_uppercase();
-            }
-        }
-    }
-
-    (branch, cseq_method)
+    let method = header(headers, "cseq")
+        .and_then(|cseq| cseq.split_whitespace().nth(1))
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    (extract_wire_via_branch(headers).unwrap_or_default(), method)
 }
 
-pub(super) fn extract_wire_call_id_and_cseq_num(headers: &[(String, String)]) -> Option<(String, u32)> {
-    let mut call_id: Option<String> = None;
-    let mut cseq_num: Option<u32> = None;
-    for (name, val) in headers {
-        let trimmed = name.trim();
-        if trimmed.eq_ignore_ascii_case("call-id") || trimmed.eq_ignore_ascii_case("i") {
-            if call_id.is_none() {
-                call_id = Some(val.trim().to_string());
-            }
-        } else if trimmed.eq_ignore_ascii_case("cseq") && cseq_num.is_none() {
-            if let Some(num_str) = val.split_whitespace().next() {
-                cseq_num = num_str.parse::<u32>().ok();
-            }
-        }
-    }
-    Some((call_id?, cseq_num?))
+pub(super) fn extract_wire_call_id_and_cseq_num(
+    headers: &[(String, String)],
+) -> Option<(String, u32)> {
+    let call_id = header(headers, "call-id")?.to_string();
+    let cseq = header(headers, "cseq")?.split_whitespace().next()?.parse().ok()?;
+    Some((call_id, cseq))
 }

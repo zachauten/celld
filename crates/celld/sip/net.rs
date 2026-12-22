@@ -2,22 +2,22 @@
 
 //! SIP sockets: UDP receive loops, TCP connections, and outbound writes.
 
-use super::SipCommand;
+use super::{SipAdvertise, SipCommand};
 use anyhow::{Context, Result};
 use bytes::BytesMut;
-use celld_logic::sip::{self, FrameDecision, ResponseTarget, SipTransport};
+use celld_logic::sip::{self, FrameDecision, RequestTarget, ResponseTarget, SipTransport};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::mpsc;
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
 type TcpWriterMap = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<Vec<u8>>>>>;
-type UdpSocketPool = Arc<std::sync::Mutex<Vec<(SocketAddr, Arc<UdpSocket>)>>>;
+type UdpSocketPool = Arc<Mutex<Vec<(SocketAddr, Arc<UdpSocket>)>>>;
 
 /// Shared handles to every SIP socket on this node.
 #[derive(Clone)]
@@ -26,6 +26,7 @@ pub(super) struct SipNet {
     pub(super) udp_pool: UdpSocketPool,
     pub(super) tcp_writers: TcpWriterMap,
     pub(super) peer_conns: Arc<Mutex<HashMap<SocketAddr, u64>>>,
+    pub(super) advertise: Option<SipAdvertise>,
 }
 
 pub(super) fn spawn_udp_recv_loop(
@@ -122,47 +123,42 @@ impl SipNet {
         pool.get(idx).cloned().unwrap_or_else(|| pool[0].clone())
     }
 
-    pub(super) fn resolve_tx_udp_socket(
-        &self,
-        tx_id: u64,
-        target: &ResponseTarget,
-        tx_udp_sock: &HashMap<u64, usize>,
-        peer_udp_sock: &HashMap<SocketAddr, usize>,
-    ) -> Arc<UdpSocket> {
-        if let Some(&idx) = tx_udp_sock.get(&tx_id) {
-            return self.udp_socket(idx).1;
-        }
-        if let ResponseTarget::Datagram(addr) = target {
-            if let Some(&idx) = peer_udp_sock.get(addr) {
-                return self.udp_socket(idx).1;
-            }
-            let pool = self.udp_pool.lock().unwrap();
-            if let Some((_, sock)) = pool
-                .iter()
-                .find(|(local, _)| local.is_ipv6() == addr.is_ipv6())
-            {
-                return sock.clone();
+    /// The `host:port` that `remote` should use to reach the socket bound to `bound`.
+    pub(super) fn advertised(&self, bound: SocketAddr, remote: IpAddr) -> String {
+        if let Some(advertise) = &self.advertise {
+            // An address of the other family is no use to this peer.
+            if advertise.ip().is_none_or(|ip| ip.is_ipv6() == remote.is_ipv6()) {
+                return advertise.host_port(bound.port());
             }
         }
-        self.udp_socket(0).1
+        if !bound.ip().is_unspecified() {
+            return bound.to_string();
+        }
+        let ip = probe_local_ip_for_remote(remote).unwrap_or(match remote {
+            IpAddr::V4(_) => std::net::Ipv4Addr::LOCALHOST.into(),
+            IpAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+        });
+        SocketAddr::new(ip, bound.port()).to_string()
     }
 
+    /// Send a response. `udp` is the socket that received the request, so that a
+    /// phone behind NAT accepts the reply.
     pub(super) fn send_response(&self, target: ResponseTarget, bytes: Vec<u8>, udp: Arc<UdpSocket>) {
-        let writers = self.tcp_writers.clone();
-        crate::asyncrt::spawn(async move {
-            match target {
-                ResponseTarget::Datagram(addr) => {
-                    let _ = udp.send_to(&bytes, addr).await;
-                }
-                ResponseTarget::SameConnection(conn_id) => {
-                    let tx = writers.lock().await.get(&conn_id).cloned();
-                    if let Some(tx) = tx {
-                        let _ = tx.send(bytes);
-                    }
-                }
+        match target {
+            ResponseTarget::Datagram(addr) => send_datagram(udp, bytes, addr),
+            ResponseTarget::SameConnection(conn_id) => {
+                self.write_tcp(conn_id, bytes);
             }
-        })
-        .detach();
+        }
+    }
+
+    /// Queue bytes on an open connection, in call order. Returns them if it is closed.
+    fn write_tcp(&self, conn_id: u64, bytes: Vec<u8>) -> Option<Vec<u8>> {
+        let writers = self.tcp_writers.lock().unwrap();
+        let Some(writer) = writers.get(&conn_id) else {
+            return Some(bytes);
+        };
+        writer.send(bytes).err().map(|unsent| unsent.0)
     }
 
     fn spawn_tcp_connection(
@@ -172,6 +168,7 @@ impl SipNet {
         initial_write: Option<Vec<u8>>,
     ) -> u64 {
         let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
+        let local_ip = stream.local_addr().ok().map(|addr| addr.ip());
         let (mut read_half, mut write_half) = stream.into_split();
         let (write_tx, mut write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         if let Some(bytes) = initial_write {
@@ -187,11 +184,10 @@ impl SipNet {
         })
         .detach();
 
+        self.tcp_writers.lock().unwrap().insert(conn_id, write_tx);
+        self.peer_conns.lock().unwrap().insert(source, conn_id);
         let net = self.clone();
         crate::asyncrt::spawn(async move {
-            net.tcp_writers.lock().await.insert(conn_id, write_tx);
-            net.peer_conns.lock().await.insert(source, conn_id);
-
             let mut buffer = BytesMut::with_capacity(8192);
             let max_bytes = 65535;
             let mut temp = [0u8; 4096];
@@ -213,6 +209,7 @@ impl SipNet {
                                 conn_id,
                                 bytes,
                                 source,
+                                local_ip,
                             };
                             if net.cmd_tx.send(message).is_err() {
                                 break 'read;
@@ -222,51 +219,93 @@ impl SipNet {
                     }
                 }
             }
-            net.tcp_writers.lock().await.remove(&conn_id);
-            net.peer_conns.lock().await.remove(&source);
-            let _ = net.cmd_tx.send(SipCommand::TcpClosed { conn_id });
+            net.tcp_writers.lock().unwrap().remove(&conn_id);
+            // A newer connection to the same peer keeps its own entry.
+            let mut peers = net.peer_conns.lock().unwrap();
+            if peers.get(&source) == Some(&conn_id) {
+                peers.remove(&source);
+            }
         })
         .detach();
 
         conn_id
     }
 
-    /// Resolve `target` and write one request, reusing an open TCP connection if there is one.
-    pub(super) fn send_request(&self, target: sip::RequestTarget, payload: Vec<u8>) {
-        let net = self.clone();
-        crate::asyncrt::spawn(async move {
-            let Some(dest) = resolve_host(&target.host, target.port).await else {
-                return;
-            };
-            match target.transport {
-                SipTransport::Udp => {
-                    if let Ok((_, udp)) = net.outbound_udp(dest.is_ipv6()) {
-                        let _ = udp.send_to(&payload, dest).await;
-                    }
-                }
-                SipTransport::Tcp => {
-                    let conn_id = net.peer_conns.lock().await.get(&dest).copied();
-                    if let Some(cid) = conn_id {
-                        let tx = net.tcp_writers.lock().await.get(&cid).cloned();
-                        if let Some(tx) = tx {
-                            if tx.send(payload.clone()).is_ok() {
-                                return;
-                            }
+    /// Write one request, reusing an open TCP connection if there is one.
+    /// `target` must already be resolved to an address.
+    pub(super) fn send_request(&self, target: &RequestTarget, payload: Vec<u8>) {
+        let Some(dest) = target_addr(target) else {
+            tracing::warn!(host = %target.host, "SIP request target is not an address");
+            return;
+        };
+        match target.transport {
+            SipTransport::Udp => match self.outbound_udp(dest.is_ipv6()) {
+                Ok((_, udp)) => send_datagram(udp, payload, dest),
+                Err(err) => tracing::warn!(%dest, %err, "no SIP UDP socket for this destination"),
+            },
+            SipTransport::Tcp => {
+                let open = self.peer_conns.lock().unwrap().get(&dest).copied();
+                let unsent = match open {
+                    Some(conn_id) => self.write_tcp(conn_id, payload),
+                    None => Some(payload),
+                };
+                let Some(payload) = unsent else {
+                    return;
+                };
+                let net = self.clone();
+                crate::asyncrt::spawn(async move {
+                    match TcpStream::connect(dest).await {
+                        Ok(stream) => {
+                            net.spawn_tcp_connection(stream, dest, Some(payload));
                         }
+                        Err(err) => tracing::warn!(%dest, %err, "SIP TCP connect failed"),
                     }
-                    if let Ok(stream) = TcpStream::connect(dest).await {
-                        net.spawn_tcp_connection(stream, dest, Some(payload));
-                    }
-                }
+                })
+                .detach();
             }
-        })
-        .detach();
+        }
     }
 }
 
-async fn resolve_host(host: &str, port: u16) -> Option<SocketAddr> {
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return Some(SocketAddr::new(ip, port));
+/// Send now if the socket has room, so that messages leave in the order they were
+/// produced. Only a full socket buffer costs a task.
+fn send_datagram(udp: Arc<UdpSocket>, bytes: Vec<u8>, addr: SocketAddr) {
+    match udp.try_send_to(&bytes, addr) {
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            crate::asyncrt::spawn(async move {
+                let _ = udp.send_to(&bytes, addr).await;
+            })
+            .detach();
+        }
+        Err(err) => tracing::debug!(%addr, %err, "SIP UDP send failed"),
+        Ok(_) => {}
     }
-    tokio::net::lookup_host((host, port)).await.ok()?.next()
+}
+
+/// The address of a target whose host is already an IP address.
+pub(super) fn target_addr(target: &RequestTarget) -> Option<SocketAddr> {
+    let ip = target.host.parse::<IpAddr>().ok()?;
+    Some(SocketAddr::new(ip, target.port))
+}
+
+pub(super) async fn resolve_host(host: &str, port: u16) -> Result<IpAddr> {
+    tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("resolve SIP host {host:?}"))?
+        .next()
+        .map(|addr| addr.ip())
+        .with_context(|| format!("SIP host {host:?} has no address"))
+}
+
+/// The local address that packets to `remote` leave from. Connecting a UDP socket
+/// picks a route without sending anything.
+fn probe_local_ip_for_remote(remote: IpAddr) -> Option<IpAddr> {
+    let any: SocketAddr = match remote {
+        IpAddr::V4(_) => SocketAddr::from(([0u8, 0, 0, 0], 0)),
+        IpAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
+    };
+    let socket = std::net::UdpSocket::bind(any).ok()?;
+    socket.connect(SocketAddr::new(remote, 9)).ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_unspecified()).then_some(ip)
 }

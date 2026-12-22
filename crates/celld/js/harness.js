@@ -4338,6 +4338,8 @@ const __stubLift = (value, allowCapabilities = true, originals) => {
         ra: v.remoteAddress,
         t: v.txId,
         p: v.peer,
+        tt: v._toTag,
+        sy: v.synthetic,
       };
     } else if (__celld.SipResponse && v instanceof __celld.SipResponse) {
       marker = {
@@ -4551,6 +4553,8 @@ const __stubRevive = (value) => {
         remoteAddress: v.ra,
         txId: v.t,
         peer: v.p,
+        toTag: v.tt,
+        synthetic: v.sy,
       });
     }
     const sipRes = v["__celld$sipres"];
@@ -5666,6 +5670,8 @@ __celld.__dispatchEntrypointSip = async (name, reqJson, peerJson, bodyBytes) => 
     remoteAddress: peer ? peer.remoteAddress : "127.0.0.1:5060",
     txId: reqObj.tx_id,
     peer,
+    toTag: reqObj.to_tag,
+    synthetic: reqObj.synthetic,
   });
   return await __dispatchEntrypointMethodInCurrentEvent(name, "sip", req);
 };

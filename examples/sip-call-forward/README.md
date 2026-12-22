@@ -2,6 +2,8 @@
 
 This example implements a stateful SIP Back-to-Back User Agent (B2BUA) using `celld`'s native `celld:sip` module and Durable Objects. It accepts inbound calls from a SIP phone or `sipp`, forwards them to a downstream SIP server (such as a local Asterisk echo server), passes SDP offers and answers through verbatim so RTP audio flows directly peer-to-peer, and supports SIP Digest authentication (`401` / `407`) as well as bidirectional `BYE`, re-`INVITE`, and `INFO` (DTMF).
 
+The caller hears the target's own ringing, because `180` and `183` responses are passed on. When the caller hangs up first, the target's phone stops ringing. Each leg is a `SipDialog`, saved in the Durable Object so the call outlives an eviction.
+
 ## Configuration
 
 Variables can be set in `wrangler.jsonc` or in a local `.dev.vars` file for `celld dev`:

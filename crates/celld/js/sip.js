@@ -28,6 +28,8 @@
   const _encoder = new TextEncoder();
   const _decoder = new TextDecoder();
 
+  const DIALOG_METHODS = new Set(["INVITE", "SUBSCRIBE", "REFER", "NOTIFY"]);
+
   class SipHeaders {
     constructor(init) {
       this.__celldHost = _noClone;
@@ -169,6 +171,10 @@
       this.remoteAddress = init.remoteAddress || "127.0.0.1:5060";
       this.txId = init.txId || 0;
       this.peer = init.peer;
+      // The tag for the To header of every response, when the request has none.
+      this._toTag = init.toTag || undefined;
+      // Set by the runtime alone, when it reports the end of a call itself.
+      this.synthetic = init.synthetic === true;
     }
 
     get body() {
@@ -218,6 +224,8 @@
     }
 
     async respond(response) {
+      // The runtime has already answered these, so there is nothing left to send.
+      if (this.synthetic || (!this.txId && this.method === "CANCEL")) return;
       if (!this.txId) {
         throw new Error("Cannot respond to request with no transaction ID");
       }
@@ -280,16 +288,11 @@
         // 3. To (add tag for non-100 if none exists)
         if (!this.headers.has("to") && req.headers.has("to")) {
           let toVal = req.headers.get("to");
-          if (this.status !== 100 && !toVal.toLowerCase().includes(";tag=")) {
-            const randBytes = new Uint8Array(4);
-            if (globalThis.crypto && crypto.getRandomValues) {
-              crypto.getRandomValues(randBytes);
-            }
-            const randomTag = Array.from(
-              randBytes,
-              (b) => b.toString(16).padStart(2, "0")
-            ).join("");
-            toVal += `;tag=${randomTag}`;
+          // Only what follows the brackets belongs to the header.
+          const params = toVal.slice(toVal.lastIndexOf(">") + 1);
+          if (this.status !== 100 && !/;\s*tag\s*=/i.test(params)) {
+            req._toTag ??= generateHex(4);
+            toVal += `;tag=${req._toTag}`;
           }
           this.headers.set("To", toVal);
         }
@@ -300,6 +303,16 @@
         // 5. CSeq
         if (!this.headers.has("cseq") && req.headers.has("cseq")) {
           this.headers.set("CSeq", req.headers.get("cseq"));
+        }
+        // 6. The recorded route, when this response can create a dialog
+        // (RFC 3261 Section 12.1.1). Without it, later requests skip the proxies.
+        if (
+          status > 100 && status < 300 && DIALOG_METHODS.has(req.method) &&
+          !this.headers.has("record-route")
+        ) {
+          for (const route of req.headers.getAll("record-route")) {
+            this.headers.append("Record-Route", route);
+          }
         }
       }
     }
@@ -337,6 +350,8 @@
     switch (status) {
       case 100: return "Trying";
       case 180: return "Ringing";
+      case 181: return "Call Is Being Forwarded";
+      case 182: return "Queued";
       case 183: return "Session Progress";
       case 200: return "OK";
       case 202: return "Accepted";
@@ -346,8 +361,11 @@
       case 404: return "Not Found";
       case 405: return "Method Not Allowed";
       case 408: return "Request Timeout";
+      case 480: return "Temporarily Unavailable";
+      case 481: return "Call/Transaction Does Not Exist";
       case 486: return "Busy Here";
       case 487: return "Request Terminated";
+      case 488: return "Not Acceptable Here";
       case 500: return "Server Internal Error";
       case 501: return "Not Implemented";
       case 503: return "Service Unavailable";
@@ -579,24 +597,8 @@
     return `Digest ${parts.join(", ")}`;
   }
 
-  async function _sendOnce(request, options = {}) {
-    const rawReq = {
-      method: request.method,
-      uri: request.uri,
-      version: "SIP/2.0",
-      headers: [...request.headers],
-    };
-    const framed = await __sip_send(
-      JSON.stringify(rawReq),
-      options.destination || null,
-      options.transport || null,
-      request._bodyBytes
-    );
-    const metaLen = new DataView(
-      framed.buffer,
-      framed.byteOffset,
-      4
-    ).getUint32(0, true);
+  function parseFramedResponse(framed) {
+    const metaLen = new DataView(framed.buffer, framed.byteOffset, 4).getUint32(0, true);
     const meta = JSON.parse(_decoder.decode(framed.subarray(4, 4 + metaLen)));
     return new SipResponse(meta.status, {
       reason: meta.reason,
@@ -605,12 +607,66 @@
     });
   }
 
+  async function _sendOnce(request, options, ringTimeoutMs) {
+    const { signal, onProvisional } = options;
+    signal?.throwIfAborted();
+    const id = __sip_send_open();
+    // The abort can come from another event, such as the caller's CANCEL. It only
+    // wakes the read below, so this function goes on in the event that sent the
+    // request.
+    const cancel = () => __sip_send_cancel(id);
+    signal?.addEventListener("abort", cancel, { once: true });
+    let finished = false;
+    try {
+      const rawReq = {
+        method: request.method,
+        uri: request.uri,
+        version: "SIP/2.0",
+        headers: [...request.headers],
+      };
+      await __sip_send_start(
+        id,
+        JSON.stringify(rawReq),
+        request._bodyBytes,
+        options.destination || null,
+        options.transport || null,
+        ringTimeoutMs ?? null,
+      );
+      while (true) {
+        const response = parseFramedResponse(await __sip_send_next(id));
+        signal?.throwIfAborted();
+        if (response.status >= 200) {
+          finished = true;
+          return response;
+        }
+        await onProvisional?.(response);
+      }
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (/ timed out$/.test(error?.message)) {
+        throw new DOMException(error.message, "TimeoutError");
+      }
+      throw error;
+    } finally {
+      signal?.removeEventListener("abort", cancel);
+      // On any other way out, nobody is left to take the call.
+      if (!finished) cancel();
+      __sip_send_finish(id);
+    }
+  }
+
   async function send(request, options = {}) {
     if (!(request instanceof SipRequest)) {
       throw new TypeError("send() expects a SipRequest instance");
     }
-    const res = await _sendOnce(request, options);
-    const auth = options?.auth;
+    options ??= {};
+    const ringTimeoutMs = options.ringTimeoutMs;
+    if (ringTimeoutMs !== undefined && !(ringTimeoutMs > 0 && Number.isFinite(ringTimeoutMs))) {
+      throw new TypeError("ringTimeoutMs must be a positive number");
+    }
+    const started = Date.now();
+    const res = await _sendOnce(request, options, ringTimeoutMs);
+    const auth = options.auth;
     const username = auth?.username ?? auth?.user;
     const password = auth?.password;
     if ((res.status === 401 || res.status === 407) && username && password) {
@@ -627,6 +683,8 @@
       });
       if (headerValue) {
         const retryHeaders = new SipHeaders(request.headers);
+        // A new transaction needs a new branch, so let the runtime add its own Via.
+        retryHeaders.delete("Via");
         const cseqRaw = retryHeaders.get("CSeq");
         if (cseqRaw) {
           const nextCSeq = extractCSeqNumber(cseqRaw) + 1;
@@ -641,7 +699,11 @@
           transport: request.transport,
           remoteAddress: request.remoteAddress,
         });
-        return await _sendOnce(retryReq, options);
+        // The phone rings for this attempt, but the caller has waited since the first.
+        const left = ringTimeoutMs === undefined
+          ? undefined
+          : Math.max(1, ringTimeoutMs - (Date.now() - started));
+        return await _sendOnce(retryReq, options, left);
       }
     }
     return res;
@@ -658,6 +720,9 @@
       this.localCSeq = Number.isInteger(state.localCSeq) ? state.localCSeq : 0;
       this.inviteCSeq = Number.isInteger(state.inviteCSeq) ? state.inviteCSeq : 1;
       this.contactHost = state.contactHost ? String(state.contactHost) : "";
+      // Dialogs saved before this field existed have no route set.
+      this.routeSet = Array.isArray(state.routeSet) ? state.routeSet.map(String) : [];
+      this.remoteCSeq = Number.isInteger(state.remoteCSeq) ? state.remoteCSeq : null;
     }
 
     static generateTag(prefix = "celld") {
@@ -690,6 +755,8 @@
         localCSeq: 0,
         inviteCSeq: extractCSeqNumber(request.headers.get("CSeq")),
         contactHost: request.peer?.localAddress || "",
+        routeSet: request.headers.getAll("Record-Route"),
+        remoteCSeq: extractCSeqNumber(request.headers.get("CSeq")),
       });
     }
 
@@ -723,6 +790,8 @@
         localCSeq: inviteCSeq,
         inviteCSeq,
         contactHost: "",
+        // The caller sees the recorded route in reverse (RFC 3261 Section 12.1.2).
+        routeSet: response.headers.getAll("Record-Route").reverse(),
       });
     }
 
@@ -744,7 +813,16 @@
         localCSeq: this.localCSeq,
         inviteCSeq: this.inviteCSeq,
         contactHost: this.contactHost,
+        routeSet: [...this.routeSet],
+        remoteCSeq: this.remoteCSeq,
       };
+    }
+
+    // The first route, if it is a strict router (RFC 3261 Section 12.2.1.1).
+    // `route_request()` in crates/logic/sip.rs has the same rules.
+    _strictRoute() {
+      const first = SipUri.parse(this.routeSet[0]);
+      return first && !("lr" in first.uriParams) ? first : null;
     }
 
     createRequest(method, init = {}) {
@@ -775,7 +853,15 @@
           headers.set(k, v);
         }
       }
-      const targetUri = init?.uri || this.remoteTarget;
+      let targetUri = init?.uri || this.remoteTarget;
+      if (this.routeSet.length > 0 && !headers.has("Route")) {
+        const strict = this._strictRoute();
+        const routes = strict
+          ? [...this.routeSet.slice(1), `<${targetUri}>`]
+          : this.routeSet;
+        for (const route of routes) headers.append("Route", route);
+        if (strict) targetUri = strict.uri;
+      }
       return new SipRequest(m, targetUri, {
         headers,
         body: init?.body,
@@ -785,10 +871,15 @@
     async send(method, init = {}, sendOptions = {}) {
       const m = String(method || "").toUpperCase();
       const req = this.createRequest(m, init);
+      // With a route set the first route decides both. The runtime reads it from
+      // the Route header, except that a strict router is not listed there.
+      const routed = this.routeSet.length > 0;
       const opts = {
         ...(sendOptions || {}),
-        destination: sendOptions?.destination ?? (this.destination || undefined),
-        transport: sendOptions?.transport ?? (this.transport || undefined),
+        destination: sendOptions?.destination ??
+          ((routed ? this._strictRoute()?.uri : this.destination) || undefined),
+        transport: sendOptions?.transport ??
+          ((routed ? undefined : this.transport) || undefined),
       };
       const res = await send(req, opts);
       const resCSeq = res.headers.get("CSeq");
