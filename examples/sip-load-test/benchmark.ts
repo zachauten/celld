@@ -786,7 +786,7 @@ async function main() {
     // 2. Write .dev.vars so the Worker/DO knows the downstream B-leg UAS address and shard count
     fs.writeFileSync(
       devVarsPath,
-      `B2BUA_TARGET=127.0.0.1:${cfg.b2buaPort}\nDO_SHARD_COUNT=${cfg.shards}\n`,
+      `SIP_OPEN_FOR_TESTING=true\nB2BUA_TARGET=127.0.0.1:${cfg.b2buaPort}\nDO_SHARD_COUNT=${cfg.shards}\n`,
       "utf8",
     );
     wroteDevVars = true;
@@ -810,6 +810,8 @@ async function main() {
       env: {
         ...Deno.env.toObject(),
         CELLD_SIP_ADDR: `127.0.0.1:${cfg.sipPort}`,
+        // Every call comes from one address here.
+        CELLD_SIP_SOURCE_RATE: "1000000",
       },
       stdout: "null",
       stderr: "piped",

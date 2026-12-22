@@ -19,6 +19,7 @@ pub(crate) struct Settings {
     pub(crate) sip_listen_configured: bool,
     pub(crate) sip_udp_listen: Vec<String>,
     pub(crate) sip_tcp_listen: Option<String>,
+    pub(crate) sip_tls_listen: Option<String>,
     pub(crate) sip_advertise: Option<celld::sip::SipAdvertise>,
     pub(crate) media_listen: Option<std::net::IpAddr>,
     pub(crate) media_advertise: Option<std::net::IpAddr>,
@@ -137,10 +138,11 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
         .map(str::to_string)
         .collect();
     let configured_sip_tcp_listen = env("CELLD_SIP_TCP_ADDR");
+    let configured_sip_tls_listen = env("CELLD_SIP_TLS_ADDR");
     for spec in &configured_sip_udp_listen {
         celld::startup::validate_sip_listen_spec(spec)?;
     }
-    if let Some(spec) = &configured_sip_tcp_listen {
+    for spec in [&configured_sip_tcp_listen, &configured_sip_tls_listen].into_iter().flatten() {
         celld::startup::validate_sip_listen_spec(spec)?;
     }
     if let Some(spec) = &configured_sip_listen {
@@ -162,6 +164,7 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
         && configured_sip_listen.is_none()
         && configured_sip_udp_listen.is_empty()
         && configured_sip_tcp_listen.is_none()
+        && configured_sip_tls_listen.is_none()
         && configured_advertise.is_none()
     {
         return Ok(Action::Help);
@@ -193,7 +196,8 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
         sip_listen_configured: !no_sip
             && (configured_sip_listen.is_some()
                 || !configured_sip_udp_listen.is_empty()
-                || configured_sip_tcp_listen.is_some()),
+                || configured_sip_tcp_listen.is_some()
+                || configured_sip_tls_listen.is_some()),
         sip_listen: if no_sip {
             None
         } else {
@@ -209,6 +213,7 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
         } else {
             configured_sip_tcp_listen
         },
+        sip_tls_listen: configured_sip_tls_listen.filter(|_| !no_sip),
         sip_advertise,
         media_listen: celld::env_vars::media_listen_addr()?,
         media_advertise: celld::env_vars::media_advertise_addr()?,
@@ -306,6 +311,7 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
                 settings.sip_listen = None;
                 settings.sip_udp_listen.clear();
                 settings.sip_tcp_listen = None;
+                settings.sip_tls_listen = None;
                 settings.sip_listen_configured = false;
             }
             "--media-listen" => {
@@ -481,6 +487,21 @@ ENVIRONMENT:
   CELLD_SIP_TCP_ADDR              SIP TCP listener override; same as --sip-tcp-listen
   CELLD_SIP_ADVERTISE_ADDR        SIP address given to peers; same as --sip-advertise
   CELLD_SIP_MAX_RING_S            Longest time an inbound call may ring (default: 600)
+  CELLD_SIP_TLS_ADDR              SIP over TLS listener address, usually port 5061
+  CELLD_SIP_TLS_CERT              PEM file with the certificate chain of that listener
+  CELLD_SIP_TLS_KEY               PEM file with its private key; both are reloaded on change
+  CELLD_SIP_TLS_CA                PEM file with certificates to trust for outbound SIP over
+                                  TLS, besides the public ones
+  CELLD_SIP_TRUSTED               Comma-separated networks, such as 192.0.2.0/24, that skip
+                                  the limits per source and count as `request.peer.trusted`
+  CELLD_SIP_ALLOW                 If set, only these and the trusted networks may send SIP
+  CELLD_SIP_DENY                  Networks that may never send SIP
+  CELLD_SIP_SOURCE_RATE           SIP messages per second from one source (default: 100)
+  CELLD_SIP_MAX_TRANSACTIONS      Open inbound SIP transactions (default: 65536)
+  CELLD_SIP_MAX_DISPATCHES        `sip()` handlers running at once (default: 4096)
+  CELLD_SIP_MAX_CONNECTIONS       Inbound SIP connections (default: 4096)
+  CELLD_SIP_MAX_CONNECTIONS_PER_IP
+                                  The same from one address (default: 64)
   CELLD_NO_SIP                    `1` disables the SIP listener; same as --no-sip
   CELLD_MEDIA_LISTEN_ADDR         RTP/RTCP bind IP; same as --media-listen
   CELLD_MEDIA_ADVERTISE_ADDR      Advertised SDP IP; same as --media-advertise

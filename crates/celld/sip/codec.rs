@@ -253,7 +253,7 @@ fn is_hop_list(name: &str) -> bool {
 }
 
 /// Whether `name` is the header `full`, written out or in compact form (RFC 3261 §7.3.3).
-fn is_header(name: &str, full: &str) -> bool {
+pub(super) fn is_header(name: &str, full: &str) -> bool {
     let compact = match full {
         "via" => "v",
         "from" => "f",
@@ -722,6 +722,8 @@ pub(super) fn build_synthetic_ending(invite: &SipRequestWire, ending: Ending) ->
         ],
     );
     request.synthetic = true;
+    // The To of a CANCEL has no tag, but the Worker still learns which it was.
+    request.to_tag = invite.to_tag.clone().filter(|_| !answered);
     request
 }
 

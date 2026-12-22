@@ -3388,6 +3388,7 @@ fn shutdown_accept_failure_test_action() -> Action {
         sip_listen_configured: false,
         sip_udp_listen: Vec::new(),
         sip_tcp_listen: None,
+        sip_tls_listen: None,
         sip_advertise: None,
         media_listen: None,
         media_advertise: None,
@@ -3620,15 +3621,14 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 ),
             ];
             if let Some((udp_specs, tcp_spec)) = resolved_sip_specs(&settings) {
-                let bound = celld::startup::bind_sip_listeners(&udp_specs, &tcp_spec).await?;
-                let udp_addrs = bound
-                    .udp_listens
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let bound = celld::startup::bind_sip_listeners(
+            &udp_specs,
+            &tcp_spec,
+            settings.sip_tls_listen.as_deref(),
+        )
+        .await?;
                 preamble.push(celld::fleet::Check::ok(
-                    format!("sip listen udp=[{udp_addrs}] tcp={}", bound.tcp_listen),
+                    format!("sip listen {}", bound.describe()),
                     "bind check; diagnose does not serve",
                 ));
             }
@@ -3711,7 +3711,12 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     let listener = ingress.listener;
     let internal_listener = internal.listener;
     let sip_listener = if let Some((udp_specs, tcp_spec)) = resolved_sip_specs(&settings) {
-        match celld::startup::bind_sip_listeners(&udp_specs, &tcp_spec).await {
+        match celld::startup::bind_sip_listeners(
+            &udp_specs,
+            &tcp_spec,
+            settings.sip_tls_listen.as_deref(),
+        )
+        .await {
             Ok(listener) => Some(listener),
             Err(error) if !settings.sip_listen_configured => {
                 tracing::warn!(
@@ -4835,28 +4840,25 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         app.advertise
     ))?;
     if let Some(sip) = &sip_listener {
-        let udp_addrs = sip
-            .udp_listens
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
         celld::cli_output::Output::new(celld::cli_output::Format::Text).line(format_args!(
-            "celld sip listening on udp=[{udp_addrs}] tcp={}",
-            sip.tcp_listen,
+            "celld sip listening on {}",
+            sip.describe(),
         ))?;
     }
     if let Some(sip) = sip_listener {
         let sip_app = app.clone();
         let runtime_provider: Arc<dyn Fn() -> Option<celld::runtime::StatelessRuntime> + Send + Sync> =
             Arc::new(move || sip_app.runtime.as_ref().map(|r| r.generation().stateless()));
-        let udps = sip.udps.into_iter().map(Arc::new).collect();
+        let listeners = celld::sip::SipListeners {
+            udps: sip.udps.into_iter().map(Arc::new).collect(),
+            tcp: sip.tcp,
+            tls: sip.tls,
+        };
         let config = celld::sip::SipConfig {
             advertise: settings.sip_advertise.clone(),
-            max_ring_ms: 1_000 * celld::env_vars::positive_or("CELLD_SIP_MAX_RING_S", 600u64)?,
+            ..celld::sip::SipConfig::from_env()?
         };
-        celld::sip::start_sip_server_multi(udps, sip.tcp, sip.tcp_listen, config, runtime_provider)
-            .await?;
+        celld::sip::start_sip_server_multi(listeners, config, runtime_provider).await?;
     }
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel();
     #[cfg(all(test, celld_internal_tests))]

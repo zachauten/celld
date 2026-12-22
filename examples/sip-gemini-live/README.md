@@ -2,7 +2,8 @@
 
 Demonstrates a stateful SIP voice assistant backed by a Durable Object, `celld:media`, and the Gemini Live API (`BidiGenerateContent` over `WebSocket`):
 
-- Answers `REGISTER` and `OPTIONS` (`Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, REGISTER`) so SIP softphones can register and dial `sip:gemini@127.0.0.1:5060`.
+- Answers `OPTIONS`, and `REGISTER` after a login, so SIP softphones can register and dial `sip:gemini@127.0.0.1:5060`.
+- Refuses callers that do not log in, before a Durable Object exists or Gemini is asked.
 - Routes `INVITE`, `ACK`, `CANCEL`, and `BYE` requests by `Call-ID` to a `GeminiVoiceCall` Durable Object.
 - Negotiates SDP offer/answer (PCMU/PCMA, optional SRTP) via `media.acceptOffer()` at 24 kHz linear PCM.
 - Downsamples inbound 24 kHz caller audio frames from `media.readable` to 16 kHz mono PCM (`audio/pcm;rate=16000`) and streams them over `WebSocket` as `realtimeInput.audio` messages.
@@ -12,10 +13,13 @@ Demonstrates a stateful SIP voice assistant backed by a Durable Object, `celld:m
 
 ## Configuration
 
-Put your Gemini API key in `.dev.vars` inside `examples/sip-gemini-live/` (or configure it as a deployment secret):
+Callers have to log in. The first command copies public development accounts, such as `alice` with the password `alice-dev-only` (see [Logins](../sip-common/README.md)).
+
+Put your Gemini API key in the same file:
 
 ```sh
-echo 'GEMINI_API_KEY=AIza...' > examples/sip-gemini-live/.dev.vars
+cp examples/sip-common/.dev.vars.example examples/sip-gemini-live/.dev.vars
+echo 'GEMINI_API_KEY=AIza...' >> examples/sip-gemini-live/.dev.vars
 ```
 
 Optional variables in `examples/sip-gemini-live/wrangler.jsonc`:

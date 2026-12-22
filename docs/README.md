@@ -649,9 +649,14 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `AZURE_AUTHORITY_HOST`, `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_FEDERATED_TOKEN_FILE` | The AKS workload identity environment. The authority must be the public Azure host |
 | `AZURE_STORAGE_USE_EMULATOR` | Set to `true` to develop against Azurite |
 | `CELLD_ADDR` | The public Worker listener. The same as `--listen` |
-| `CELLD_SIP_ADDR` | The SIP listener address for TCP and UDP (default: `0.0.0.0:5060`). The same as `--sip-listen` |
+| `CELLD_SIP_ADDR` | The SIP listener address for TCP and UDP (default: `127.0.0.1:5060`). The same as `--sip-listen` |
 | `CELLD_SIP_ADVERTISE_ADDR` | The `HOST[:PORT]` given to SIP peers when it is not the bound address. The same as `--sip-advertise` |
 | `CELLD_SIP_MAX_RING_S` | The longest time an inbound SIP call may ring, in seconds (default: `600`) |
+| `CELLD_SIP_TLS_ADDR`, `CELLD_SIP_TLS_CERT`, `CELLD_SIP_TLS_KEY` | The address of the SIP over TLS listener, and PEM files with its certificate chain and private key |
+| `CELLD_SIP_TLS_CA` | A PEM file with certificates to trust for outbound SIP over TLS, besides the public ones |
+| `CELLD_SIP_TRUSTED`, `CELLD_SIP_ALLOW`, `CELLD_SIP_DENY` | Comma-separated networks. See [SIP on the open internet](services/sip.md#on-the-open-internet) |
+| `CELLD_SIP_SOURCE_RATE` | SIP messages per second from one source (default: `100`) |
+| `CELLD_SIP_MAX_TRANSACTIONS`, `CELLD_SIP_MAX_DISPATCHES`, `CELLD_SIP_MAX_CONNECTIONS`, `CELLD_SIP_MAX_CONNECTIONS_PER_IP` | How much of the node SIP peers may use (defaults: `65536`, `4096`, `4096`, `64`) |
 | `CELLD_NO_SIP` | Set to `1` to disable the SIP listener entirely. The same as `--no-sip` |
 | `CELLD_INTERNAL_ADDR` | The peer and operator listener. The same as `--internal-listen` |
 | `CELLD_ADVERTISE` | The internal address that peers can reach. The same as `--advertise` |

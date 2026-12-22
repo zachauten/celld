@@ -401,3 +401,34 @@ fn an_answer_without_an_ack_is_reported_on_every_transport() {
         assert_eq!(stx.on_tick(33_000), [ServerTxEffect::Terminated { tx_id }]);
     }
 }
+
+#[test]
+fn a_challenge_over_udp_is_sent_once_per_invite() {
+    for (status, repeats) in [(401, 0), (407, 0), (403, 1)] {
+        let mut stx = ServerTransactions::new(10, 0);
+        let source = "192.0.2.1:5060".parse().unwrap();
+        let invite = |stx: &mut ServerTransactions, now_ms| {
+            let target = ResponseTarget::Datagram(source);
+            stx.on_request("z9hG4bK1", "h", "INVITE", SipTransport::Udp, target, now_ms)
+        };
+        let ServerTxRequestOutcome::New { tx_id, .. } = invite(&mut stx, 0) else {
+            panic!("expected a new transaction");
+        };
+        stx.on_response(tx_id, status, b"no".to_vec(), 0);
+        assert_eq!(stx.on_tick(600).len(), repeats, "{status}");
+        // A lost one is still replaced when the INVITE is repeated.
+        assert_eq!(invite(&mut stx, 700), ServerTxRequestOutcome::Replay(b"no".to_vec()));
+    }
+}
+
+#[test]
+fn only_a_request_that_opens_a_transaction_counts_as_new() {
+    let (stx, _) = ringing_server(SipTransport::Udp);
+    let is_new = |branch, method| stx.is_new_request(branch, "h", method);
+    assert!(is_new("z9hG4bK-other", "INVITE"));
+    assert!(is_new("z9hG4bK-other", "CANCEL"), "an unmatched CANCEL gets a 481 of its own");
+    assert!(is_new("z9hG4bK-ring", "OPTIONS"));
+    assert!(!is_new("z9hG4bK-ring", "invite"));
+    assert!(!is_new("z9hG4bK-ring", "CANCEL"));
+    assert!(!is_new("z9hG4bK-other", "ACK"));
+}

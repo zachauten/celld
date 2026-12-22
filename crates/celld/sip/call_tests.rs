@@ -10,24 +10,24 @@ use super::*;
 use std::time::Duration;
 
 /// A UDP peer that reads and writes whole SIP messages.
-struct Peer {
-    socket: UdpSocket,
-    addr: SocketAddr,
+pub(super) struct Peer {
+    pub(super) socket: UdpSocket,
+    pub(super) addr: SocketAddr,
 }
 
 impl Peer {
-    async fn bind() -> Self {
+    pub(super) async fn bind() -> Self {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
         Self { socket, addr }
     }
 
-    async fn send(&self, message: &str, to: SocketAddr) {
+    pub(super) async fn send(&self, message: &str, to: SocketAddr) {
         self.socket.send_to(message.as_bytes(), to).await.unwrap();
     }
 
     /// The next message whose first line contains `start`, skipping others.
-    async fn expect(&self, start: &str) -> (String, SocketAddr) {
+    pub(super) async fn expect(&self, start: &str) -> (String, SocketAddr) {
         let mut buf = vec![0u8; 8192];
         let wait = async {
             loop {
@@ -43,7 +43,7 @@ impl Peer {
             .unwrap_or_else(|_| panic!("no {start:?} arrived"))
     }
 
-    fn request(&self, method: &str, to: SocketAddr, extra: &str) -> String {
+    pub(super) fn request(&self, method: &str, to: SocketAddr, extra: &str) -> String {
         let addr = self.addr;
         format!(
             "{method} sip:worker@{to} SIP/2.0\r\n\
@@ -55,7 +55,7 @@ impl Peer {
     }
 
     /// A response to `request`, which keeps its Via, From, Call-ID and CSeq.
-    fn response(&self, request: &str, status: &str) -> String {
+    pub(super) fn response(&self, request: &str, status: &str) -> String {
         let kept: String = request
             .split("\r\n")
             .filter(|line| ["Via:", "From:", "Call-ID:", "CSeq:"].iter().any(|h| line.starts_with(h)))
@@ -69,31 +69,33 @@ impl Peer {
     }
 }
 
-fn line<'a>(message: &'a str, name: &str) -> &'a str {
+pub(super) fn line<'a>(message: &'a str, name: &str) -> &'a str {
     message
         .split("\r\n")
         .find_map(|line| line.strip_prefix(name)?.strip_prefix(": "))
         .unwrap_or_else(|| panic!("no {name} in {message}"))
 }
 
-async fn start(runtime: Option<crate::runtime::StatelessRuntime>, config: SipConfig) -> SocketAddr {
+pub(super) async fn start(
+    runtime: Option<crate::runtime::StatelessRuntime>,
+    config: SipConfig,
+) -> SocketAddr {
     let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let addr = udp.local_addr().unwrap();
-    let tcp = TcpListener::bind(addr).await.unwrap();
+    let listeners = SipListeners {
+        udps: vec![udp],
+        tcp: TcpListener::bind(addr).await.unwrap(),
+        tls: None,
+    };
     let provider: RuntimeProvider = Arc::new(move || runtime.clone());
-    start_sip_server_multi(vec![udp], tcp, addr, config, provider)
-        .await
-        .unwrap();
+    start_sip_server_multi(listeners, config, provider).await.unwrap();
     addr
 }
 
-/// Run `body` against a server whose Worker has this `sip(request)` body. The
-/// test's peer is at `request.headers.get("X-Peer")`.
-fn with_worker<F>(sip: &str, body: impl FnOnce(Peer, SocketAddr) -> F)
-where
-    F: std::future::Future<Output = ()>,
-{
-    let src = format!(
+/// A Worker with this `sip(request)` body. The test's peer is at
+/// `request.headers.get("X-Peer")`.
+pub(super) fn worker(sip: &str) -> crate::runtime::StatelessRuntime {
+    start_stateless_worker(&format!(
         r#"
         import {{ send, SipDialog, SipRequest, SipResponse, SipUri }} from "celld:sip";
         const invite = (request, extra = {{}}) => {{
@@ -113,10 +115,17 @@ where
             async sip(request, env, ctx) {{ {sip} }},
         }};
         "#
-    );
+    ))
+}
+
+/// Run `body` against a server with this [`worker`].
+fn with_worker<F>(sip: &str, body: impl FnOnce(Peer, SocketAddr) -> F)
+where
+    F: std::future::Future<Output = ()>,
+{
     test_runtime().block_on(async {
         let _guard = TEST_SIP_SERVER_LOCK.lock().await;
-        let server = start(Some(start_stateless_worker(&src)), SipConfig::default()).await;
+        let server = start(Some(worker(sip)), SipConfig::default()).await;
         body(Peer::bind().await, server).await;
     });
 }
@@ -176,19 +185,33 @@ fn a_wildcard_socket_is_never_advertised_as_such() {
         let bound = udp.local_addr().unwrap();
         let mut net = SipNet {
             cmd_tx: mpsc::unbounded_channel().0,
+            inbound: inbound_queues().0,
+            admission: Arc::new(Mutex::new(Admission::new(Default::default()))),
             udp_pool: Arc::new(Mutex::new(vec![(bound, udp)])),
-            tcp_writers: Arc::default(),
-            peer_conns: Arc::default(),
+            connections: Arc::default(),
             advertise: None,
+            tcp_listen: bound,
+            tls_listen: Some("0.0.0.0:5061".parse().unwrap()),
+            tls_connector: tls::connector(None).unwrap(),
         };
-        let loopback = "127.0.0.1".parse().unwrap();
-        assert_eq!(net.advertised(bound, loopback), format!("127.0.0.1:{}", bound.port()));
+        let hop = |addr: &str, transport| Hop {
+            addr: addr.parse().unwrap(),
+            transport,
+            domain: String::new(),
+        };
+        let udp = hop("127.0.0.1:5060", SipTransport::Udp);
+        let tls = hop("127.0.0.1:5061", SipTransport::Tls);
+        assert_eq!(net.sent_by(&udp).unwrap(), format!("127.0.0.1:{}", bound.port()));
+        assert_eq!(net.sent_by(&tls).unwrap(), "127.0.0.1:5061");
 
         net.advertise = Some("203.0.113.7:5080".parse().unwrap());
-        assert_eq!(net.advertised(bound, loopback), "203.0.113.7:5080");
+        assert_eq!(net.sent_by(&udp).unwrap(), "203.0.113.7:5080");
+        // The advertised port is that of plain SIP.
+        assert_eq!(net.sent_by(&tls).unwrap(), "203.0.113.7:5061");
         // An IPv4 address is no use to an IPv6 peer.
-        let v6_bound = "[::1]:5060".parse().unwrap();
-        assert_eq!(net.advertised(v6_bound, "::1".parse().unwrap()), "[::1]:5060");
+        net.tcp_listen = "[::1]:5060".parse().unwrap();
+        let v6 = hop("[::1]:5060", SipTransport::Tcp);
+        assert_eq!(net.sent_by(&v6).unwrap(), "[::1]:5060");
     });
 }
 

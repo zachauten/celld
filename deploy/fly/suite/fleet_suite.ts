@@ -988,6 +988,7 @@ async function runPhase6(cfg: SuiteConfig, machines: Machine[], outDir: string) 
   const wPath = path.join(sipDir, "wrangler.jsonc");
   const wJson = JSON.parse(fs.readFileSync(wPath, "utf8"));
   wJson.vars = {
+    SIP_OPEN_FOR_TESTING: "true",
     B2BUA_TARGET: `${formatHost(runnerIp)}:15070`,
     DO_SHARD_COUNT: "48",
     SIP_CONTACT_HOST: cfg.fleetIpv4 ? `${cfg.fleetIpv4}:5060` : `${formatHost(machines[0].private_ip)}:5060`,

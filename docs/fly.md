@@ -59,6 +59,8 @@ tofu apply
 
 ## Deploy `examples/sip-media-echo`
 
+The example refuses every call until its login variables are set. Copy its `wrangler.jsonc` to `wrangler.production.jsonc` beside it, add the variables from [Logins](../examples/sip-common/README.md) under `vars`, and keep the copy out of version control.
+
 Export the generated R2 credentials and bucket settings from OpenTofu outputs, then deploy from the repository root:
 
 ```sh
@@ -68,7 +70,7 @@ export AWS_REGION=auto
 export S3_ENDPOINT="$(tofu -chdir=deploy/tofu/fly output -raw r2_endpoint)"
 export CELLD_BUCKET="s3://$(tofu -chdir=deploy/tofu/fly output -raw r2_bucket_name)"
 
-celld deploy examples/sip-media-echo \
+celld deploy --config examples/sip-media-echo/wrangler.production.jsonc \
   --bucket "$CELLD_BUCKET" \
   --endpoint "$S3_ENDPOINT" \
   --region "$AWS_REGION"
@@ -139,7 +141,7 @@ fly ssh console -a celld-media-runner -C "bash -lc '
 '"
 ```
 
-2. Write a SIPp UAC scenario (`/tmp/uac_media.xml`) using `[rtpstream_audio_port]` and `<exec rtp_stream="/tmp/tone.ulaw,-1,0,PCMU/8000" />`, then run 3 parallel shards (one per `celld-node` 6PN IP from `tofu -chdir=deploy/tofu/fly output -json celld_private_ips`) at `-r 10 -rp 3000` per shard (10 CPS total) with `-d 130000` (130 s call hold) and `ulimit -n 65536`:
+2. Deploy the example with `SIP_OPEN_FOR_TESTING` set to `"true"` for the length of the test, and only on private addresses. Write a SIPp UAC scenario (`/tmp/uac_media.xml`) using `[rtpstream_audio_port]` and `<exec rtp_stream="/tmp/tone.ulaw,-1,0,PCMU/8000" />`, then run 3 parallel shards (one per `celld-node` 6PN IP from `tofu -chdir=deploy/tofu/fly output -json celld_private_ips`) at `-r 10 -rp 3000` per shard (10 CPS total) with `-d 130000` (130 s call hold) and `ulimit -n 65536`:
 
 ```sh
 # Example per shard (shard 0..2 with ports 16100..16102 and -mp 30000 / 34000 / 38000)

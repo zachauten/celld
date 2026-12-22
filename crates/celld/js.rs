@@ -7172,6 +7172,7 @@ ops! { OP_NAMES, install_op_functions,
         "__sip_send_finish" => op_sip_send_finish,
         "__sip_send_cancel" => op_sip_send_cancel,
         "__sip_respond" => op_sip_respond,
+        "__sip_auth_result" => op_sip_auth_result,
         "__media_create" => media::op_media_create,
         "__media_create_offer" => media::op_media_create_offer,
         "__media_accept_offer" => media::op_media_accept_offer,
@@ -7369,10 +7370,11 @@ fn op_sip_send_start(
         .is_string()
         .then(|| args.get(3).to_rust_string_lossy(scope));
     let forced_transport = if args.get(4).is_string() {
-        match args.get(4).to_rust_string_lossy(scope).to_lowercase().as_str() {
-            "tcp" => Some(celld_logic::sip::SipTransport::Tcp),
-            "udp" => Some(celld_logic::sip::SipTransport::Udp),
-            _ => None,
+        let name = args.get(4).to_rust_string_lossy(scope);
+        match celld_logic::sip::SipTransport::from_name(&name) {
+            Some(transport) => Some(transport),
+            // Falling back to UDP could send in plaintext what was meant for TLS.
+            None => return loader_throw(scope, &format!("unknown SIP transport {name:?}")),
         }
     } else {
         None
@@ -7448,6 +7450,17 @@ fn op_sip_send_cancel(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     crate::sip::cancel_outbound(args.get(0).integer_value(scope).unwrap_or(0) as u64);
+}
+
+/// Tell the SIP service whether the credentials of a request were right.
+fn op_sip_auth_result(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let tx_id = args.get(0).integer_value(scope).unwrap_or(0) as u64;
+    let source = args.get(1).to_rust_string_lossy(scope);
+    crate::sip::report_auth_result(tx_id, &source, args.get(2).is_true());
 }
 
 fn op_queue_dispatch(

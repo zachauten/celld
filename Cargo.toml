@@ -62,6 +62,8 @@ futures-util = "0.3"
 getrandom = "0.3"
 glob = "0.3"
 hex = "0.4"
+# NAPTR and SRV lookups for SIP. Address lookups stay with the system resolver.
+hickory-resolver = { version = "0.26", default-features = false, features = ["system-config", "tokio"] }
 # The two node:crypto KDFs. Both crates already reach this build without a
 # line here -- `pbkdf2` through `pkcs5`, `hkdf` through `elliptic-curve` --
 # so declaring them costs no compile time and adds no supply-chain surface.
@@ -115,6 +117,7 @@ crc-fast = { version = "1.10", default-features = false, features = ["std"] }
 percent-encoding = "2"
 proptest = "1"
 rand = "0.8"
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false }
 rsa = { version = "0.9", features = ["sha2"] }

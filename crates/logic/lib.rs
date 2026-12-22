@@ -33,6 +33,8 @@ pub mod restore;
 pub mod routing;
 pub mod schedule;
 pub mod sip;
+pub mod sip_admission;
+pub mod sip_dns;
 pub mod sqlite;
 pub mod sweep;
 pub mod wake;

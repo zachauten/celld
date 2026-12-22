@@ -2,6 +2,7 @@ import { TenantRegistry, normalizeDid } from "./tenant_registry.js";
 import { FrontDeskCall } from "./call_session.js";
 import { SpritesClient } from "./sprites.js";
 import { renderDashboardHtml } from "./ui.js";
+import { admitCall } from "../../sip-common/auth.js";
 
 export { TenantRegistry, FrontDeskCall };
 
@@ -25,24 +26,8 @@ export default {
       callId,
     });
 
-    if (request.method === "OPTIONS") {
-      return request.createResponse(200, "OK", { Allow: ALLOW });
-    }
-
-    if (request.method === "REGISTER") {
-      const contactHost = request.peer?.localAddress || "127.0.0.1:5060";
-      const contact = request.headers.get("Contact") || `<sip:user@${contactHost}>`;
-      const expires = request.headers.get("Expires") || "3600";
-      return request.createResponse(200, "OK", {
-        Contact: contact,
-        Expires: expires,
-        Allow: ALLOW,
-      });
-    }
-
-    if (!callId) {
-      return request.createResponse(400, "Bad Request", {}, "Missing Call-ID\r\n");
-    }
+    const door = await admitCall(request, env, ALLOW);
+    if (!door.ok) return door.response;
 
     // Correlate both A-leg (<callId>) and B-leg (b2b-<callId>) to the same Call DO
     const rootCallId = callId.startsWith("b2b-") ? callId.slice(4) : callId;

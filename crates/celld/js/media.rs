@@ -941,6 +941,7 @@ mod tests {
                 transport: "udp".to_string(),
                 remote_address: "127.0.0.1:5060".to_string(),
                 local_address: "127.0.0.1:5060".to_string(),
+                trusted: false,
             };
             let sip_resp = runtime
                 .sip(None, sip_req, peer)

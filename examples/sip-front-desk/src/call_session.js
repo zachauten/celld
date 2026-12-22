@@ -3,6 +3,8 @@ import { SipRequest, SipUri, SipDialog, send } from "celld:sip";
 import { createMediaSession, bridge } from "celld:media";
 import { SpritesClient } from "./sprites.js";
 import { normalizeDid } from "./tenant_registry.js";
+import { callTag, dialled } from "../../sip-common/auth.js";
+import { contactFor } from "../../sip-common/contact.js";
 
 const ALLOW = "INVITE, ACK, CANCEL, BYE, OPTIONS, REGISTER";
 const DEFAULT_GEMINI_WS_ENDPOINT =
@@ -157,10 +159,6 @@ export class FrontDeskCall extends DurableObject {
       const rawCallId = request.headers.get("Call-ID") || "";
       const isBLeg = rawCallId.startsWith("b2b-");
 
-      if (method === "OPTIONS") {
-        return request.createResponse(200, "OK", { Allow: ALLOW });
-      }
-
       if (method === "INVITE") {
         if (isBLeg) {
           // The agent's phone may ask to change its media. Refusing keeps the call.
@@ -169,7 +167,15 @@ export class FrontDeskCall extends DurableObject {
             : request.createResponse(481, "Call/Transaction Does Not Exist");
         }
 
-        const did = normalizeDid(request.uri || request.headers.get("To"));
+        const isNew = !this.aMedia;
+        const inCall = Boolean(SipUri.parse(request.headers.get("To"))?.tag);
+        if (isNew === inCall) {
+          return inCall
+            ? request.createResponse(481)
+            // Someone else's call with the same Call-ID, or the same one twice.
+            : request.createResponse(482, "Loop Detected");
+        }
+        const did = normalizeDid(dialled(request));
         const tenant = await this.#registry().getTenantByDid(did, { fallbackDefault: true });
         if (!tenant) {
           return request.createResponse(404, "Not Found", {}, "Unknown DID tenant\r\n");
@@ -177,8 +183,7 @@ export class FrontDeskCall extends DurableObject {
         this.tenant = tenant;
 
         const offerSdp = await request.text();
-        const isNew = !this.aMedia;
-        if (!this.aMedia) {
+        if (isNew) {
           this.aMedia = await createMediaSession({
             codecs: ["pcmu", "pcma"],
             format: "pcm_s16le",
@@ -230,15 +235,11 @@ export class FrontDeskCall extends DurableObject {
             : request.createResponse(500, "Server Internal Error");
         }
 
-        const contactHost = request.peer?.localAddress || "127.0.0.1:5060";
         const okHeaders = {
           "Content-Type": "application/sdp",
-          Contact: `<sip:${tenant.did}@${contactHost}>`,
+          Contact: contactFor(request, tenant.did),
           Allow: ALLOW,
         };
-        if (this.aDialog?.localParty) {
-          okHeaders.To = this.aDialog.localParty;
-        }
         const okRes = request.createResponse(200, "OK", okHeaders, answerSdp);
 
         if (isNew) {
@@ -620,7 +621,8 @@ export class FrontDeskCall extends DurableObject {
     const contactHost = this.aDialog?.contactHost || "127.0.0.1:5060";
     const localHost = SipUri.parse(`sip:${contactHost}`)?.host || "127.0.0.1";
     const bCallId = `b2b-${this.aDialog.callId}`;
-    const bFrom = `<sip:${this.tenant.did}@${localHost}>;tag=${SipDialog.generateTag("b2b")}`;
+    // The front door knows the agent's requests by this tag.
+    const bFrom = `<sip:${this.tenant.did}@${localHost}>;tag=${await callTag(this.env, bCallId)}`;
 
     let bMedia = null;
     try {

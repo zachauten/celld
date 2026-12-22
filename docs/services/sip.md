@@ -1,37 +1,45 @@
 # SIP (Session Initiation Protocol)
 
-celld provides native support for SIP 2.0 (RFC 3261) over both TCP and UDP.
+celld provides native support for SIP 2.0 (RFC 3261) over UDP, TCP and TLS.
 Inbound requests are handled by a `sip(request, env, ctx)` handler in Workers
 and Durable Objects, while outbound requests and responses use the `celld:sip`
 module.
 
 ## Example
 
-The [sip-registrar example](../../examples/sip-registrar) demonstrates an inbound
-SIP registrar that routes registrations and calls to a Durable Object:
+This registrar lets a user register only their own address, and only after a
+login:
 
 ```js
-import { SipResponse } from "celld:sip";
+import { createDigestAuthenticator, SipResponse, SipUri } from "celld:sip";
 
 export default {
   async sip(request, env, ctx) {
-    if (request.method === "REGISTER") {
-      // Forward to registrar Durable Object
-      const id = env.REGISTRAR.idFromName("global");
-      const stub = env.REGISTRAR.get(id);
-      return stub.sip(request);
-    }
-
     if (request.method === "OPTIONS") {
-      return new SipResponse(200, "OK", {
-        Allow: "INVITE, ACK, CANCEL, OPTIONS, BYE, REGISTER",
-      });
+      return new SipResponse(200, "OK", { Allow: "OPTIONS, REGISTER" });
+    }
+    if (request.method !== "REGISTER") {
+      return new SipResponse(405, "Method Not Allowed");
     }
 
-    return new SipResponse(405, "Method Not Allowed");
+    const auth = createDigestAuthenticator({
+      realm: "sip.example.com",
+      secret: env.SIP_NONCE_SECRET,
+      getHa1: ({ username, algorithm }) => env.USERS.get(`${username}:${algorithm}`),
+    });
+    const login = await auth.verify(request);
+    if (!login.ok) return login.response;
+    if (SipUri.parse(request.headers.get("To"))?.user !== login.username) {
+      return new SipResponse(403, "Forbidden");
+    }
+
+    return await env.REGISTRAR.getByName("global").sip(request);
   },
 };
 ```
+
+The [sip-registrar example](../../examples/sip-registrar) is a complete one that
+also looks up registered users for calls.
 
 ## API
 
@@ -47,6 +55,9 @@ import {
   SipUri,
   SipDialog,
   send,
+  createDigestAuthenticator,
+  computeDigestHa1,
+  createNonceCounter,
   parseDigestChallenge,
   buildDigestAuthHeader,
 } from "celld:sip";
@@ -67,6 +78,8 @@ Represents an inbound or outbound SIP request.
 - `request.respond(response)`: sends a `SipResponse` for this request asynchronously.
 - `request.reply(status, reason, headers, body)`: shorthand helper to construct and send a `SipResponse`.
 - `request.createResponse(status, reason, headers, body)`: builds a response that carries the request's `Via`, `From`, `To`, `Call-ID` and `CSeq`. Every response to one request gets the same `To` tag. A 101-299 response to an `INVITE` also copies its `Record-Route` headers, so later requests in the call pass through the same proxies.
+- `request.toTag`: our tag in the call. That is the one the peer sent back in `To` or, before that, the one that every response to this request gets. Set it before the first response to choose the tag. It cannot be set on a request that already has one in `To`.
+- `request.peer.trusted`: `true` when the request came from a source that the operator trusts, such as a carrier trunk.
 - `request.synthetic`: `true` when celld itself reports the end of a call. See [Calls that end early](#calls-that-end-early).
 
 #### `SipResponse`
@@ -111,16 +124,17 @@ console.log("Remote PBX status:", response.status);
 
 - Returns a `Promise<SipResponse>` resolving when the final response is received.
 - Options:
-  - `destination`: optional `"host:port"` override for transport routing.
-  - `transport`: optional `"udp"` or `"tcp"`.
-  - `auth`: optional `{ username, password }` (or `{ user, password }`) for automatic RFC 2617 / RFC 3261 §22.2 Digest authentication. On `401 Unauthorized` (`WWW-Authenticate`) or `407 Proxy Authentication Required` (`Proxy-Authenticate`), `send()` automatically computes the Digest response (`MD5`, `SHA-256`, `-sess`, `qop=auth`), increments `CSeq`, and retries once.
+  - `destination`: optional URI, `"host"` or `"host:port"` to send to instead of the first `Route` or the request URI.
+  - `transport`: optional `"udp"`, `"tcp"` or `"tls"`. Any other value is an error. See [Where a request goes](#where-a-request-goes).
+  - `auth`: optional `{ username, password }` (or `{ user, password }`) for digest authentication. On a `401` or `407`, `send()` answers the challenge, increments `CSeq`, and retries once. Of several challenges it takes the strongest it supports: `SHA-256` before `MD5`, each also as `-sess`, and `qop=auth` before none. It rejects with an error that lists the offers when it supports none of them, as with `SHA-512-256` or `qop=auth-int` alone.
   - `onProvisional`: called with each 101-199 `SipResponse`, such as `180 Ringing` or `183 Session Progress`. celld waits for the promise it returns before it delivers the next one. If it throws, `send()` cancels the call and rejects with that error.
   - `signal`: an `AbortSignal`. Aborting it cancels an `INVITE` (RFC 3261 `CANCEL`), and `send()` rejects with the abort reason at once. Another event can abort it, for example the one that handles the caller's own `CANCEL`.
   - `ringTimeoutMs`: how long an `INVITE` may go without a final response. The default is 32 seconds until the first provisional response, then 180 seconds after each one.
 - Rejects with a `DOMException` named `TimeoutError` when no final response arrives in time.
 - When `send()` ends without a final response, or its event ends first, celld cancels the `INVITE`. If the peer had already answered, celld acknowledges the answer and hangs up, so no call is left open.
 - On UDP, automatically executes RFC 3261 client transaction timers (Timer A retransmissions and Timer B timeout).
-- On TCP, writes to the target connection or establishes an outbound TCP connection.
+- On TCP and TLS, writes to an open connection to the target or opens one.
+- Rejects at once when a name does not resolve, a connection fails, or a certificate is not valid, and no other server is left to try.
 
 To pass ringing through a call forwarder:
 
@@ -135,6 +149,16 @@ const response = await send(invite, {
   ringTimeoutMs: 120_000,
 });
 ```
+
+#### Where a request goes
+
+Without a port in the URI, celld asks DNS for `NAPTR` and `SRV` records (RFC 3263), and orders them by priority and weight. With a port, or without such records, it uses the `A` and `AAAA` records. Note that `SipUri.hostPort` always has a port, so pass the URI or the bare host name to use `SRV`.
+
+When a server refuses the connection, answers `503`, or stays silent for 8 seconds, celld tries the next one, up to 8 in total. It does not once the call has had a 101-199 response, because the phone may already ring.
+
+A request of more than 1300 bytes goes over TCP if nothing names a transport, and over UDP if the server does not accept TCP.
+
+`sips:` URIs always use TLS, on port 5061 by default, and never fall back to another transport. The server's certificate must be valid for the host name in the URI, whatever DNS says. celld trusts the public certificate authorities and those in `CELLD_SIP_TLS_CA`.
 
 #### `SipUri`
 
@@ -191,13 +215,94 @@ const restored = SipDialog.fromJSON(await ctx.storage.get("dialog"));
 - `dialog.send(method, init?, sendOptions?)`
 - `dialog.ack(init?, sendOptions?)` / `dialog.bye(init?, sendOptions?)`
 
+### Authenticating callers
+
+A SIP port on the internet gets login attempts and calls to expensive numbers within hours. Check every request in the Worker, before it reaches a Durable Object: the first request to a new object writes an ownership record to the bucket that is never removed, so a stranger could fill the bucket.
+
+#### `createDigestAuthenticator(options)`
+
+Asks callers for a password with digest authentication (RFC 3261 section 22, RFC 7616, RFC 8760). It throws a `TypeError` for a missing or invalid option.
+
+- `realm`: the name of the service. It is part of each password hash, so changing it invalidates them.
+- `secret`: signs the nonces. At least 16 bytes, as a string or `Uint8Array`, and the same on every node. No state is kept, so any node can check a nonce that another one issued.
+- `getHa1({ username, realm, algorithm })`: returns the user's HA1 for `algorithm` (`"SHA-256"` or `"MD5"`) in hexadecimal, or nothing for an unknown user. May be async. An unknown user and a wrong password get the same answer after the same hashing, but a slow lookup for one of them can still tell them apart.
+- `algorithms`: what to offer, in order. The default is `["SHA-256", "MD5"]`, because many phones know only MD5.
+- `nonceTtlMs`: how long a nonce is good (default: `300000`).
+- `replayStore`: makes each login good once. See [Replays](#replays).
+- `proxy`: `true` asks with `407` and `Proxy-Authenticate` instead of `401` and `WWW-Authenticate`.
+
+`await auth.verify(request, { allowTrusted })` returns one of these:
+
+| Result | Meaning |
+| --- | --- |
+| `{ ok: true, via: "digest", username }` | The password was right |
+| `{ ok: true, via: "trusted" }` | `request.peer.trusted` is set. Only with `allowTrusted: true` |
+| `{ ok: true, via: "exempt" }` | An `ACK`, a `CANCEL` or a synthetic request. Nobody was checked |
+| `{ ok: false, response }` | Return `response`, which asks for a login |
+
+A login says who is calling, not what they may do. Check separately which address they register and which numbers they dial. A stolen password is worth most to someone who can call premium numbers, so allow outside numbers per user.
+
+A nonce is bound to the IP address that it was sent to, but not to the port. The `uri` in the credentials must name the target of the request, apart from parameters. `SHA-512-256`, `-sess`, `auth-int` and `userhash` are not supported.
+
+#### Requests that cannot log in
+
+SIP does not allow a challenge for `ACK` or `CANCEL`, and celld sends synthetic requests itself. `verify()` lets them through as `"exempt"`, but anyone can send an `ACK`. A `CANCEL` also reaches `sip()` for an `INVITE` that was just refused or is still being checked. So use an exempt request only for a call that was let in, and never let it create a Durable Object.
+
+Our tag in the call can show that without a lookup:
+
+1. After the login, set `request.toTag` to a random part and an HMAC over that part and the Call-ID.
+2. Send the tag in a `100` before the first use of a Durable Object. If that rejects, the caller has already cancelled: stop there.
+
+   ```js
+   const To = `${request.headers.get("To")};tag=${request.toTag}`;
+   await request.reply(100, "Trying", { To });
+   ```
+
+3. For an exempt request, or one with a tag in `To`, check the HMAC in `request.toTag`. An `ACK` or `BYE` from the caller carries the tag. A `CANCEL` does not, but celld adds the one it saw in the responses.
+
+For a call that celld places, use such a tag in `From`, and the requests of the other side carry it too.
+
+The tag also stands in for a login within the call, so a `BYE` or a re-`INVITE` needs no second one. Someone who can read unencrypted SIP on the way can copy it. The HMAC shows only that some login was let in with this Call-ID, so also compare the tag with the one stored for the call when users must not reach each other's calls. [`examples/sip-common/auth.js`](../../examples/sip-common/auth.js) has the login, the tag, accounts and dial rules, but not that comparison.
+
+#### Replays
+
+Without a `replayStore`, whoever can read a login on the way can use it again from the same IP address until the nonce expires. A store refuses that:
+
+- `check({ nonce, nc, username, expiresAt })` returns whether `nc` is higher than any count seen with this nonce. May be async. It is called only after the password was right.
+- `createNonceCounter(ctx.storage, { maxPerUser })` is such a store in the SQL storage of a Durable Object. A user can have 1000 unexpired nonces by default. Beyond that, their logins are refused until some expire.
+
+The object with the counter must be the same for all requests of a user, so expose `check()` as a method of one object:
+
+```js
+export class Registrar extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.nonces = createNonceCounter(ctx.storage);
+  }
+  checkNonce(use) {
+    return this.nonces.check(use);
+  }
+}
+
+// In the Worker
+replayStore: { check: (use) => env.REGISTRAR.getByName("global").checkNonce(use) },
+```
+
+#### `computeDigestHa1({ username, realm, password, algorithm })`
+
+Returns the HA1 to store for a user, for `"SHA-256"` (the default) or `"MD5"`. Within its realm an HA1 is as good as the password, so protect it as one.
+
+#### `buildDigestAuthHeader({ challengeHeader, username, password, method, uri })`
+
+Returns the credentials for a challenge, for code that does not use the `auth` option of `send()`. `challengeHeader` is one header value or an array of them, and the choice is the same as in `send()`. `nc` and `cnonce` are optional, for a nonce that is used again. Returns `null` without a digest challenge.
+
 ### Handlers
 
 #### `sip(request, env, ctx)`
 
 Workers and Durable Objects can export a `sip` handler:
 
-- `request`: the inbound `SipRequest`.
+- `request`: the inbound `SipRequest`. `request.peer` says who sent it: `transport`, `remoteAddress`, `localAddress`, `address`, `port`, and `trusted`, which is `true` for the networks in `CELLD_SIP_TRUSTED`.
 - `env`: worker environment bindings.
 - `ctx`: execution context (provides `ctx.waitUntil(promise)`).
 - Return value:
@@ -236,13 +341,16 @@ const response = await stub.sip(request);
 ## Architecture
 
 ```
-Peer (UDP/TCP :5060)
+Peer (UDP/TCP :5060, TLS :5061)
          │
          ▼
 [celld node-level listener]
          │
          ▼
 [logic/sip: framing & datagram gate]
+         │
+         ▼
+[logic/sip_admission: networks and limits per source]
          │
          ▼
 [rsip parser]
@@ -255,7 +363,7 @@ Peer (UDP/TCP :5060)
 ### Ingress Binding
 
 SIP is a node-level host service (analogous to HTTP ingress) bound when the celld process starts:
-- Port defaults to `5060` on both TCP and UDP.
+- The default address is `127.0.0.1:5060`, on both TCP and UDP. Nothing outside the machine can reach it.
 - Override with `--sip-listen <IP:PORT>` or `CELLD_SIP_ADDR=<IP:PORT>`.
 - Disable with `--no-sip` or `CELLD_NO_SIP=1`.
 
@@ -273,13 +381,61 @@ For long-running or asynchronous operations (e.g., ringing, database lookups, or
 2. Keep a reference to `request`.
 3. Call `await request.respond(response)` or `await request.reply(status, reason, headers, body)` when ready.
 
+## On the open internet
+
+A public SIP port is scanned and attacked within hours. Before you open one:
+
+1. Authenticate every request that is not from a trusted network.
+2. List the networks of your carriers in `CELLD_SIP_TRUSTED`. A busy trunk sends more from one address than the limit per source allows.
+3. Prefer TLS for trunks and phones.
+4. Set `CELLD_SIP_ADVERTISE_ADDR` to the public address of the node.
+
+### Limits
+
+celld checks the source of each message before it parses it.
+
+- A network in `CELLD_SIP_DENY` is refused. If `CELLD_SIP_ALLOW` is set, so is every network that is in neither that list nor `CELLD_SIP_TRUSTED`.
+- One source may send `CELLD_SIP_SOURCE_RATE` messages per second, and twice that in a burst. IPv6 addresses count by their /64. Excess datagrams are dropped, and a connection is read more slowly. Failed logins cost extra.
+- The node as a whole holds at most `CELLD_SIP_MAX_TRANSACTIONS` transactions, `CELLD_SIP_MAX_DISPATCHES` running handlers and `CELLD_SIP_MAX_CONNECTIONS` connections. A large request counts as several transactions. The last quarter of each is kept for trusted networks. Sources that logged in within the last hour, and requests inside an answered call, also get the last quarter of the first two.
+
+A flood can invent a new source address for each UDP packet, so celld does not answer datagrams from unknown sources that it has no room for. Known sources, and peers on TCP or TLS, get a `503`.
+
+A UDP transaction stays open for 32 seconds after it ends, so 65,536 transactions allow about 1,000 calls per second of one `INVITE` and one `BYE` each. Under a flood they take a few hundred MB of memory. Lower `CELLD_SIP_MAX_TRANSACTIONS` on a small machine.
+
+`/state` on the internal listener has a `sip` object with the answered calls, open transactions, running handlers, connections, and dropped messages by reason.
+
+### What `trusted` means over UDP
+
+`CELLD_SIP_TRUSTED` goes by the source address. Over TCP and TLS nobody can fake that. Over UDP anyone can, unless the network in front of the node drops packets that arrive from outside with your carrier's addresses. If you cannot be sure that it does, use TLS for the trunk, or have the application require credentials from UDP peers as well.
+
+### TLS
+
+Set `CELLD_SIP_TLS_ADDR`, `CELLD_SIP_TLS_CERT` and `CELLD_SIP_TLS_KEY` together. celld reads the files again every 30 seconds and uses a new certificate for new connections. If the files are missing or do not match, it logs a warning and keeps the old one.
+
+Connections close when a message takes more than 10 seconds to arrive, and after 15 minutes without one. A source that logged in gets 4 hours, and a trusted one is never cut off.
+
+Give a peer on TCP or TLS a `Contact` that names its transport, as in `<sip:me@pbx.example.com:5061;transport=tls>`. Without that it may send the next request of the call over UDP. `request.peer` has both parts, `localAddress` and `transport`.
+
 ## Configuration
 
 | CLI Flag | Environment Variable | Purpose |
 | --- | --- | --- |
-| `--sip-listen IP:PORT` | `CELLD_SIP_ADDR` | SIP listener address for TCP and UDP (default: `0.0.0.0:5060`) |
-| `--sip-advertise HOST[:PORT]` | `CELLD_SIP_ADVERTISE_ADDR` | Address given to peers in `Via` and `request.peer.localAddress`. Set it when peers reach celld through a different address than the bound one. Without it, a wildcard listener uses the local address that reaches each peer |
+| `--sip-listen IP:PORT` | `CELLD_SIP_ADDR` | SIP listener address for TCP and UDP (default: `127.0.0.1:5060`) |
+| `--sip-udp-listen IP:PORT` | `CELLD_SIP_UDP_ADDR` | UDP listeners, if they differ. Repeat the flag, or separate addresses with commas |
+| `--sip-tcp-listen IP:PORT` | `CELLD_SIP_TCP_ADDR` | TCP listener, if it differs |
+| | `CELLD_SIP_TLS_ADDR` | TLS listener, usually on port 5061 (default: none) |
+| | `CELLD_SIP_TLS_CERT`, `CELLD_SIP_TLS_KEY` | PEM files with the certificate chain and private key of the TLS listener |
+| | `CELLD_SIP_TLS_CA` | PEM file with certificates to trust for outbound TLS, besides the public ones |
+| `--sip-advertise HOST[:PORT]` | `CELLD_SIP_ADVERTISE_ADDR` | Address given to peers in `Via` and `request.peer.localAddress`. Set it when peers reach celld through a different address than the bound one. Without it, a wildcard listener uses the local address that reaches each peer. The port is that of UDP and TCP; TLS uses the port of its listener |
 | | `CELLD_SIP_MAX_RING_S` | Longest time an inbound call may ring, in seconds (default: `600`) |
+| | `CELLD_SIP_TRUSTED` | Networks, such as `192.0.2.0/24,2001:db8::/32`, that skip the limits per source and have `request.peer.trusted` set |
+| | `CELLD_SIP_ALLOW` | If set, only these networks and the trusted ones may send SIP |
+| | `CELLD_SIP_DENY` | Networks that may never send SIP |
+| | `CELLD_SIP_SOURCE_RATE` | Messages per second from one source (default: `100`) |
+| | `CELLD_SIP_MAX_TRANSACTIONS` | Open inbound transactions (default: `65536`) |
+| | `CELLD_SIP_MAX_DISPATCHES` | `sip()` handlers running at once (default: `4096`) |
+| | `CELLD_SIP_MAX_CONNECTIONS` | Inbound TCP and TLS connections (default: `4096`) |
+| | `CELLD_SIP_MAX_CONNECTIONS_PER_IP` | The same from one address (default: `64`) |
 | `--no-sip` | `CELLD_NO_SIP=1` | Disable SIP listener |
 
 ## Real-Time Media (RTP / SRTP)

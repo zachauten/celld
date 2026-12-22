@@ -263,7 +263,6 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_OPERATION_DEADLINE_MS",
         "CELLD_PLACEMENT_WEIGHT",
         "CELLD_RELEASES",
-        "CELLD_SIP_MAX_RING_S",
         "CELLD_TOKIO_THREADS",
         "CELLD_TTL_MS",
         "CELLD_WAKER_TICK_MS",
@@ -324,6 +323,7 @@ pub fn validate() -> anyhow::Result<()> {
     media_port_range()?;
     media_listen_addr()?;
     media_advertise_addr()?;
+    crate::sip::SipConfig::from_env()?;
     Ok(())
 }
 

@@ -8,7 +8,13 @@ You can test this server directly with **[SIPp](https://github.com/SIPp/sipp)**,
 
 ## 1. Start the Server
 
-Run `celld dev` from this directory (or point to it):
+Callers have to log in. For local use, copy the public development accounts (see [Logins](../sip-common/README.md)):
+
+```sh
+cp ../sip-common/.dev.vars.example .dev.vars
+```
+
+Set `SIP_OPEN_FOR_TESTING=true` in `.dev.vars` for the SIPp tests below, because SIPp's built-in scenario cannot log in. Then run `celld dev` from this directory (or point to it):
 
 ```sh
 celld dev .

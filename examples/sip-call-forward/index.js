@@ -1,5 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
 import { send, SipDialog, SipRequest, SipUri } from "celld:sip";
+import {
+  admitCall,
+  callTag,
+  dialled,
+  isOpenForTesting,
+} from "../sip-common/auth.js";
+import { contact, contactFor } from "../sip-common/contact.js";
 
 const MAX_CALL_DURATION_MS = 3600 * 1000; // 1 hour watchdog
 const MAX_CALL_LOG_ENTRIES = 50;
@@ -14,19 +21,27 @@ function contactHost(request, env) {
 
 /** Where to send the call, or null when the configured target is not valid. */
 function resolveForwardTarget(request, env) {
-  const raw = String(
-    request.headers.get("X-Forward-Target") || env.FORWARD_TARGET ||
-      "127.0.0.1:5060",
-  ).trim();
+  // A caller who can choose the server can use us to reach any.
+  const chosen = isOpenForTesting(env) &&
+    request.headers.get("X-Forward-Target");
+  const raw = String(chosen || env.FORWARD_TARGET || "127.0.0.1:5060").trim();
   const target = SipUri.parse(/^sips?:|</i.test(raw) ? raw : `sip:${raw}`);
   if (!target) return null;
-  // Without a user of its own, the target gets the number the caller dialled.
-  const user = SipUri.parse(request.uri)?.user ??
-    SipUri.parse(request.headers.get("To"))?.user;
+  // Without a user of its own, the target gets the number the caller dialled, in
+  // the form that was checked against what the caller may dial.
+  const user = dialled(request)?.replaceAll("#", "%23");
   const uri = target.user || !user
     ? target.uri
     : `${target.scheme}:${user}@${target.hostPort}`;
   return { uri, destination: target.hostPort };
+}
+
+/**
+ * The status to pass on. When the other side refuses our credentials, the caller
+ * must not think that we refused its own.
+ */
+function relayed({ status, reason }) {
+  return status === 401 || status === 407 ? [502, "Bad Gateway"] : [status, reason];
 }
 
 /** Headers that describe a relayed body. */
@@ -149,17 +164,23 @@ export class CallForwarder extends DurableObject {
   async forward(request, signal) {
     const target = resolveForwardTarget(request, this.env);
     if (!target) return request.createResponse(500, "Bad Forward Target");
-    const contact = `<sip:b2bua@${contactHost(request, this.env)}>`;
+    const host = contactHost(request, this.env);
+    const contacts = {
+      a: contactFor(request, "b2bua", host),
+      b: contact("b2bua", host, this.env.FORWARD_TRANSPORT || undefined),
+    };
     const from = SipUri.parse(request.headers.get("From"));
     const user = this.env.FORWARD_USER || from?.user || "caller";
-    const { host } = new SipUri(`sip:${contactHost(request, this.env)}`);
+    const callId = `${B_PREFIX}${request.callId}`;
+    // The front door knows the target's requests by this tag.
+    const tag = await callTag(this.env, callId);
 
     this.dialogs = {};
     this.call = {
       callId: request.callId,
       from: request.headers.get("From"),
       targetUri: target.uri,
-      contact,
+      contacts,
       status: "RINGING",
       createdAt: Date.now(),
       answeredAt: null,
@@ -171,12 +192,12 @@ export class CallForwarder extends DurableObject {
 
     const invite = new SipRequest("INVITE", target.uri, {
       headers: {
-        From: `<sip:${user}@${host}>;tag=${SipDialog.generateTag("b2b")}`,
+        From: `<sip:${user}@${new SipUri(`sip:${host}`).host}>;tag=${tag}`,
         To: `<${target.uri}>`,
-        "Call-ID": `${B_PREFIX}${request.callId}`,
+        "Call-ID": callId,
         CSeq: "1 INVITE",
         "Max-Forwards": "70",
-        Contact: contact,
+        Contact: contacts.b,
         "User-Agent": "celld-sip-call-forward/1.0",
         ...bodyHeaders(request),
       },
@@ -196,7 +217,7 @@ export class CallForwarder extends DurableObject {
         // 180 Ringing, or 183 with the SDP for the target's own ringback tone.
         onProvisional: (r) =>
           request.reply(r.status, r.reason, {
-            Contact: contact,
+            Contact: contacts.a,
             ...bodyHeaders(r),
           }, r.body),
       });
@@ -215,11 +236,11 @@ export class CallForwarder extends DurableObject {
     if (!answer.ok) {
       const { status, reason } = answer;
       await this.end(`FAILED_${status}`, `Downstream ${status} ${reason}`);
-      return request.createResponse(status, reason);
+      return request.createResponse(...relayed(answer));
     }
 
     const response = request.createResponse(answer.status, answer.reason, {
-      Contact: contact,
+      Contact: contacts.a,
       Allow: ALLOW,
       ...bodyHeaders(answer),
     }, answer.body);
@@ -245,12 +266,12 @@ export class CallForwarder extends DurableObject {
     if (request.method === "INVITE" && this.unconfirmed) {
       return request.createResponse(491, "Request Pending");
     }
-    const other = this.dialogs[from === "a" ? "b" : "a"];
-    const contact = { Contact: this.call.contact };
+    const to = from === "a" ? "b" : "a";
+    const { contacts } = this.call;
     let answer;
     try {
-      answer = await other.send(request.method, {
-        headers: { ...contact, ...bodyHeaders(request) },
+      answer = await this.dialogs[to].send(request.method, {
+        headers: { Contact: contacts[to], ...bodyHeaders(request) },
         body: request.body,
       }, { auth: from === "a" ? this.auth() : undefined, signal });
       if (request.method === "INVITE" && answer.ok) this.unconfirmed = from;
@@ -264,8 +285,8 @@ export class CallForwarder extends DurableObject {
       // The dialog's CSeq moved on, whatever the outcome.
       await this.save();
     }
-    return request.createResponse(answer.status, answer.reason, {
-      ...contact,
+    return request.createResponse(...relayed(answer), {
+      Contact: contacts[from],
       ...bodyHeaders(answer),
     }, answer.body);
   }
@@ -367,19 +388,8 @@ export default {
       } from=${request.remoteAddress}`,
     );
 
-    if (request.method === "OPTIONS") {
-      return request.createResponse(200, "OK", { Allow: ALLOW });
-    }
-
-    if (request.method === "REGISTER") {
-      return request.createResponse(200, "OK", {
-        Contact: request.headers.get("Contact") ||
-          `<sip:user@${contactHost(request, env)}>`,
-        Expires: request.headers.get("Expires") || "3600",
-      });
-    }
-
-    if (!callId) return request.createResponse(400, "Missing Call-ID");
+    const door = await admitCall(request, env, ALLOW);
+    if (!door.ok) return door.response;
 
     const name = callId.startsWith(B_PREFIX)
       ? callId.slice(B_PREFIX.length)
