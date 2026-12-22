@@ -8,10 +8,9 @@
 
 use base64::Engine as _;
 use celld_logic::media::{
-    MediaCodec, MediaDirection, PortPoolState, ReplayWindow, RtcpArrival, RtpArrival,
-    SRTP_SUITE_AES_CM_128_HMAC_SHA1_80, SdpBuildParams, SourceLatch, SourcePolicy, SrtpMode,
-    build_sdp, format_host_port, negotiate_answer, negotiate_offer, parse_rtcp, parse_sdp,
-    parse_signaling_ip,
+    Answering, MediaCodec, MediaDirection, OfferError, PortPoolState, ReplayWindow, RtcpArrival,
+    RtpArrival, SRTP_SUITE_AES_CM_128_HMAC_SHA1_80, SdpBuildParams, SdpOffer, SourceLatch,
+    SourcePolicy, SrtpMode, build_sdp, format_host_port, parse_rtcp, parse_signaling_ip,
 };
 use rand::RngCore as _;
 use rtp_engine::codec::{AudioDecoder, AudioEncoder, CodecType, create_decoder, create_encoder};
@@ -37,6 +36,7 @@ const DEFAULT_DTMF_PT: u8 = 101;
 const DEFAULT_MAX_INBOUND_BUFFERED_MS: u32 = 400;
 const DEFAULT_MAX_OUTBOUND_BUFFERED_MS: u32 = 2000;
 const DEFAULT_IDLE_TIMEOUT_MS: u64 = 60_000;
+const DEFAULT_HOLD_TIMEOUT_MS: u64 = 30 * 60_000;
 const MAX_CONSECUTIVE_PLC_FRAMES: u32 = 5;
 const MAX_POPS_PER_TICK: usize = 8;
 const RTCP_REPORT_INTERVAL_MS: u64 = 5_000;
@@ -171,6 +171,7 @@ pub struct MediaSessionOptions {
     pub max_inbound_buffered_ms: Option<u32>,
     pub max_outbound_buffered_ms: Option<u32>,
     pub idle_timeout_ms: Option<u64>,
+    pub hold_timeout_ms: Option<u64>,
     pub comfort_silence: Option<bool>,
 }
 
@@ -361,6 +362,29 @@ pub struct MediaBridgeHandle {
     closed: AtomicBool,
 }
 
+/// Why `accept_offer()` or `apply_answer()` failed.
+#[derive(Debug)]
+pub enum NegotiateError {
+    /// The peer asked for media this session does not have. SIP calls this `488`.
+    Unsupported(String),
+    Failed(String),
+}
+
+impl From<OfferError> for NegotiateError {
+    fn from(error: OfferError) -> Self {
+        match error {
+            OfferError::Unsupported(reason) => Self::Unsupported(reason),
+            OfferError::Malformed(reason) => Self::Failed(reason),
+        }
+    }
+}
+
+impl From<String> for NegotiateError {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
+}
+
 struct SessionMediaState {
     /// Where our RTP goes: the SDP address, then the latched source if RTP is symmetric.
     remote_addr: Option<SocketAddr>,
@@ -374,6 +398,8 @@ struct SessionMediaState {
     rx_audio_pts: [u8; 2],
     rx_dtmf_pts: [Option<u8>; 2],
     direction: MediaDirection,
+    /// The peer announced in its SDP that it put the call on hold.
+    on_hold: bool,
     srtp_mode: SrtpMode,
     srtp_tx: Option<SrtpSender>,
     srtp_rx: Option<SrtpReceiver>,
@@ -495,6 +521,8 @@ pub struct MediaSessionHandle {
     symmetric_rtp: bool,
     allow_any_source: bool,
     idle_timeout_ms: u64,
+    /// Replaces `idle_timeout_ms` while no audio is expected.
+    hold_timeout_ms: u64,
     comfort_silence: bool,
     counters: RtpCounters,
     state: Mutex<SessionMediaState>,
@@ -1184,7 +1212,12 @@ impl MediaSessionHandle {
     pub fn set_direction(&self, direction_str: &str) -> Result<MediaSessionMeta, String> {
         let dir = MediaDirection::parse(direction_str)
             .ok_or_else(|| format!("invalid media direction: {direction_str}"))?;
-        self.state.lock().unwrap().direction = dir;
+        {
+            let mut state = self.state.lock().unwrap();
+            state.direction = dir;
+            // A hold set here may have outlasted the idle limit.
+            state.last_rx_mono_ms = crate::asyncrt::mono_ms();
+        }
         Ok(self.meta())
     }
 
@@ -1255,6 +1288,7 @@ impl MediaSessionHandle {
             ptime_ms: self.ptime_ms,
             direction: state.direction,
             srtp_crypto,
+            answering: None,
         })
     }
 
@@ -1262,13 +1296,15 @@ impl MediaSessionHandle {
         &self,
         offer_sdp: &str,
         opts: NegotiateOptions,
-    ) -> Result<(String, MediaSessionMeta), String> {
-        let parsed = parse_sdp(offer_sdp)?;
+    ) -> Result<(String, MediaSessionMeta), NegotiateError> {
+        let offer = SdpOffer::parse(offer_sdp)?;
         let (srtp_mode, dtmf_pt, rtcp_mux) = {
             let state = self.state.lock().unwrap();
             (state.srtp_mode, state.dtmf_pt, state.rtcp_mux)
         };
-        let negotiated = negotiate_offer(&parsed, &self.codecs, srtp_mode, dtmf_pt, rtcp_mux)?;
+        // Fails before anything changes, so a refused re-INVITE leaves the call as it was.
+        let (accepted, negotiated) =
+            offer.negotiate(&self.codecs, srtp_mode, dtmf_pt, rtcp_mux)?;
         self.apply_negotiated(&negotiated, None, opts).await?;
 
         let answer_sdp = {
@@ -1295,6 +1331,10 @@ impl MediaSessionHandle {
                 ptime_ms: self.ptime_ms,
                 direction: negotiated.direction,
                 srtp_crypto,
+                answering: Some(Answering {
+                    lines: &offer.lines,
+                    accepted,
+                }),
             })
         };
         Ok((answer_sdp, self.meta()))
@@ -1304,8 +1344,8 @@ impl MediaSessionHandle {
         &self,
         answer_sdp: &str,
         opts: NegotiateOptions,
-    ) -> Result<MediaSessionMeta, String> {
-        let parsed = parse_sdp(answer_sdp)?;
+    ) -> Result<MediaSessionMeta, NegotiateError> {
+        let answer = SdpOffer::parse(answer_sdp)?;
         let (srtp_mode, dtmf_pt, offered_dtmf_pt, rtcp_mux) = {
             let state = self.state.lock().unwrap();
             (
@@ -1315,7 +1355,7 @@ impl MediaSessionHandle {
                 state.rtcp_mux,
             )
         };
-        let negotiated = negotiate_answer(&parsed, &self.codecs, srtp_mode, dtmf_pt, rtcp_mux)?;
+        let (_, negotiated) = answer.negotiate(&self.codecs, srtp_mode, dtmf_pt, rtcp_mux)?;
         let offered = (negotiated.codec.static_payload_type(), offered_dtmf_pt);
         self.apply_negotiated(&negotiated, Some(offered), opts)
             .await?;
@@ -1398,6 +1438,7 @@ impl MediaSessionHandle {
             negotiated.dtmf_payload_type.and(offered_dtmf_pt),
         ];
         state.direction = negotiated.direction;
+        state.on_hold = negotiated.on_hold;
         state.rtcp_mux = negotiated.rtcp_mux;
         let now = crate::asyncrt::mono_ms();
         let signaling_ip = signaling_ip.or(state.latch.policy().signaling_ip);
@@ -1966,15 +2007,18 @@ impl MediaSessionHandle {
                     }
 
                     // 4. Idle timeout watchdog (tracks inbound RTP/RTCP activity)
-                    if self.idle_timeout_ms > 0 {
-                        let idle_for = {
-                            let state = self.state.lock().unwrap();
-                            now.saturating_sub(state.last_rx_mono_ms)
-                        };
-                        if idle_for >= self.idle_timeout_ms {
-                            close_session(self.id, "idle_timeout");
-                            break;
+                    let (idle_for, limit, reason) = {
+                        let state = self.state.lock().unwrap();
+                        let idle_for = now.saturating_sub(state.last_rx_mono_ms);
+                        if state.on_hold || !state.direction.can_recv() {
+                            (idle_for, self.hold_timeout_ms, "hold_timeout")
+                        } else {
+                            (idle_for, self.idle_timeout_ms, "idle_timeout")
                         }
+                    };
+                    if limit > 0 && idle_for >= limit {
+                        close_session(self.id, reason);
+                        break;
                     }
                 }
             }
@@ -2313,6 +2357,11 @@ pub async fn create_session_with_id(
         .unwrap_or(DEFAULT_MAX_OUTBOUND_BUFFERED_MS)
         .max(ptime_ms);
     let idle_timeout_ms = opts.idle_timeout_ms.unwrap_or(DEFAULT_IDLE_TIMEOUT_MS);
+    // A session told never to time out does not time out on hold either.
+    let hold_timeout_ms = opts.hold_timeout_ms.unwrap_or(match idle_timeout_ms {
+        0 => 0,
+        idle => idle.max(DEFAULT_HOLD_TIMEOUT_MS),
+    });
     let comfort_silence = opts.comfort_silence.unwrap_or(false);
 
     let remote_addr = match &opts.remote {
@@ -2483,6 +2532,7 @@ pub async fn create_session_with_id(
         symmetric_rtp,
         allow_any_source,
         idle_timeout_ms,
+        hold_timeout_ms,
         comfort_silence,
         counters: RtpCounters::new(primary_codec.sdp_name()),
         state: Mutex::new(SessionMediaState {
@@ -2501,6 +2551,7 @@ pub async fn create_session_with_id(
             rx_audio_pts: [primary_codec.static_payload_type(); 2],
             rx_dtmf_pts: [dtmf_pt; 2],
             direction,
+            on_hold: false,
             srtp_mode,
             srtp_tx,
             srtp_rx,
@@ -2867,6 +2918,7 @@ pub fn close_bridge(bridge_id: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use celld_logic::media::parse_sdp;
 
     async fn plain_session() -> Arc<MediaSessionHandle> {
         let meta = create_session(None, MediaSessionOptions::default())
@@ -3307,9 +3359,66 @@ mod tests {
                 .accept_offer(&offer, signaling("proxy.example"))
                 .await
                 .unwrap_err();
-            assert!(error.contains("signalingAddress"), "{error}");
+            assert!(
+                matches!(&error, NegotiateError::Failed(reason) if reason.contains("signalingAddress")),
+                "{error:?}"
+            );
             assert_eq!(session.meta().remote_address, None);
             close_session(session.id, "test");
+        });
+    }
+
+    #[test]
+    fn a_refused_reinvite_leaves_the_call_as_it_was() {
+        crate::asyncrt::test_runtime().block_on(async {
+            let mut peer = Peer::open().await;
+            let session = talking_session(&mut peer, &[]).await;
+            let before = serde_json::to_value(session.meta()).unwrap();
+            let t38 = sdp("127.0.0.1", peer.port(), &[]).replace("audio", "image");
+            let error = session
+                .accept_offer(&t38, NegotiateOptions::default())
+                .await
+                .unwrap_err();
+            assert!(matches!(error, NegotiateError::Unsupported(_)), "{error:?}");
+            assert_eq!(serde_json::to_value(session.meta()).unwrap(), before);
+            peer.talk(&session).await;
+            wait_received(&session, 2).await;
+            close_session(session.id, "test");
+        });
+    }
+
+    #[test]
+    fn a_held_call_has_its_own_time_limit() {
+        crate::asyncrt::test_runtime().block_on(async {
+            let open = || {
+                session_with(MediaSessionOptions {
+                    idle_timeout_ms: Some(200),
+                    hold_timeout_ms: Some(900),
+                    ..MediaSessionOptions::default()
+                })
+            };
+            let sleep = |ms| crate::asyncrt::sleep(Duration::from_millis(ms));
+            let hold = sdp("127.0.0.1", 4000, &["a=sendonly"]);
+            let talk = sdp("127.0.0.1", 4000, &[]);
+            let (held, resumed, local) = (open().await, open().await, open().await);
+            for session in [&held, &resumed] {
+                session.accept_offer(&hold, NegotiateOptions::default()).await.unwrap();
+            }
+            local.set_direction("inactive").unwrap();
+
+            sleep(500).await;
+            let alive = |session: &MediaSessionHandle| get_session(session.id).is_some();
+            assert!(alive(&held) && alive(&resumed) && alive(&local));
+            // Audio is expected again, so the idle limit counts from here.
+            resumed.accept_offer(&talk, NegotiateOptions::default()).await.unwrap();
+            local.set_direction("sendrecv").unwrap();
+
+            sleep(100).await;
+            assert!(alive(&resumed) && alive(&local));
+            sleep(700).await;
+            assert!(!alive(&held) && !alive(&resumed) && !alive(&local));
+            let closed = serde_json::json!({ "type": "close", "reason": "hold_timeout" });
+            assert_eq!(drain_events(&held), [closed]);
         });
     }
 
@@ -3409,7 +3518,7 @@ mod tests {
                 // The peer only listens, so RTCP is all it sends.
                 let (peer, stranger) = (Peer::open().await, Peer::open().await);
                 let session = session_with(MediaSessionOptions {
-                    idle_timeout_ms: Some(300),
+                    hold_timeout_ms: Some(300),
                     ..Default::default()
                 })
                 .await;

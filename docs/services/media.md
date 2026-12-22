@@ -69,6 +69,7 @@ import {
   MediaSession,
   MediaBridge,
   MediaOutputQueue,
+  UnsupportedMediaError,
 } from "celld:media";
 ```
 
@@ -95,6 +96,7 @@ Options:
 - `maxInboundBufferedMs`: bounded drop-oldest inbound ring buffer (default `400` ms).
 - `maxOutboundBufferedMs`: bounded outbound playout FIFO before `WritableStream` backpressure (default `2000` ms).
 - `idleTimeoutMs`: automatic close timeout when no RTP/RTCP arrives from the peer (`0` disables; default `60000` ms). Outbound writes alone do not reset the watchdog.
+- `holdTimeoutMs`: replaces `idleTimeoutMs` while the call is on hold (default 30 minutes; `0` disables, and so does `idleTimeoutMs: 0` unless this is set). A call is on hold when the peer's SDP says `sendonly`, `recvonly`, `inactive` or `c=0.0.0.0`, or when the session's own direction does not receive.
 - `comfortSilence`: boolean (default `false`). When `false`, silence gaps do not transmit packets and resume with an RFC 3550 talkspurt marker bit.
 
 Inbound jitter buffering drains up to 8 packets per pacer tick to assemble `ptimeMs` output frames cleanly (supporting sub-ptime streams such as `10 ms` G.711 packets at `100 pkt/s` as well as larger packetizations), caps consecutive PLC silence synthesis frames at `5` across silence/DTX gaps, and resyncs to the newest buffered packets on overflow.
@@ -110,8 +112,8 @@ Properties:
 
 Methods:
 - `createOffer(options?)`: builds an SDP offer string.
-- `acceptOffer(offerSdp, { signalingAddress? })`: negotiates codec/SRTP/direction/RTCP-mux, configures remote, and returns `Promise<string>` answer SDP. `signalingAddress` is where the SIP message came from, as `"ip:port"`, `"[v6]:port"`, or a bare IP; pass `request.peer.remoteAddress`. Without it, the address from the previous negotiation still applies. A malformed address rejects and changes nothing.
-- `applyAnswer(answerSdp, { signalingAddress? })`: negotiates and applies a peer's SDP answer.
+- `acceptOffer(offerSdp, { signalingAddress? })`: negotiates codec/SRTP/direction/RTCP-mux, configures remote, and returns `Promise<string>` answer SDP. `signalingAddress` is where the SIP message came from, as `"ip:port"`, `"[v6]:port"`, or a bare IP; pass `request.peer.remoteAddress`. Without it, the address from the previous negotiation still applies. A malformed address rejects and changes nothing. The answer covers every `m=` line: the first audio line that works is accepted and the others are refused with port 0. See [Refusing a call](#refusing-a-call).
+- `applyAnswer(answerSdp, { signalingAddress? })`: negotiates and applies a peer's SDP answer. Pass `response.peer.remoteAddress` from the response that carried it.
 - `update(patch)`: mid-call updates (`{ remote, codec, direction, srtp }`).
 - `setMuted(muted)`, `setDirection(direction)`
 - `clearOutput()`: immediately discards queued outbound audio in Rust (for conversational AI barge-in).
@@ -127,7 +129,25 @@ Events (`EventTarget`):
 - `"rtcp"`: `{ packetsLost, jitterMs }`
 - `"rtcpbye"`: `{ ssrc }`. The peer sent an RTCP BYE for the stream it is sending. It fires once per SSRC and does **not** close the session, because a transfer or a new stream can also cause it and plain RTCP can be forged. End the call when SIP says so (`BYE`), and let `idleTimeoutMs` cover a peer that vanished.
 - `"error"`: `{ message }`
-- `"close"`: `{ reason }`
+- `"close"`: `{ reason }`, such as `"idle_timeout"` or `"hold_timeout"`
+
+### Refusing a call
+
+celld speaks G.711 (PCMU and PCMA) only. When an offer has no audio that the session can use, such as G.729 alone, a switch to T.38 fax, or SRTP that does not match the `srtp` option, `acceptOffer()` rejects with an `UnsupportedMediaError`. Answer with `488`:
+
+```js
+let answerSdp;
+try {
+  answerSdp = await media.acceptOffer(await request.text(), { signalingAddress });
+} catch (error) {
+  if (isNewCall) await media.close();
+  return error.name === "UnsupportedMediaError"
+    ? request.createResponse(488, "Not Acceptable Here")
+    : request.createResponse(500);
+}
+```
+
+A refused re-INVITE changes nothing: the call goes on with the media it had, so close the session only when the call is new. Any other error means a malformed SDP or a fault on this node. `applyAnswer()` rejects in the same way, but the peer has already picked up by then, so send `ACK` and then `BYE`.
 
 ### Who is heard
 

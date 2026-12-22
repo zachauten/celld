@@ -135,6 +135,7 @@ fn sdp_build_and_roundtrip_answer() {
         ptime_ms: 20,
         direction: MediaDirection::SendRecv,
         srtp_crypto: Some((1, "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")),
+        answering: None,
     });
     let parsed = parse_sdp(&built).expect("parse built sdp");
     let ans = negotiate_answer(

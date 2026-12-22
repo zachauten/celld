@@ -156,6 +156,8 @@ pub struct NegotiatedSdp {
     pub remote_crypto: Option<SrtpCryptoAttr>,
     pub rtcp_mux: bool,
     pub direction: MediaDirection,
+    /// The peer announced that it will not send, or not listen, for now.
+    pub on_hold: bool,
     pub ptime_ms: Option<u32>,
 }
 
@@ -174,6 +176,16 @@ pub struct SdpBuildParams<'a> {
     pub ptime_ms: u32,
     pub direction: MediaDirection,
     pub srtp_crypto: Option<(u32, &'a str)>,
+    /// Set for an answer.
+    pub answering: Option<Answering<'a>>,
+}
+
+/// The offer that an SDP body answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Answering<'a> {
+    pub lines: &'a [MediaLine],
+    /// The index of the line that carries our audio. The others are refused.
+    pub accepted: usize,
 }
 
 fn parse_connection_line(val: &str) -> Result<String, String> {
@@ -236,110 +248,149 @@ pub fn format_host_port(ip: &str, port: u16) -> String {
     }
 }
 
+/// One `m=` line, as written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaLine {
+    pub media: String,
+    pub port: u16,
+    pub proto: String,
+    pub formats: Vec<String>,
+}
+
+fn parse_media_line(val: &str) -> Result<MediaLine, String> {
+    // m=<media> <port>[/<number of ports>] <proto> <fmt> ...
+    let mut parts = val.split_whitespace().map(str::to_string);
+    let mut next = |what: &str| parts.next().ok_or(format!("SDP m= line is missing its {what}"));
+    let media = next("media type")?;
+    let port = next("port")?;
+    let proto = next("transport")?;
+    Ok(MediaLine {
+        port: port
+            .split('/')
+            .next()
+            .and_then(|port| port.parse().ok())
+            .ok_or_else(|| format!("invalid SDP {media} port: {port}"))?,
+        media,
+        proto,
+        formats: parts.collect(),
+    })
+}
+
+/// Why an offer was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OfferError {
+    /// The offer is valid, but has no audio this session can use. SIP calls this `488`.
+    Unsupported(String),
+    Malformed(String),
+}
+
+/// An SDP offer. Its answer must address every line (RFC 3264 section 6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SdpOffer {
+    pub lines: Vec<MediaLine>,
+    /// The audio lines, each with its index in `lines`.
+    audio: Vec<(usize, ParsedSdp)>,
+}
+
+impl SdpOffer {
+    pub fn parse(sdp: &str) -> Result<Self, OfferError> {
+        parse_media(sdp).map_err(OfferError::Malformed)
+    }
+
+    /// Accept the first audio line that works. Phones that prefer SRTP but do not insist on
+    /// it offer two. Returns the index of that line in `lines`.
+    pub fn negotiate(
+        &self,
+        codecs: &[MediaCodec],
+        srtp: SrtpMode,
+        dtmf_pt: Option<u8>,
+        rtcp_mux: bool,
+    ) -> Result<(usize, NegotiatedSdp), OfferError> {
+        let mut refusal = None;
+        for (line, audio) in &self.audio {
+            match negotiate_offer(audio, codecs, srtp, dtmf_pt, rtcp_mux) {
+                Ok(negotiated) => return Ok((*line, negotiated)),
+                Err(error) => refusal = refusal.or(Some(error)),
+            }
+        }
+        Err(OfferError::Unsupported(
+            refusal.unwrap_or_else(|| NO_AUDIO.to_string()),
+        ))
+    }
+}
+
+const NO_AUDIO: &str = "SDP contains no m=audio section";
+
+/// Parse an SDP body and return its first audio line.
 pub fn parse_sdp(sdp: &str) -> Result<ParsedSdp, String> {
+    let mut audio = parse_media(sdp)?.audio.into_iter();
+    audio.next().map(|(_, parsed)| parsed).ok_or(NO_AUDIO.to_string())
+}
+
+fn parse_media(sdp: &str) -> Result<SdpOffer, String> {
+    let mut lines: Vec<MediaLine> = Vec::new();
+    let mut audio: Vec<(usize, ParsedSdp)> = Vec::new();
+    // What precedes the first m= line. It applies to every line that does not override it.
     let mut origin: Option<String> = None;
     let mut session_name: Option<String> = None;
     let mut session_connection: Option<String> = None;
     let mut session_direction = MediaDirection::SendRecv;
-
-    let mut in_audio = false;
-    let mut saw_audio = false;
-    let mut audio_port: u16 = 0;
-    let mut proto = String::new();
-    let mut payload_types: Vec<u8> = Vec::new();
-    let mut media_connection: Option<String> = None;
-    let mut rtpmaps: Vec<RtpMap> = Vec::new();
-    let mut fmtps: Vec<(u8, String)> = Vec::new();
-    let mut cryptos: Vec<SrtpCryptoAttr> = Vec::new();
-    let mut ptime_ms: Option<u32> = None;
-    let mut rtcp_mux = false;
-    let mut rtcp_port: Option<u16> = None;
-    let mut media_direction: Option<MediaDirection> = None;
+    // The direction that each audio line gives itself.
+    let mut directions: Vec<Option<MediaDirection>> = Vec::new();
 
     for raw_line in sdp.lines() {
-        let line = raw_line.trim_end_matches('\r').trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Some((tag, val)) = line.split_once('=') else {
+        let Some((tag, val)) = raw_line.trim().split_once('=') else {
             continue;
         };
+        let in_session = lines.is_empty();
+        // The audio line being described, unless the current line is another kind.
+        let current = audio
+            .last_mut()
+            .filter(|(line, _)| *line + 1 == lines.len())
+            .map(|(_, parsed)| parsed);
         match tag {
-            "o" if !saw_audio => {
-                origin = Some(val.trim().to_string());
-            }
-            "s" if !saw_audio => {
-                session_name = Some(val.trim().to_string());
-            }
+            "o" if in_session => origin = Some(val.trim().to_string()),
+            "s" if in_session => session_name = Some(val.trim().to_string()),
             "m" => {
-                let mut parts = val.split_whitespace();
-                let media_type = parts.next().unwrap_or("");
-                if media_type.eq_ignore_ascii_case("audio") && !saw_audio {
-                    saw_audio = true;
-                    in_audio = true;
-                    let port_str = parts.next().ok_or("SDP m=audio missing port")?;
-                    let base_port = port_str.split('/').next().unwrap_or(port_str);
-                    audio_port = base_port
-                        .parse::<u16>()
-                        .map_err(|_| format!("invalid SDP audio port: {port_str}"))?;
-                    proto = parts.next().ok_or("SDP m=audio missing proto")?.to_string();
-                    for fmt in parts {
-                        if let Ok(pt) = fmt.parse::<u8>() {
-                            payload_types.push(pt);
-                        }
-                    }
-                } else {
-                    in_audio = false;
+                let line = parse_media_line(val)?;
+                if line.media.eq_ignore_ascii_case("audio") {
+                    let parsed = ParsedSdp {
+                        origin: None,
+                        session_name: None,
+                        connection: None,
+                        audio_port: line.port,
+                        proto: line.proto.clone(),
+                        payload_types: line.formats.iter().flat_map(|f| f.parse()).collect(),
+                        rtpmaps: Vec::new(),
+                        fmtps: Vec::new(),
+                        cryptos: Vec::new(),
+                        ptime_ms: None,
+                        rtcp_mux: false,
+                        rtcp_port: None,
+                        direction: MediaDirection::SendRecv,
+                    };
+                    audio.push((lines.len(), parsed));
+                    directions.push(None);
                 }
+                lines.push(line);
             }
             "c" => {
-                let addr = parse_connection_line(val)?;
-                if in_audio {
-                    media_connection = Some(addr);
-                } else if !saw_audio {
-                    session_connection = Some(addr);
+                let address = parse_connection_line(val)?;
+                if in_session {
+                    session_connection = Some(address);
+                } else if let Some(current) = current {
+                    current.connection = Some(address);
                 }
             }
             "a" => {
                 let attr = val.trim();
-                if let Some(dir) = MediaDirection::parse(attr) {
-                    if in_audio {
-                        media_direction = Some(dir);
-                    } else if !saw_audio {
-                        session_direction = dir;
-                    }
-                    continue;
-                }
-                if !in_audio {
-                    continue;
-                }
-                if attr.eq_ignore_ascii_case("rtcp-mux") {
-                    rtcp_mux = true;
-                } else if let Some(rest) = attr.strip_prefix("rtpmap:") {
-                    if let Some(rm) = parse_rtpmap_line(rest) {
-                        rtpmaps.push(rm);
-                    }
-                } else if let Some(rest) = attr.strip_prefix("fmtp:") {
-                    if let Some((pt_s, params)) = rest.trim().split_once(char::is_whitespace) {
-                        if let Ok(pt) = pt_s.parse::<u8>() {
-                            fmtps.push((pt, params.trim().to_string()));
-                        }
-                    }
-                } else if let Some(rest) = attr.strip_prefix("crypto:") {
-                    if let Some(c) = parse_crypto_line(rest) {
-                        cryptos.push(c);
-                    }
-                } else if let Some(rest) = attr.strip_prefix("ptime:") {
-                    if let Ok(ms) = rest.trim().parse::<u32>() {
-                        if ms > 0 {
-                            ptime_ms = Some(ms);
-                        }
-                    }
-                } else if let Some(rest) = attr.strip_prefix("rtcp:") {
-                    if let Some(port_s) = rest.split_whitespace().next() {
-                        if let Ok(p) = port_s.parse::<u16>() {
-                            rtcp_port = Some(p);
-                        }
+                let direction = MediaDirection::parse(attr);
+                if in_session {
+                    session_direction = direction.unwrap_or(session_direction);
+                } else if let Some(current) = current {
+                    match direction {
+                        Some(_) => *directions.last_mut().unwrap() = direction,
+                        None => parse_audio_attribute(attr, current),
                     }
                 }
             }
@@ -347,25 +398,43 @@ pub fn parse_sdp(sdp: &str) -> Result<ParsedSdp, String> {
         }
     }
 
-    if !saw_audio {
-        return Err("SDP contains no m=audio section".to_string());
+    for ((_, parsed), direction) in audio.iter_mut().zip(directions) {
+        parsed.origin = origin.clone();
+        parsed.session_name = session_name.clone();
+        parsed.connection = parsed.connection.take().or(session_connection.clone());
+        parsed.direction = direction.unwrap_or(session_direction);
     }
+    Ok(SdpOffer { lines, audio })
+}
 
-    Ok(ParsedSdp {
-        origin,
-        session_name,
-        connection: media_connection.or(session_connection),
-        audio_port,
-        proto,
-        payload_types,
-        rtpmaps,
-        fmtps,
-        cryptos,
-        ptime_ms,
-        rtcp_mux,
-        rtcp_port,
-        direction: media_direction.unwrap_or(session_direction),
-    })
+fn parse_audio_attribute(attr: &str, audio: &mut ParsedSdp) {
+    if attr.eq_ignore_ascii_case("rtcp-mux") {
+        audio.rtcp_mux = true;
+        return;
+    }
+    let Some((name, value)) = attr.split_once(':') else {
+        return;
+    };
+    match name {
+        "rtpmap" => audio.rtpmaps.extend(parse_rtpmap_line(value)),
+        "fmtp" => {
+            if let Some((pt, params)) = value.trim().split_once(char::is_whitespace) {
+                if let Ok(pt) = pt.parse::<u8>() {
+                    audio.fmtps.push((pt, params.trim().to_string()));
+                }
+            }
+        }
+        "crypto" => audio.cryptos.extend(parse_crypto_line(value)),
+        "ptime" => {
+            let ptime = value.trim().parse::<u32>().ok().filter(|ms| *ms > 0);
+            audio.ptime_ms = ptime.or(audio.ptime_ms);
+        }
+        "rtcp" => {
+            let port = value.split_whitespace().next().and_then(|port| port.parse().ok());
+            audio.rtcp_port = port.or(audio.rtcp_port);
+        }
+        _ => {}
+    }
 }
 
 fn find_codec_pt(remote: &ParsedSdp, codec: MediaCodec) -> Option<u8> {
@@ -478,6 +547,7 @@ fn negotiate_common(
         .as_deref()
         .filter(|ip| !is_unspecified_ip(ip));
     let held = remote.connection.is_some() && connection.is_none();
+    let on_hold = held || remote.direction != MediaDirection::SendRecv;
     let direction = match remote.direction.peer_perspective() {
         MediaDirection::SendRecv if held => MediaDirection::RecvOnly,
         MediaDirection::SendOnly if held => MediaDirection::Inactive,
@@ -504,6 +574,7 @@ fn negotiate_common(
         remote_crypto,
         rtcp_mux,
         direction,
+        on_hold,
         ptime_ms: remote.ptime_ms,
     })
 }
@@ -546,10 +617,20 @@ pub fn build_sdp(params: &SdpBuildParams<'_>) -> String {
     } else {
         "IP4"
     };
-    let proto = if params.srtp_crypto.is_some() {
-        "RTP/SAVP"
-    } else {
-        "RTP/AVP"
+    let (before, accepted, after) = match params.answering {
+        Some(Answering { lines, accepted }) => {
+            (&lines[..accepted], Some(&lines[accepted]), &lines[accepted + 1..])
+        }
+        None => (&[][..], None, &[][..]),
+    };
+    // An answer repeats the transport it was offered.
+    let proto = match accepted {
+        Some(line) => line.proto.as_str(),
+        None if params.srtp_crypto.is_some() => "RTP/SAVP",
+        None => "RTP/AVP",
+    };
+    let refuse = |line: &MediaLine| {
+        format!("m={} 0 {} {}", line.media, line.proto, line.formats.join(" "))
     };
 
     let mut fmts = Vec::with_capacity(params.codecs.len() + 1);
@@ -573,8 +654,9 @@ pub fn build_sdp(params: &SdpBuildParams<'_>) -> String {
         format!("s={}", params.session_name),
         format!("c=IN {} {}", ip_type, params.local_ip),
         "t=0 0".to_string(),
-        format!("m=audio {} {} {}", params.local_port, proto, fmts.join(" ")),
     ];
+    lines.extend(before.iter().map(refuse));
+    lines.push(format!("m=audio {} {} {}", params.local_port, proto, fmts.join(" ")));
 
     for &(codec, pt) in params.codecs {
         lines.push(format!(
@@ -600,6 +682,7 @@ pub fn build_sdp(params: &SdpBuildParams<'_>) -> String {
         lines.push(format!("a=rtcp:{}", params.rtcp_port));
     }
     lines.push(format!("a={}", params.direction.as_str()));
+    lines.extend(after.iter().map(refuse));
 
     let mut out = lines.join("\r\n");
     out.push_str("\r\n");
