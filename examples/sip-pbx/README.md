@@ -1,7 +1,7 @@
 # SIP PBX
 
 An example of the SIP Durable Object library in `packages/sip`. The library is
-a skeleton at present: every request gets a stub 200 response.
+a skeleton at present: the Call and Registrar objects give a stub 200 response.
 
 ```sh
 celld dev --logs examples/sip-pbx

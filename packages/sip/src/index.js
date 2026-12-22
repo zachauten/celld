@@ -3,6 +3,7 @@
 // can see which path a request took.
 import { DurableObject } from "cloudflare:workers";
 import { SipUri } from "celld:sip";
+import { createRouter } from "./router.js";
 
 export function defineSip(configFn) {
   // The exported name, not the class name, registers a Durable Object class,
@@ -15,6 +16,10 @@ export function defineSip(configFn) {
       }
       return stubResponse(request, "Call", this.ctx);
     }
+
+    async abandon() {
+      console.log(`sip: abandon call=${this.ctx.id.name}`);
+    }
   }
 
   class SipRegistrar extends DurableObject {
@@ -25,35 +30,13 @@ export function defineSip(configFn) {
 
   class SipTrunk extends DurableObject {}
 
-  // A Durable Object never calls respond(): transaction ids are local to the
-  // node that received the request, so only the Worker sends responses.
-  async function router(request, env) {
-    if (request.method === "REGISTER") {
-      const user = SipUri.parse(request.headers.get("To"))?.user;
-      const aor = `${user}@${configFn(env).domain}`;
-      return env.REGISTRAR.getByName(aor).sip(request);
-    }
-
-    const response = await env.CALLS.getByName(request.callId).sip(request);
-    if (!response || request.method === "ACK") return;
-    try {
-      await request.respond(response);
-    } catch (error) {
-      // Rejects when the transaction is already final, such as after CANCEL.
-      console.warn(
-        `sip: respond failed: method=${request.method} ` +
-          `call-id=${request.callId}: ${error.message}`,
-      );
-    }
-  }
-
   async function scheduled() {}
 
   return {
     Call: SipCall,
     Registrar: SipRegistrar,
     Trunk: SipTrunk,
-    router,
+    router: createRouter(configFn),
     scheduled,
   };
 }
