@@ -1211,12 +1211,13 @@ const cases: Case[] = [
         account: Account,
         id: string,
         request: { method: string; uri: string; to: string },
+        phone = udp,
       ) => {
-        const first = await exchange(ctx, udp, { ...request, id: `${id}a` });
+        const first = await exchange(ctx, phone, { ...request, id: `${id}a` });
         check(first.startsWith("SIP/2.0 401"), `no login asked: ${first}`);
         const { method, uri } = request;
         const headers = [authorization(first, account, method, uri)];
-        const reply = await exchange(ctx, udp, { ...request, id, headers });
+        const reply = await exchange(ctx, phone, { ...request, id, headers });
         return { reply, headers, request };
       };
       const register = (user: string) => ({
@@ -1226,13 +1227,26 @@ const cases: Case[] = [
       });
       const bob = `sip:bob@${HOST}:${ctx.sipPort}`;
       const invite = { method: "INVITE", uri: bob, to: `<${bob}>` };
+      // It has a socket of its own, and answers when it is asked whether it is on.
+      const phone = await Udp.open();
+      let isOn = true;
+      phone.socket.on("message", (data) => {
+        const text = data.toString();
+        if (!isOn || !text.startsWith("OPTIONS ")) return;
+        const lines = text.split("\r\n").filter((line) =>
+          /^(Via|From|To|Call-ID|CSeq):/i.test(line)
+        );
+        const answer = ["SIP/2.0 200 OK", ...lines, "Content-Length: 0", "", ""];
+        phone.send(answer.join("\r\n"), ctx.sipPort);
+      });
       try {
         const other = await loggedIn(ALICE, "other", register("bob"));
         check(other.reply.startsWith("SIP/2.0 403"), `other: ${other.reply}`);
         const early = await loggedIn(ALICE, "early", invite);
         check(early.reply.startsWith("SIP/2.0 404"), `early: ${early.reply}`);
-        const own = await loggedIn(BOB, "own", register("bob"));
+        const own = await loggedIn(BOB, "own", register("bob"), phone);
         check(own.reply.startsWith("SIP/2.0 200"), `own: ${own.reply}`);
+        check(/^Expires: 120\r$/m.test(own.reply), `own: ${own.reply}`);
 
         const { reply } = await loggedIn(ALICE, "call", invite);
         check(reply.startsWith("SIP/2.0 200"), `call: ${reply}`);
@@ -1246,6 +1260,10 @@ const cases: Case[] = [
         });
         check(bye.startsWith("SIP/2.0 200"), `bye: ${bye}`);
 
+        isOn = false;
+        const gone = await loggedIn(ALICE, "gone", invite);
+        check(gone.reply.startsWith("SIP/2.0 480"), `gone: ${gone.reply}`);
+
         // Somebody on the path sends the same login again.
         const { request, headers } = own;
         const again = await exchange(ctx, udp, {
@@ -1256,11 +1274,13 @@ const cases: Case[] = [
         check(/^SIP\/2\.0 401[^]*stale=true/.test(again), `replay: ${again}`);
       } finally {
         udp.close();
+        phone.close();
       }
       const { registrations } =
         await (await fetch(`http://${HOST}:${ctx.httpPort}/`)).json();
       const users = Object.keys(registrations).join();
       check(users === "user:bob", `registered: ${users}`);
+      check(!registrations["user:bob"].flow, "anyone can read the flow");
     },
   },
   {

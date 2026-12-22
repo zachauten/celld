@@ -10,7 +10,13 @@ import {
 import { contactFor } from "../sip-common/contact.js";
 
 const ALLOW = "INVITE, ACK, CANCEL, OPTIONS, BYE, REGISTER";
-const MAX_EXPIRES_S = 3600;
+/**
+ * Short, because the runtime keeps the way to a phone open only from the last
+ * time that the phone registered with this node, and a restart forgets it.
+ */
+const MAX_EXPIRES_S = 120;
+/** How long a phone may take to say that it is there. */
+const PROBE_MS = 3_000;
 
 const SDP = [
   "v=0",
@@ -46,6 +52,8 @@ export class Registrar extends DurableObject {
       await this.ctx.storage.put(`user:${user}`, {
         user,
         contact,
+        // Also leads to a phone behind a NAT, or on a connection it opened.
+        flow: request.flow,
         registeredAt: new Date().toISOString(),
         expiresAt: Date.now() + expires * 1000,
       });
@@ -65,11 +73,28 @@ export class Registrar extends DurableObject {
 
   // HTTP inspection endpoint
   async fetch() {
-    const list = await this.ctx.storage.list({ prefix: "user:" });
-    return Response.json({
-      service: "sip-registrar",
-      registrations: Object.fromEntries(list),
+    const registrations = {};
+    for (const [key, found] of await this.ctx.storage.list({ prefix: "user:" })) {
+      // Whoever has the flow could ring the phone.
+      const { flow, ...shown } = found;
+      registrations[key] = shown;
+    }
+    return Response.json({ service: "sip-registrar", registrations });
+  }
+}
+
+/** Ask a registered phone whether it is there. Null when it does not answer. */
+async function probe({ user, contact, flow }) {
+  const uri = /<([^>]+)>/.exec(contact)?.[1] ?? `sip:${user}@invalid`;
+  try {
+    return await send(new SipRequest("OPTIONS", uri), {
+      flow,
+      signal: AbortSignal.timeout(PROBE_MS),
     });
+  } catch (error) {
+    // SIP_FLOW_CLOSED: its connection is gone. TimeoutError: no answer.
+    console.log(`[sip] ${user} cannot be reached: ${error.code ?? error.name}`);
+    return null;
   }
 }
 
@@ -97,9 +122,14 @@ export default {
         if (!caller.inCall && !mayDial(caller.rules, callee)) {
           return request.createResponse(403, "Forbidden");
         }
-        if (!await registrar.find(callee)) return request.createResponse(404);
+        const phone = await registrar.find(callee);
+        if (!phone) return request.createResponse(404);
         // So that the BYE is known to belong to this call.
         if (!caller.inCall && !await claimCall(request, env)) return;
+        if (!await probe(phone)) {
+          return request.createResponse(480, "Temporarily Unavailable");
+        }
+        // This example answers for the phone. sip-call-forward connects two.
         return request.createResponse(200, "OK", {
           Contact: contactFor(request, callee),
           "Content-Type": "application/sdp",
@@ -122,6 +152,13 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === "/send-options") {
+      const user = url.searchParams.get("user");
+      if (user) {
+        const phone = await env.REGISTRAR.getByName("global").find(user);
+        if (!phone) return Response.json({ error: "not registered" }, { status: 404 });
+        const res = await probe(phone);
+        return Response.json({ reachable: Boolean(res), status: res?.status });
+      }
       const targetUri = url.searchParams.get("target") || "sip:127.0.0.1:5060";
       const res = await send(new SipRequest("OPTIONS", targetUri));
       return Response.json({ status: res.status, reason: res.reason });

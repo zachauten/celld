@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { createMediaSession } from "celld:media";
-import { SipUri } from "celld:sip";
+import { SipDialog, SipUri } from "celld:sip";
 import { admitCall } from "../sip-common/auth.js";
 import { contactFor } from "../sip-common/contact.js";
 
@@ -8,6 +8,7 @@ const ALLOW = "INVITE, ACK, CANCEL, BYE, OPTIONS, REGISTER";
 
 export class MediaCall extends DurableObject {
   media = null;
+  dialog = null;
 
   async sip(request) {
     try {
@@ -39,6 +40,12 @@ export class MediaCall extends DurableObject {
             if (ev.digit === "#") {
               this.media?.clearOutput();
             }
+          });
+          // The node stops within seconds, so say goodbye while it still can.
+          this.media.addEventListener("draining", () => {
+            this.ctx.waitUntil(this.hangUp().catch((err) => {
+              console.error("[MediaCall.sip] BYE failed:", err);
+            }));
           });
         }
 
@@ -72,11 +79,13 @@ export class MediaCall extends DurableObject {
           srtpActive: this.media.srtpActive,
         });
 
-        return request.createResponse(200, "OK", {
+        const answer = request.createResponse(200, "OK", {
           "Content-Type": "application/sdp",
           "Contact": contactFor(request, "echo"),
           "Allow": ALLOW,
         }, answerSdp);
+        this.dialog ??= SipDialog.fromServerTransaction(request, answer);
+        return answer;
       }
 
       if (request.method === "ACK") {
@@ -100,6 +109,7 @@ export class MediaCall extends DurableObject {
           await this.media.close().catch(() => {});
           this.media = null;
         }
+        this.dialog = null;
         return request.createResponse(200, "OK");
       }
 
@@ -110,6 +120,12 @@ export class MediaCall extends DurableObject {
       console.error("[MediaCall.sip] ERROR:", err);
       return request.createResponse(500, "Server Internal Error");
     }
+  }
+
+  async hangUp() {
+    const { dialog, media } = this;
+    this.dialog = this.media = null;
+    await Promise.all([dialog?.bye(), media?.close()]);
   }
 
   async fetch() {
